@@ -98,7 +98,7 @@ async function requestTranscription(base64Audio: string): Promise<TranscriptionR
         },
       ],
       response_format: RESPONSE_FORMAT,
-      // Only route to providers that actually honor json_schema (all Gemini 2.5
+      // Only route to providers that actually honor json_schema (the Gemini
       // Flash providers do), so none silently ignores it and returns prose.
       provider: { require_parameters: true },
       // Auto-repair any residual malformed JSON (stray fences, trailing commas).

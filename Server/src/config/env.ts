@@ -272,7 +272,9 @@ const envSchema = z.object({
   // Salestrail "backsync" replays weeks of old calls as fresh webhooks (e.g. a SIM
   // newly ticked in Track SIM Cards). Calls older than this are logged and skipped.
   SALESTRAIL_MAX_CALL_AGE_HOURS: z.coerce.number().int().min(1).default(48),
-  OPENROUTER_AUDIO_MODEL: z.string().default("google/gemini-2.5-flash"),
+  // Writes the call summaries. OpenRouter dropped google/gemini-2.5-flash on 2026-12-02
+  // (404, no providers); 3.8 Flash was tested on 5 real calls before the switch.
+  OPENROUTER_AUDIO_MODEL: z.string().default("google/gemini-3.8-flash"),
 
   // Monday.com — CRM group/column IDs for call tracking
   MONDAY_COL_CALLS_ID: z.string().optional(),
@@ -421,7 +423,7 @@ const envSchema = z.object({
   // Passport photos, one file per intake (container path; host /opt/ronit-data/passports).
   PASSPORT_FILES_DIR: z.string().default("/data/passports"),
   // Vision model that reads passport photos (needs OPENROUTER_API_KEY).
-  OPENROUTER_PASSPORT_MODEL: z.string().default("google/gemini-2.5-flash"),
+  OPENROUTER_PASSPORT_MODEL: z.string().default("google/gemini-3.8-flash"),
   // Below this confidence a passport goes to review instead of straight into a customer card.
   PASSPORT_MIN_CONFIDENCE: z.coerce.number().min(0).max(1).default(0.8),
   // Retry failed passport intakes every 5 minutes. Off until a WhatsApp connection carries photos.
