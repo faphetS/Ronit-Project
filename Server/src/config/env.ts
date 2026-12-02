@@ -94,6 +94,13 @@ const envSchema = z.object({
   // above. Default TRUE; "false" stops new ones and drops already-queued ones at drain time.
   IG_COMMENT_TRIP_ENABLED: z.string().default("true").transform((v) => v === "true"),
 
+  // Pause switch for every trip message in the DM flow — the "which trip?" question, the
+  // trip reply and its flyer, and the flyer owed after a trip-word comment. Default ON. The
+  // VPS sets this to "false" between trips (client asked to stop trip promotion until the
+  // next project is ready); Monday bookkeeping, challah replies and the phone thank-you all
+  // continue. Comments have their own switch (IG_COMMENT_TRIP_ENABLED).
+  IG_TRIP_REPLIES_ENABLED: z.string().default("true").transform((v) => v === "true"),
+
   // Gates ONLY the public "we could not message you" reply under a trip comment whose
   // Private-Reply came back blocked. Default TRUE.
   IG_COMMENT_BLOCKED_REPLY_ENABLED: z.string().default("true").transform((v) => v === "true"),

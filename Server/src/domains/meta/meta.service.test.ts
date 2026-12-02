@@ -150,6 +150,7 @@ const owedMarks = new Map<string, Set<Trip>>();
 
 beforeEach(() => {
   vi.clearAllMocks();
+  env.IG_TRIP_REPLIES_ENABLED = true;
   tripRepliesSent.clear();
   owedMarks.clear();
   vi.mocked(db.getOwedCommentTrips).mockImplementation((senderId) => [...(owedMarks.get(senderId) ?? [])]);
@@ -4322,5 +4323,230 @@ describe("handleIncomingMessage — her reply after a trip-word comment (owed fl
       expect(db.getOwedCommentTrips).not.toHaveBeenCalled();
       expect(classify.classifyLead).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// IG_TRIP_REPLIES_ENABLED=false — every trip DM is paused between trips. Monday bookkeeping,
+// challah replies, the "challah or uman?" question and the phone thank-you all carry on.
+// ---------------------------------------------------------------------------
+
+describe("IG_TRIP_REPLIES_ENABLED=false (paused between trips)", () => {
+  const PAUSED_PHONE = "0541234567";
+
+  beforeEach(() => {
+    env.IG_TRIP_REPLIES_ENABLED = false;
+    // Earlier suites leave rejecting implementations on these — restore the happy path.
+    vi.mocked(mondayService.updateLastIgMessage).mockResolvedValue(undefined);
+    vi.mocked(mondayService.updateItemPhone).mockResolvedValue(undefined);
+    vi.mocked(mondayService.moveItemToGroup).mockResolvedValue(undefined);
+  });
+
+  function stageCalls(stage: string): unknown[][] {
+    return vi.mocked(conversation.upsertPendingClarification).mock.calls.filter(
+      ([arg]) => (arg as { stage?: string }).stage === stage,
+    );
+  }
+
+  function givenPendingServiceStage(): void {
+    vi.mocked(conversation.getPendingClarification).mockReturnValue({
+      monday_item_id: ITEM_ID,
+      phone: null,
+      reask_count: 0,
+      stage: "service",
+      trip: null,
+      updated_at: ASKED_LONG_AGO,
+    });
+    vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
+      boardId: CRM_BOARD,
+      groupId: NO_PHONE_GROUP,
+      service: null,
+    });
+  }
+
+  it("new sender, uman, no trip named → the row is created, no trip question, no trip-stage pending", async () => {
+    const result = await handleIncomingMessage({
+      messageText: "אני רוצה טיסה לאומן 0501234567",
+      senderId: SENDER_ID,
+      messageId: "paused-1",
+    });
+
+    expect(mondayService.createLeadRow).toHaveBeenCalledWith(expect.objectContaining({ service: "uman" }));
+    expect(outbound.sendTripAsk).not.toHaveBeenCalled();
+    expect(outbound.sendTripReply).not.toHaveBeenCalled();
+    expect(stageCalls("trip")).toHaveLength(0);
+    expect(result.itemId).toBe("new-item-123");
+  });
+
+  it("new sender naming a trip → the row is created, no trip reply, no flyer, no 24h claim burned", async () => {
+    await handleIncomingMessage({
+      messageText: "מעוניינת בחנוכה",
+      senderId: SENDER_ID,
+      messageId: "paused-2",
+    });
+
+    expect(mondayService.createLeadRow).toHaveBeenCalledWith(expect.objectContaining({ service: "uman" }));
+    expect(outbound.sendTripReply).not.toHaveBeenCalled();
+    expect(outbound.sendFlyerImage).not.toHaveBeenCalled();
+    expect(db.claimTripReply).not.toHaveBeenCalled();
+  });
+
+  it("trip word + phone from a known sender → no trip reply, the plain phone thank-you goes out once, phone saved", async () => {
+    knownLiveLead();
+
+    await handleIncomingMessage({
+      messageText: `חנוכה ${PAUSED_PHONE}`,
+      senderId: SENDER_ID,
+      messageId: "paused-3",
+    });
+
+    expect(classify.classifyLead).not.toHaveBeenCalled();
+    expect(outbound.sendTripReply).not.toHaveBeenCalled();
+    expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
+    expect(outbound.sendPhoneThanks).toHaveBeenCalledWith(SENDER_ID);
+    expect(dedup.updateSenderPhone).toHaveBeenCalledWith("instagram", SENDER_ID, PAUSED_PHONE);
+    expect(mondayService.updateItemPhone).toHaveBeenCalledWith(ITEM_ID, PAUSED_PHONE);
+  });
+
+  it("trip word + phone from a NEW sender → row created with her phone, no trip reply or flyer, the plain thank-you goes out once", async () => {
+    await handleIncomingMessage({
+      messageText: `חנוכה ${PAUSED_PHONE}`,
+      senderId: SENDER_ID,
+      messageId: "paused-3b",
+    });
+
+    expect(classify.classifyLead).not.toHaveBeenCalled();
+    expect(mondayService.createLeadRow).toHaveBeenCalledWith(
+      expect.objectContaining({ service: "uman", phone: PAUSED_PHONE }),
+    );
+    expect(outbound.sendTripReply).not.toHaveBeenCalled();
+    expect(outbound.sendFlyerImage).not.toHaveBeenCalled();
+    expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
+    expect(outbound.sendPhoneThanks).toHaveBeenCalledWith(SENDER_ID);
+  });
+
+  it("pending SERVICE stage, she answers אומן → pending closed, no trip stage, no trip question, service still saved", async () => {
+    givenPendingServiceStage();
+    vi.mocked(classify.classifyLead).mockResolvedValue({ ...interestedClassification, extractedPhone: null });
+
+    const result = await handleIncomingMessage({
+      messageText: "אומן",
+      senderId: SENDER_ID,
+      messageId: "paused-4",
+    });
+
+    expect(mondayService.updateItemService).toHaveBeenCalledWith(ITEM_ID, "uman");
+    expect(conversation.clearPendingClarification).toHaveBeenCalledWith("instagram", SENDER_ID);
+    expect(conversation.advanceToTripStage).not.toHaveBeenCalled();
+    expect(outbound.sendTripAsk).not.toHaveBeenCalled();
+    expect(outbound.sendTripReply).not.toHaveBeenCalled();
+    expect(result.itemId).toBe(ITEM_ID);
+  });
+
+  it("pending TRIP stage, she answers חנוכה → pending closed, no trip reply, the judge is never asked", async () => {
+    givenTripStage();
+    vi.mocked(classify.classifyLead).mockResolvedValue({ ...interestedClassification, extractedPhone: null });
+
+    const result = await handleIncomingMessage({
+      messageText: "חנוכה מתאים לי",
+      senderId: SENDER_ID,
+      messageId: "paused-5",
+    });
+
+    expect(conversation.clearPendingClarification).toHaveBeenCalledWith("instagram", SENDER_ID);
+    expect(outbound.sendTripReply).not.toHaveBeenCalled();
+    expect(outbound.sendTripAsk).not.toHaveBeenCalled();
+    expect(tripAnswer.judgeTripAnswer).not.toHaveBeenCalled();
+    expect(result.itemId).toBe(ITEM_ID);
+  });
+
+  it("pending TRIP stage, she sends only a phone → phone saved, pending closed, nothing sent", async () => {
+    givenTripStage();
+    vi.mocked(classify.classifyLead).mockResolvedValue({
+      ...notInterestedClassification,
+      extractedPhone: PAUSED_PHONE,
+    });
+
+    await handleIncomingMessage({ messageText: PAUSED_PHONE, senderId: SENDER_ID, messageId: "paused-6" });
+
+    expect(mondayService.updateItemPhone).toHaveBeenCalledWith(ITEM_ID, PAUSED_PHONE);
+    expect(conversation.clearPendingClarification).toHaveBeenCalledWith("instagram", SENDER_ID);
+    expect(tripAnswer.judgeTripAnswer).not.toHaveBeenCalled();
+    expectNoOutbound();
+  });
+
+  it("pending TRIP stage, she says she wants challah → the challah answer still goes out", async () => {
+    givenTripStage();
+    vi.mocked(classify.classifyLead).mockResolvedValue({
+      ...interestedClassification,
+      service: "challah",
+      extractedPhone: null,
+    });
+
+    await handleIncomingMessage({ messageText: "הפרשת חלה", senderId: SENDER_ID, messageId: "paused-7" });
+
+    expect(mondayService.updateItemService).toHaveBeenCalledWith(ITEM_ID, "challah");
+    expect(outbound.sendReplyDM).toHaveBeenCalledWith(SENDER_ID, {
+      service: "challah",
+      hasPhone: false,
+      answered: true,
+    });
+    expect(conversation.clearPendingClarification).toHaveBeenCalledWith("instagram", SENDER_ID);
+    expect(outbound.sendTripReply).not.toHaveBeenCalled();
+  });
+
+  it("owed comment flyer + her phone → no flyer, the mark is still consumed, one thank-you", async () => {
+    seedOwed(SENDER_ID, "hanukkah");
+    knownLiveLead();
+    vi.mocked(classify.classifyLead).mockResolvedValue(notInterestedClassification);
+
+    await handleIncomingMessage({ messageText: PHONE, senderId: SENDER_ID, messageId: "paused-8" });
+
+    expect(outbound.sendFlyerImage).not.toHaveBeenCalled();
+    expect(db.consumeOwedCommentFlyer).toHaveBeenCalledWith(SENDER_ID, "hanukkah");
+    expect(db.getOwedCommentTrips(SENDER_ID)).toEqual([]);
+    expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
+    expect(outbound.sendPhoneThanks).toHaveBeenCalledWith(SENDER_ID);
+  });
+
+  it("vague interested message, no service → the challah-or-uman question still goes out", async () => {
+    vi.mocked(classify.classifyLead).mockResolvedValue(vagueClassification);
+
+    await handleIncomingMessage({ messageText: "מעוניינת בפרטים", senderId: SENDER_ID, messageId: "paused-9" });
+
+    expect(mondayService.createLeadRow).toHaveBeenCalled();
+    expect(outbound.sendServiceQuestion).toHaveBeenCalledWith(SENDER_ID);
+    expect(outbound.sendTripAsk).not.toHaveBeenCalled();
+  });
+
+  it("new uman sender with no trip while Monday is rate-limited → queued without an open clarification, no trip question", async () => {
+    vi.mocked(mondayService.createLeadRow).mockRejectedValue(
+      new MondayRateLimitError("daily", 9000, "daily cap"),
+    );
+
+    const result = await handleIncomingMessage({
+      messageText: "אני רוצה טיסה לאומן 0501234567",
+      senderId: SENDER_ID,
+      messageId: "paused-10",
+    });
+
+    expect(result.itemId).toBeNull();
+    expect(db.enqueueMondayLead).toHaveBeenCalledWith(
+      expect.objectContaining({ senderId: SENDER_ID, service: "uman", openClarification: false }),
+    );
+    expect(outbound.sendTripAsk).not.toHaveBeenCalled();
+  });
+
+  it("control: with the switch back ON the same new uman sender is asked which trip and gets a trip-stage pending", async () => {
+    env.IG_TRIP_REPLIES_ENABLED = true;
+
+    await handleIncomingMessage({
+      messageText: "אני רוצה טיסה לאומן 0501234567",
+      senderId: SENDER_ID,
+      messageId: "paused-11",
+    });
+
+    expect(outbound.sendTripAsk).toHaveBeenCalledWith(SENDER_ID);
+    expect(stageCalls("trip")).toHaveLength(1);
   });
 });
