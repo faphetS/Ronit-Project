@@ -143,6 +143,10 @@ async function safeSendPhoneThanks(senderId: string): Promise<void> {
 
 async function safeSendTripAsk(senderId: string): Promise<void> {
   if (dmSuppressed(senderId, "sendTripAsk")) return;
+  if (!env.IG_TRIP_REPLIES_ENABLED) {
+    logger.info({ senderId }, "Trip replies paused — trip question not sent");
+    return;
+  }
   try {
     await sendTripAsk(senderId);
   } catch (err) {
@@ -151,6 +155,10 @@ async function safeSendTripAsk(senderId: string): Promise<void> {
 }
 
 async function safeSendFlyer(senderId: string, trip: Trip): Promise<void> {
+  if (!env.IG_TRIP_REPLIES_ENABLED) {
+    logger.info({ senderId, trip }, "Trip replies paused — flyer not sent");
+    return;
+  }
   try {
     await sendFlyerImage(senderId, trip);
   } catch (err) {
@@ -164,6 +172,11 @@ async function safeSendTripReply(
 ): Promise<void> {
   // Before the claim: a suppressed send must not burn the 24h slot a later real reply needs.
   if (dmSuppressed(senderId, "sendTripReply")) return;
+  // Also before the claim: a paused send must not burn the 24h slot either.
+  if (!env.IG_TRIP_REPLIES_ENABLED) {
+    logger.info({ senderId, trip: opts.trip }, "Trip replies paused — trip reply not sent");
+    return;
+  }
   try {
     // Claim BEFORE the first await. better-sqlite3 is synchronous, so this is an
     // atomic check-and-mark for concurrent webhooks in this process; marking after
@@ -214,6 +227,11 @@ async function sendFirstContactSequence(
       await safeSendTripReply(senderId, { trip, hasPhone: !!phone });
     } else {
       await safeSendTripAsk(senderId);
+    }
+    // While trip replies are paused, the PHONE_PRESENT trip reply that would have thanked her
+    // for her number does not go out — thank her plainly instead, as the known-sender path does.
+    if (!env.IG_TRIP_REPLIES_ENABLED && phone) {
+      await safeSendPhoneThanks(senderId);
     }
   } else {
     await safeSendServiceQuestion(senderId);
@@ -322,6 +340,17 @@ async function resolvePendingTripStage(
     logger.info(
       { senderId: input.senderId, mondayItemId: pending.monday_item_id },
       "Pending trip clarification — she wants challah, service switched",
+    );
+    return { itemId: pending.monday_item_id, classification };
+  }
+
+  // Paused between trips: close the open question quietly (the phone and re-file above still
+  // happened) and never consult the judge — there is no trip to answer with.
+  if (!env.IG_TRIP_REPLIES_ENABLED) {
+    clearPendingClarification("instagram", input.senderId!);
+    logger.info(
+      { senderId: input.senderId, mondayItemId: pending.monday_item_id },
+      "Trip replies paused — open trip question closed without a reply",
     );
     return { itemId: pending.monday_item_id, classification };
   }
@@ -511,7 +540,13 @@ async function processClassifiedMessage(
           // uman — ask WHICH trip, unless she already named one in this message or gave a date
           // earlier (remembered on the pending). Her answer's own trip wins over the remembered one.
           const trip = detectTrip(input.messageText) ?? opts.tripHint ?? pending.trip ?? null;
-          if (trip !== null) {
+          if (!env.IG_TRIP_REPLIES_ENABLED) {
+            clearPendingClarification("instagram", input.senderId!);
+            logger.info(
+              { senderId: input.senderId, mondayItemId: pending.monday_item_id },
+              "Trip replies paused — uman answered, conversation closed without the trip question",
+            );
+          } else if (trip !== null) {
             await safeSendTripReply(input.senderId!, { trip, hasPhone });
             clearPendingClarification("instagram", input.senderId!);
             logger.info(
@@ -841,8 +876,9 @@ async function processClassifiedMessage(
           phone,
           trip,
         });
-      } else if (effectiveService === "uman" && trip === null) {
-        // Service is known (uman) but the trip is not — ask which trip.
+      } else if (effectiveService === "uman" && trip === null && env.IG_TRIP_REPLIES_ENABLED) {
+        // Service is known (uman) but the trip is not — ask which trip. While paused no
+        // "which trip?" conversation is opened, so nothing stale fires when the pause lifts.
         upsertPendingClarification({
           platform: "instagram",
           senderId: input.senderId,
@@ -866,7 +902,9 @@ async function processClassifiedMessage(
       // is still outstanding — i.e. whenever we're not already fully answered
       // (challah, or uman + known trip). A vague lead can carry a date-trip, so the
       // service question is outstanding regardless of `trip`.
-      const openClarification = effectiveService === null || (effectiveService === "uman" && trip === null);
+      const openClarification =
+        effectiveService === null ||
+        (effectiveService === "uman" && trip === null && env.IG_TRIP_REPLIES_ENABLED);
       const openClarificationStage: "service" | "trip" = effectiveService === "uman" ? "trip" : "service";
 
       enqueueMondayLead({
@@ -947,8 +985,11 @@ async function processTripTrigger(
   try {
     // The PHONE_PRESENT trip reply already says "תודה, ניצור קשר בהקדם", so a
     // separate thanks bubble would duplicate it — but when the 24h guard is about
-    // to block the reply, the thanks must still go out or she gets nothing.
-    return await processClassifiedMessage(input, classification, { skipPhoneThanks: replyDue });
+    // to block the reply, the thanks must still go out or she gets nothing. The same
+    // holds while trip replies are paused.
+    return await processClassifiedMessage(input, classification, {
+      skipPhoneThanks: replyDue && env.IG_TRIP_REPLIES_ENABLED,
+    });
   } finally {
     await safeSendTripReply(senderId, { trip, hasPhone });
   }
