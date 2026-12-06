@@ -440,6 +440,11 @@ const envSchema = z.object({
     .default(
       "לא הצלחנו לקרוא את הדרכון מהתמונה. אפשר לשלוח שוב צילום של עמוד הפרטים? חשוב שכל העמוד ייכנס לתמונה, כולל שתי השורות שבתחתית, ושלא יהיה סנוור 🙏",
     ),
+  // GreenAPI, read-only, for passport photos (docs/superpowers/specs/2026-12-06-passport-greenapi-readonly-design.md).
+  // The instance's host from GreenAPI's console (e.g. https://7103.api.greenapi.com); the id and the token are secrets.
+  GREENAPI_API_URL: z.preprocess((v) => (v === "" ? undefined : v), z.string().url().optional()),
+  GREENAPI_INSTANCE_ID: z.preprocess((v) => (v === "" ? undefined : v), z.string().optional()),
+  GREENAPI_API_TOKEN: z.preprocess((v) => (v === "" ? undefined : v), z.string().optional()),
   // Birthday + holiday greetings: queueing and sending. Off by default.
   GREETINGS_ENABLED: z.string().default("false").transform((v) => v === "true"),
   // How greetings leave. "dry-run" sends nothing (messages are logged and marked skipped,
