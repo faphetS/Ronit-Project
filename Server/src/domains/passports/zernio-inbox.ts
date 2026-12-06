@@ -1,6 +1,9 @@
 import { env } from "../../config/env.js";
 import { ZernioError, type ZernioConfig } from "../greetings/zernio.client.js";
 import type { PhotoSource } from "./photo-worker.js";
+import { MAX_PHOTO_BYTES, photoTypeOf, type PhotoType } from "./photo-file.js";
+
+export { MAX_PHOTO_BYTES, PHOTO_TYPES, isPhotoType, photoTypeOf, type PhotoType } from "./photo-file.js";
 
 /**
  * Zernio's inbox, for passport photos: a photo a customer sent, and the reply in their
@@ -10,24 +13,6 @@ import type { PhotoSource } from "./photo-worker.js";
 
 /** Where Zernio hands out a WhatsApp message's media. Nothing else in an event is ever fetched. */
 export const MEDIA_PATH = /^\/v1\/whatsapp\/media\/(?!\.{1,2}$)[A-Za-z0-9._:=-]{1,200}$/;
-
-export const PHOTO_TYPES = ["image/jpeg", "image/png", "image/webp"] as const;
-export type PhotoType = (typeof PHOTO_TYPES)[number];
-
-/** WhatsApp's own limit for images is 5 MB; a photo sent as a file can be bigger. */
-export const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
-
-export function isPhotoType(value: string | null | undefined): value is PhotoType {
-  return typeof value === "string" && (PHOTO_TYPES as readonly string[]).includes(value);
-}
-
-/** The photo type a file's first bytes show, or null when it isn't a JPEG, PNG or WebP. */
-export function photoTypeOf(bytes: Buffer): PhotoType | null {
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
-  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
-  if (bytes.length >= 12 && bytes.toString("latin1", 0, 4) === "RIFF" && bytes.toString("latin1", 8, 12) === "WEBP") return "image/webp";
-  return null;
-}
 
 export interface ZernioInbox {
   /** A photo's bytes and type; only a path of the form /v1/whatsapp/media/<id> is fetched. */
