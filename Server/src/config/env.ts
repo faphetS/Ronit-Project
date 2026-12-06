@@ -426,9 +426,9 @@ const envSchema = z.object({
   PASSPORT_MIN_CONFIDENCE: z.coerce.number().min(0).max(1).default(0.8),
   // Retry failed passport intakes every 5 minutes. Off until a WhatsApp connection carries photos.
   PASSPORTS_ENABLED: z.string().default("false").transform((v) => v === "true"),
-  // Passport photos from WhatsApp, through Zernio (docs/superpowers/specs/2026-11-05-passport-whatsapp-design.md):
-  // "off"; "test" reads and answers only RONIT_WA_ALLOWED_NUMBERS; "live" everyone. Needs PASSPORTS_ENABLED,
-  // PASSPORT_FILES_KEY and the Zernio settings below.
+  // Passport photos from WhatsApp, read through GreenAPI (docs/superpowers/specs/2026-12-06-passport-greenapi-readonly-design.md):
+  // "off"; "test" reads only RONIT_WA_ALLOWED_NUMBERS; "live" everyone. Nothing is ever sent. Needs PASSPORTS_ENABLED,
+  // PASSPORT_FILES_KEY and the GREENAPI_* settings.
   PASSPORTS_WHATSAPP: z.enum(["off", "test", "live"]).default("off"),
   // The passport photos' encryption key: 32 random bytes, base64 (openssl rand -base64 32). Kept only here and in
   // the team's password manager; a lost key means lost photos. Without it no passport photo is saved.

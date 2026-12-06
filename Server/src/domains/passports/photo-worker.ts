@@ -4,8 +4,10 @@ import type { Db } from "../../config/pg.js";
 import type { PassportReading } from "../../lib/passport-reader.js";
 import { intakeDepsFromEnv, receivePassportPhoto, shownName, type IntakeDeps, type IntakeReply } from "./passport.intake.service.js";
 import { verifyReading } from "./passport.verify.js";
-import { REPLY_WINDOW_MS, photoIntakeFromEnv } from "./whatsapp-photos.js";
-import { zernioInboxFromEnv, zernioPhotoSource, type PhotoType } from "./zernio-inbox.js";
+import { REPLY_WINDOW_MS } from "./whatsapp-photos.js";
+import { greenApiFromEnv } from "./greenapi-client.js";
+import { createGreenApiPhotoSource, greenApiPhotoSettingsFromEnv } from "./greenapi-photos.js";
+import type { PhotoType } from "./photo-file.js";
 
 /**
  * Reads the passport photos that customers send on WhatsApp: downloads each one from its source and
@@ -251,15 +253,21 @@ export function kickPhotoWorker(): void {
   registered?.run().catch((err: unknown) => logger.error({ err }, "Passport photo worker failed"));
 }
 
-/** The worker's dependencies from the environment, or null while the WhatsApp intake is off. Phase 1 sends nothing. */
+/** The worker's dependencies from the environment, or null while the WhatsApp intake is off. Phase 1 reads through GreenAPI and sends nothing. */
 export function photoWorkerDepsFromEnv(db: Db): PhotoWorkerDeps | null {
-  if (!photoIntakeFromEnv()) return null;
-  const inbox = zernioInboxFromEnv();
-  if (!inbox) return null;
+  if (!greenApiPhotoSettingsFromEnv()) return null;
+  const client = greenApiFromEnv();
+  if (!client) return null;
   return {
     intake: intakeDepsFromEnv(db),
-    source: zernioPhotoSource(inbox),
+    source: createGreenApiPhotoSource(client, { allowLocalHttp: sandboxLinks() }),
+    // Read-only: no reply is recorded, and none is sent.
     sender: null,
     texts: { received: env.PASSPORT_MSG_RECEIVED, unreadable: env.PASSPORT_MSG_UNREADABLE },
   };
+}
+
+/** Only the sandbox's stand-in serves files over http, on this computer, and never in production. */
+function sandboxLinks(): boolean {
+  return env.NODE_ENV !== "production" && /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(env.GREENAPI_API_URL ?? "");
 }

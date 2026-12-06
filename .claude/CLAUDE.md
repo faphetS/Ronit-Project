@@ -236,13 +236,13 @@ Status of each integration. When a new decision is made, update this section and
 ### Passports + greetings (the dashboard's automations)
 - **Status (2026-11-02):** built, and off by default (`PASSPORTS_ENABLED`, `GREETINGS_ENABLED`). The WhatsApp connection is undecided: the `ronit-send` gateway carries no photos, and the PRD names DualHook.
 - **Passports** ([domains/passports/](Server/src/domains/passports/)):
-  - Photos now arrive on WhatsApp through Zernio ([spec](docs/superpowers/specs/2026-11-05-passport-whatsapp-design.md)); off unless `PASSPORTS_WHATSAPP` is `test` or `live`.
+  - Photos arrive on Ronit's WhatsApp and are read through GreenAPI, read-only ([spec](docs/superpowers/specs/2026-12-06-passport-greenapi-readonly-design.md)): the server pulls GreenAPI's queue ([greenapi-puller.ts](Server/src/domains/passports/greenapi-puller.ts)), files each passport photo, and sends nothing: no replies, no read receipts, no online status. Its client knows five read methods only. Off unless `PASSPORTS_WHATSAPP` is `test` or `live` and `GREENAPI_*` are set; it reads nothing while GreenAPI's settings would show activity. Zernio's photo path ([first design](docs/superpowers/specs/2026-11-05-passport-whatsapp-design.md)) is built but not wired.
   - A photo is saved to `PASSPORT_FILES_DIR` (`/data/passports`), encrypted with `PASSPORT_FILES_KEY`.
   - `OPENROUTER_PASSPORT_MODEL` reads it, with `provider.data_collection: "deny"`.
   - The details are written only when the MRZ check digits hold ([lib/passport-mrz.ts](Server/src/lib/passport-mrz.ts)).
   - Matching is by name, as the PRD says: one namesake gets the passport; none gets a new card with the sender's number; ambiguous goes to review.
   - Reasons are stored as codes.
-  - A local sandbox runs the whole bot without Zernio: `npm run sandbox` in `Server/` ([spec](docs/superpowers/specs/2026-11-08-passport-sandbox-design.md)).
+  - A local sandbox runs the whole bot with a stand-in GreenAPI: `npm run sandbox` in `Server/` ([spec](docs/superpowers/specs/2026-11-08-passport-sandbox-design.md)).
   - To feed one by hand, use `docker exec root-crm-1 node dist/scripts/ingest-passport.js --file /data/inbox/x.jpg --phone 05…`.
 - **Greetings** ([domains/greetings/](Server/src/domains/greetings/)):
   - Birthdays are queued hourly, by the Shabbat rule.

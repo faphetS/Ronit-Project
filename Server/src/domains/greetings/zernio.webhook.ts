@@ -6,7 +6,7 @@ import { logger } from "../../config/logger.js";
 import type { Db, Queryable } from "../../config/pg.js";
 import { crmDatabase } from "../../db/startup.js";
 import { kickPhotoWorker } from "../passports/photo-worker.js";
-import { photoIntakeFromEnv, storeIncomingPhotos, type IncomingMessageEvent, type PhotoIntakeSettings } from "../passports/whatsapp-photos.js";
+import { storeIncomingPhotos, type IncomingMessageEvent, type PhotoIntakeSettings } from "../passports/whatsapp-photos.js";
 import { applyTemplateStatus } from "./whatsapp-templates.js";
 import { isTemplateStatus } from "./zernio.client.js";
 
@@ -94,7 +94,8 @@ const envDeps: ZernioWebhookDeps = {
   secret: () => env.ZERNIO_WEBHOOK_SECRET,
   accountId: () => env.ZERNIO_WHATSAPP_ACCOUNT_ID,
   now: () => new Date(),
-  photoIntake: photoIntakeFromEnv,
+  // Phase 1 reads passport photos through GreenAPI (passports/greenapi-puller.ts); Zernio's photo path waits for phase 2.
+  photoIntake: () => null,
   photosArrived: kickPhotoWorker,
 };
 
