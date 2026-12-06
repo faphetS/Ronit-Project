@@ -864,9 +864,9 @@ export function createDemoServices(me: StaffUser): DataServices {
     }
   };
   const intakes: PassportIntake[] = [
-    { id: "i-1", name: customerName(customers[0]), phone: customers[0].phone, receivedAt: iso(daysAgo(0, "09:12")), result: "matched", reason: "name", customerId: customers[0].id },
-    { id: "i-2", name: customerName(customers[8]), phone: customers[8].phone, receivedAt: iso(daysAgo(0, "08:40")), result: "new-card", reason: "no-match", customerId: customers[8].id },
-    { id: "i-3", name: "גילה אדלר", phone: "0547712093", receivedAt: iso(daysAgo(0, "07:58")), result: "needs-review", reason: "ambiguous", customerId: null },
+    { id: "i-1", name: customerName(customers[0]), phone: customers[0].phone, receivedAt: iso(daysAgo(0, "09:12")), result: "matched", reason: "name", customerId: customers[0].id, asked: false },
+    { id: "i-2", name: customerName(customers[8]), phone: customers[8].phone, receivedAt: iso(daysAgo(0, "08:40")), result: "new-card", reason: "no-match", customerId: customers[8].id, asked: false },
+    { id: "i-3", name: "גילה אדלר", phone: "0547712093", receivedAt: iso(daysAgo(0, "07:58")), result: "needs-review", reason: "ambiguous", customerId: null, asked: false },
   ];
 
   return {

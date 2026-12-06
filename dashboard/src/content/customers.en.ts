@@ -24,7 +24,7 @@ export const customersCopy: Widen<typeof he> = {
       matched: "Added to the existing card",
       "new-card": "New card opened",
       "needs-review": "Needs a review",
-      unreadable: "Asked for a clearer photo",
+      unreadable: "Needs a clearer photo",
     },
     resultShort: {
       matched: "Matched",
@@ -188,6 +188,8 @@ export const customersCopy: Widen<typeof he> = {
       "needs-review": (reason) => `${reason}. The passport is waiting for a manual review.`,
       unreadable: (reason) => `${reason}. We asked for a clearer photo.`,
     },
+    askForClearer: (reason) => `${reason}. Ask the customer for a clearer photo.`,
+    askForClearerPhone: (reason) => `${reason}. Ask for a clearer photo.`,
     missingTitle: "No passport yet",
     missingBody: "When the passport photo arrives on WhatsApp, its details will come in here automatically.",
     mondayTitle: { yes: "Marked as having a passport", "in-progress": "Passport marked as being issued" },

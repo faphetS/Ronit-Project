@@ -41,9 +41,9 @@ const STATS: OverviewStats = {
 
 /** Passports that arrived on WhatsApp today; one waits for review. */
 const INTAKES: PassportIntake[] = [
-  { id: "i-1", name: "שרה כהן", phone: "0526120418", receivedAt: "2026-10-28T12:32:00.000Z", result: "matched", reason: "name", customerId: "c-sara-cohen" },
-  { id: "i-2", name: "לאה ברגר", phone: "0549981120", receivedAt: "2026-10-28T09:20:00.000Z", result: "new-card", reason: "no-match", customerId: "c-lea-berger" },
-  { id: "i-3", name: "פנינה לוי", phone: "0545520077", receivedAt: "2026-10-28T08:05:00.000Z", result: "needs-review", reason: "ambiguous", customerId: null },
+  { id: "i-1", name: "שרה כהן", phone: "0526120418", receivedAt: "2026-10-28T12:32:00.000Z", result: "matched", reason: "name", customerId: "c-sara-cohen", asked: false },
+  { id: "i-2", name: "לאה ברגר", phone: "0549981120", receivedAt: "2026-10-28T09:20:00.000Z", result: "new-card", reason: "no-match", customerId: "c-lea-berger", asked: false },
+  { id: "i-3", name: "פנינה לוי", phone: "0545520077", receivedAt: "2026-10-28T08:05:00.000Z", result: "needs-review", reason: "ambiguous", customerId: null, asked: false },
 ];
 
 function customer(id: string): Customer {

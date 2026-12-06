@@ -190,6 +190,8 @@ export interface PassportIntake {
   result: IntakeResult;
   reason: string;
   customerId: string | null;
+  /** Whether the customer was really asked for a clearer photo: a reply went out. Phase 1 only reads, so never. */
+  asked: boolean;
 }
 
 /** One flight of a trip. Date and time are the local departure time at the origin, as on the ticket. */

@@ -123,7 +123,7 @@ export const overview = {
     /** Under a new lead's name: where she came from and what she asked about. */
     lead: (source: string, service: string | null) => (service ? `ליד חדש · ${source} · ${service}` : `ליד חדש · ${source}`),
     registration: (group: string) => `נרשמה · ${group}`,
-    passport: { matched: "דרכון נקלט לכרטיס", "new-card": "דרכון פתח כרטיס חדש", "needs-review": "דרכון ממתין לבדיקה", unreadable: "ביקשנו צילום דרכון ברור יותר" } satisfies Record<IntakeResult, string>,
+    passport: { matched: "דרכון נקלט לכרטיס", "new-card": "דרכון פתח כרטיס חדש", "needs-review": "דרכון ממתין לבדיקה", unreadable: "דרכון לא נקרא, צריך צילום ברור יותר" } satisfies Record<IntakeResult, string>,
     importTitle: "רענון נתונים",
     importDetail: (leads: string, customers: string) => `${leads} לידים · ${customers} לקוחות`,
   },

@@ -27,7 +27,7 @@ export const customersCopy = {
       matched: "נוסף לכרטיס הקיים",
       "new-card": "נפתח כרטיס חדש",
       "needs-review": "דורש בדיקה",
-      unreadable: "ביקשנו צילום ברור יותר",
+      unreadable: "צריך צילום ברור יותר",
     } satisfies Record<IntakeResult, string>,
     resultShort: {
       matched: "התאמה",
@@ -198,6 +198,9 @@ export const customersCopy = {
       "needs-review": (reason: string) => `${reason}. הדרכון ממתין לבדיקה ידנית.`,
       unreadable: (reason: string) => `${reason}. ביקשנו צילום ברור יותר.`,
     } satisfies Record<IntakeResult, (reason: string) => string>,
+    /** An unreadable passport when nobody asked the customer for a clearer photo (phase 1 only reads). */
+    askForClearer: (reason: string) => `${reason}. כדאי לבקש מהלקוח צילום ברור יותר.`,
+    askForClearerPhone: (reason: string) => `${reason}. כדאי לבקש צילום ברור יותר.`,
     missingTitle: "עוד לא התקבל דרכון",
     missingBody: "כשצילום הדרכון יגיע בוואטסאפ, הפרטים ייקלטו כאן אוטומטית.",
     /** No passport on file, but the trip list marks one. */

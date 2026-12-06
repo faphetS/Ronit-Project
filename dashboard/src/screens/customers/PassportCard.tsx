@@ -17,7 +17,7 @@ import { SectionHeader } from "../../ui/SectionHeader";
 import { StatusTag } from "../../ui/StatusTag";
 import { Surface } from "../../ui/Surface";
 import { useToast } from "../../ui/toast-context";
-import { calendarDay, fullName, initialOf, passportState, reasonWords, yearOf } from "./customer-helpers";
+import { calendarDay, fullName, initialOf, intakeMatchLine, passportState, reasonWords, yearOf } from "./customer-helpers";
 
 /** The small eye beside the masked passport number. Its hit area reaches past the 28px circle. */
 function RevealToggle({ shown, pending, onShow, onHide }: { shown: boolean; pending: boolean; onShow: () => void; onHide: () => void }) {
@@ -196,7 +196,15 @@ export function PassportCard({ customer, groupLabel, intake, canView, compact = 
   else tag = <StatusTag tone="warning">{copy.passport.expiredOn(date(passport.expiryDate))}</StatusTag>;
 
   const received = passport ? copy.passport.received[passport.receivedVia](receivedAt(new Date(passport.receivedAt))) : null;
-  const match = intake ? (compact ? copy.passport.matchPhone : copy.passport.match)[intake.result](reasonWords(copy.inbox.reason, intake.reason)) : null;
+  const match = intake
+    ? intakeMatchLine(
+        intake,
+        reasonWords(copy.inbox.reason, intake.reason),
+        compact
+          ? { match: copy.passport.matchPhone, askForClearer: copy.passport.askForClearerPhone }
+          : { match: copy.passport.match, askForClearer: copy.passport.askForClearer },
+      )
+    : null;
 
   const header = compact ? (
     <>

@@ -266,6 +266,8 @@ export interface PassportIntakeDto {
   /** A reason code from the intake (passports domain); the dashboard words it. */
   reason: string;
   customerId: string | null;
+  /** Whether the customer was really asked for a clearer photo: a reply went out. Phase 1 only reads, so never. */
+  asked: boolean;
 }
 
 /** Passports that arrived on WhatsApp, newest first. Other photos, failed ones and photos still being read stay out. */
@@ -278,10 +280,11 @@ export async function listIntakes(db: Queryable): Promise<PassportIntakeDto[]> {
     status: string;
     reason: string | null;
     customer_id: string | null;
+    reply_sent_at: Date | null;
     first_name: string | null;
     last_name: string | null;
   }>(
-    `SELECT i.id, i.sender_name, i.sender_phone, i.received_at, i.status, i.reason, i.customer_id, c.first_name, c.last_name
+    `SELECT i.id, i.sender_name, i.sender_phone, i.received_at, i.status, i.reason, i.customer_id, i.reply_sent_at, c.first_name, c.last_name
      FROM passport_intakes i LEFT JOIN customers c ON c.id = i.customer_id
      WHERE i.status IN ('matched', 'new-card', 'needs-review', 'unreadable')
      ORDER BY i.received_at DESC LIMIT 100`,
@@ -294,6 +297,7 @@ export async function listIntakes(db: Queryable): Promise<PassportIntakeDto[]> {
     result: row.status as IntakeResult,
     reason: row.reason ?? row.status,
     customerId: row.customer_id,
+    asked: row.reply_sent_at !== null,
   }));
 }
 

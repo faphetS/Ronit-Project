@@ -110,7 +110,7 @@ export const overview: Widen<typeof he> = {
     empty: "No activity yet",
     lead: (source, service) => (service ? `New lead · ${source} · ${service}` : `New lead · ${source}`),
     registration: (group) => `Registered · ${group}`,
-    passport: { matched: "Passport added to her card", "new-card": "Passport opened a new card", "needs-review": "Passport waiting for review", unreadable: "Asked for a clearer passport photo" },
+    passport: { matched: "Passport added to her card", "new-card": "Passport opened a new card", "needs-review": "Passport waiting for review", unreadable: "Passport unreadable, needs a clearer photo" },
     importTitle: "Data refresh",
     importDetail: (leads, customers) => `${leads} leads · ${customers} customers`,
   },
