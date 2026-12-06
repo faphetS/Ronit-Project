@@ -8,6 +8,7 @@ const ENV = vi.hoisted(() => ({
   IG_PROFESSIONAL_ACCOUNT_ID: "ownerself",
   IG_COMMENT_REPLY_MAX_PER_HOUR: 30,
   IG_COMMENT_KNIFE_MEDIA_ID: "knife-media-1",
+  MONDAY_BOARD_CRM_ID: "crm-board",
   IG_MSG_COMMENT_REPLY_SENT: "SENT-REPLY",
   IG_MSG_COMMENT_REPLY_BLOCKED: "BLOCKED-REPLY",
 }));
@@ -36,6 +37,8 @@ vi.mock("../../config/db.js", () => ({
   enqueueMondayLead: vi.fn(),
   markOwedCommentFlyer: vi.fn(),
   getOwedCommentTrips: vi.fn().mockReturnValue([]),
+  wasUmanCommentDmSentRecently: vi.fn().mockReturnValue(false),
+  markUmanCommentDm: vi.fn(),
 }));
 
 // The real detector, wrapped so a test can force a verdict and prove the order of
@@ -49,6 +52,13 @@ vi.mock("../monday/monday.service.js", () => ({
   createLeadRow: vi.fn().mockResolvedValue({ itemId: "item-1" }),
   updateLastIgMessage: vi.fn().mockResolvedValue(undefined),
   getItemBoardAndGroup: vi.fn().mockResolvedValue(null),
+  leadGroupForPhone: vi.fn((phone: string | null | undefined) => (phone ? "NEW_LEADS" : "NO_PHONE")),
+  moveItemToGroup: vi.fn().mockResolvedValue(undefined),
+  updateItemService: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock("../monday/monday.webhook.service.js", () => ({
+  findLeadOnActiveServiceBoards: vi.fn().mockResolvedValue(null),
 }));
 
 vi.mock("./meta.outbound.service.js", () => ({
@@ -64,6 +74,7 @@ import { handleIncomingComment, drainCommentQueue, resetCommentDrainPause } from
 import * as outbound from "./meta.outbound.service.js";
 import * as metaService from "./meta.service.js";
 import * as monday from "../monday/monday.service.js";
+import * as mondayWebhook from "../monday/monday.webhook.service.js";
 import * as dedup from "../../lib/dedup.js";
 import * as db from "../../config/db.js";
 import * as tripLib from "../../lib/trip.js";
@@ -128,9 +139,15 @@ beforeEach(() => {
   vi.mocked(db.countCommentDmsSentLastHour).mockReturnValue(0);
   vi.mocked(db.expireOldQueuedComments).mockReturnValue([]);
   vi.mocked(db.getOwedCommentTrips).mockReturnValue([]);
+  vi.mocked(db.wasUmanCommentDmSentRecently).mockReset().mockReturnValue(false);
   vi.mocked(tripLib.detectTripTrigger).mockReset(); // back to the real detector, no queued once-verdicts
   vi.mocked(monday.getItemBoardAndGroup).mockResolvedValue(null);
   vi.mocked(monday.createLeadRow).mockResolvedValue({ itemId: "item-1" });
+  vi.mocked(monday.updateLastIgMessage).mockReset().mockResolvedValue(undefined);
+  vi.mocked(monday.moveItemToGroup).mockReset().mockResolvedValue(undefined);
+  vi.mocked(monday.updateItemService).mockReset().mockResolvedValue(undefined);
+  vi.mocked(monday.leadGroupForPhone).mockImplementation((phone) => (phone ? "NEW_LEADS" : "NO_PHONE"));
+  vi.mocked(mondayWebhook.findLeadOnActiveServiceBoards).mockReset().mockResolvedValue(null);
   vi.mocked(outbound.sendCommentPrivateReply).mockReset().mockResolvedValue("sent");
   vi.mocked(outbound.postCommentReply).mockReset().mockResolvedValue(true);
   vi.mocked(metaService.recordTripCommentLead).mockReset().mockResolvedValue(undefined);
@@ -386,13 +403,18 @@ describe("drainCommentQueue — paced send", () => {
     expect(db.deleteQueuedComment).not.toHaveBeenCalled();
   });
 
-  it("commenter already a live lead → skip DM, dequeue", async () => {
+  it("commenter already a live lead → DM sent, no duplicate row, her row updated, dequeue", async () => {
     vi.mocked(db.getQueuedComments).mockReturnValue([queued()]);
     vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: "existing", phone: null });
-    vi.mocked(monday.getItemBoardAndGroup).mockResolvedValue({ boardId: "b", groupId: "g", service: "אומן" });
+    vi.mocked(monday.getItemBoardAndGroup).mockResolvedValue({
+      boardId: "crm-board",
+      groupId: "NO_PHONE",
+      service: "אומן",
+    });
     await drainCommentQueue();
-    expect(outbound.sendCommentPrivateReply).not.toHaveBeenCalled();
+    expect(outbound.sendCommentPrivateReply).toHaveBeenCalledWith("c-1", "commenter-1", "uman");
     expect(monday.createLeadRow).not.toHaveBeenCalled();
+    expect(monday.updateLastIgMessage).toHaveBeenCalledWith("existing", "אומן");
     expect(db.deleteQueuedComment).toHaveBeenCalledWith(1);
   });
 
@@ -446,15 +468,12 @@ describe("drainCommentQueue — paced send", () => {
     expect(db.deleteQueuedComment).toHaveBeenCalledWith(1);
   });
 
-  it("processQueuedComment throws unexpectedly (e.g. getItemBoardAndGroup rejects) → bumped with backoff, loop continues to the next item", async () => {
+  it("processQueuedComment throws unexpectedly (e.g. the send rejects) → bumped with backoff, loop continues to the next item", async () => {
     vi.mocked(db.getQueuedComments).mockReturnValue([
       queued({ id: 1, comment_id: "c-1", commenter_id: "commenter-1" }),
       queued({ id: 2, comment_id: "c-2", commenter_id: "commenter-2" }),
     ]);
-    vi.mocked(dedup.findKnownSender)
-      .mockReturnValueOnce({ monday_item_id: "existing-item", phone: null })
-      .mockReturnValueOnce(null);
-    vi.mocked(monday.getItemBoardAndGroup).mockRejectedValueOnce(new Error("monday down"));
+    vi.mocked(outbound.sendCommentPrivateReply).mockRejectedValueOnce(new Error("monday down"));
 
     await drainCommentQueue();
 
@@ -467,8 +486,7 @@ describe("drainCommentQueue — paced send", () => {
 
   it("an unexpected error on the 8th attempt → the row is deleted (same cap as a transient failure), not bumped", async () => {
     vi.mocked(db.getQueuedComments).mockReturnValue([queued({ attempt_count: 7 })]);
-    vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: "existing-item", phone: null });
-    vi.mocked(monday.getItemBoardAndGroup).mockRejectedValueOnce(new Error("monday down"));
+    vi.mocked(outbound.sendCommentPrivateReply).mockRejectedValueOnce(new Error("monday down"));
 
     await drainCommentQueue();
 
@@ -486,6 +504,213 @@ describe("drainCommentQueue — paced send", () => {
     expect(dedup.findKnownSender).not.toHaveBeenCalled();
     expect(dedup.upsertKnownSender).not.toHaveBeenCalled();
     expect(db.deleteQueuedComment).toHaveBeenCalledWith(1);
+  });
+});
+
+describe("drainCommentQueue — אומן kind: everyone gets the message, once per 7 days", () => {
+  const CRM = "crm-board";
+  const KNOWN = { monday_item_id: "item-9", phone: null as string | null };
+
+  function existingLead(opts: {
+    phone?: string | null;
+    groupId?: string;
+    service?: string | null;
+    boardId?: string;
+  } = {}): void {
+    vi.mocked(dedup.findKnownSender).mockReturnValue({ ...KNOWN, phone: opts.phone ?? null });
+    vi.mocked(monday.getItemBoardAndGroup).mockResolvedValue({
+      boardId: opts.boardId ?? CRM,
+      groupId: opts.groupId ?? "SOME_OTHER_GROUP",
+      service: opts.service === undefined ? "אומן" : opts.service,
+    });
+  }
+
+  beforeEach(() => {
+    vi.mocked(db.getQueuedComments).mockReturnValue([queued()]);
+  });
+
+  it("1. new commenter → DM with kind uman, lead + known sender, 7-day mark, comment marked, dequeued", async () => {
+    await drainCommentQueue();
+
+    expect(outbound.sendCommentPrivateReply).toHaveBeenCalledWith("c-1", "commenter-1", "uman");
+    expect(monday.createLeadRow).toHaveBeenCalledTimes(1);
+    expect(dedup.upsertKnownSender).toHaveBeenCalledWith(
+      expect.objectContaining({ senderId: "commenter-1", mondayItemId: "item-1" }),
+    );
+    expect(db.markUmanCommentDm).toHaveBeenCalledWith("commenter-1");
+    expect(dedup.markMessageProcessed).toHaveBeenCalledWith("ig_comment", "c-1");
+    expect(db.deleteQueuedComment).toHaveBeenCalledWith(1);
+    expect(mondayWebhook.findLeadOnActiveServiceBoards).toHaveBeenCalledWith("uman", [], "tester");
+  });
+
+  it("2. existing live lead without a phone in another group → DM, no new row, comment recorded, moved to the no-phone group", async () => {
+    existingLead({ phone: null, groupId: "SOME_OTHER_GROUP" });
+
+    await drainCommentQueue();
+
+    expect(outbound.sendCommentPrivateReply).toHaveBeenCalledTimes(1);
+    expect(monday.createLeadRow).not.toHaveBeenCalled();
+    expect(dedup.upsertKnownSender).not.toHaveBeenCalled();
+    expect(monday.updateLastIgMessage).toHaveBeenCalledWith("item-9", "אומן");
+    expect(monday.moveItemToGroup).toHaveBeenCalledWith("item-9", "NO_PHONE");
+    expect(db.markUmanCommentDm).toHaveBeenCalledWith("commenter-1");
+    expect(mondayWebhook.findLeadOnActiveServiceBoards).not.toHaveBeenCalled();
+    expect(db.deleteQueuedComment).toHaveBeenCalledWith(1);
+  });
+
+  it("3. existing live lead WITH a phone already in the new-leads group → DM, not moved", async () => {
+    existingLead({ phone: "972501234567", groupId: "NEW_LEADS" });
+
+    await drainCommentQueue();
+
+    expect(outbound.sendCommentPrivateReply).toHaveBeenCalledTimes(1);
+    expect(monday.moveItemToGroup).not.toHaveBeenCalled();
+    expect(db.deleteQueuedComment).toHaveBeenCalledWith(1);
+  });
+
+  it("4. an empty service on her row is set to uman; a service already set is left alone", async () => {
+    existingLead({ service: null });
+    await drainCommentQueue();
+    expect(monday.updateItemService).toHaveBeenCalledWith("item-9", "uman");
+
+    vi.mocked(monday.updateItemService).mockClear();
+    vi.mocked(db.getQueuedComments).mockReturnValue([queued({ id: 2, comment_id: "c-2" })]);
+    existingLead({ service: "חלה" });
+    await drainCommentQueue();
+    expect(monday.updateItemService).not.toHaveBeenCalled();
+  });
+
+  it("5. already messaged in the last 7 days → no DM, NOT marked as sent, dequeued, no new row", async () => {
+    vi.mocked(db.wasUmanCommentDmSentRecently).mockReturnValue(true);
+
+    await drainCommentQueue();
+
+    expect(db.wasUmanCommentDmSentRecently).toHaveBeenCalledWith("commenter-1");
+    expect(outbound.sendCommentPrivateReply).not.toHaveBeenCalled();
+    // nothing went out, so no ig_comment mark: it would eat a slot of the hourly DM cap
+    expect(dedup.markMessageProcessed).not.toHaveBeenCalled();
+    expect(db.markUmanCommentDm).not.toHaveBeenCalled();
+    expect(monday.createLeadRow).not.toHaveBeenCalled();
+    expect(db.deleteQueuedComment).toHaveBeenCalledWith(1);
+    expect(db.bumpQueuedComment).not.toHaveBeenCalled();
+  });
+
+  it("5b. inside the 7 days an existing lead's row is still refreshed with the new comment, and a Monday failure there never retries the row", async () => {
+    vi.mocked(db.wasUmanCommentDmSentRecently).mockReturnValue(true);
+    existingLead({ groupId: "SOME_OTHER_GROUP" });
+    vi.mocked(monday.updateLastIgMessage).mockRejectedValue(new Error("monday down"));
+
+    await drainCommentQueue();
+
+    expect(outbound.sendCommentPrivateReply).not.toHaveBeenCalled();
+    expect(monday.updateLastIgMessage).toHaveBeenCalledWith("item-9", "אומן");
+    expect(monday.moveItemToGroup).toHaveBeenCalledWith("item-9", "NO_PHONE");
+    expect(db.deleteQueuedComment).toHaveBeenCalledWith(1);
+    expect(db.bumpQueuedComment).not.toHaveBeenCalled();
+  });
+
+  it("6. a new commenter already booked on the active Uman board → DM, but no CRM row and no known sender", async () => {
+    vi.mocked(mondayWebhook.findLeadOnActiveServiceBoards).mockResolvedValue({
+      itemId: "svc-1",
+      boardId: "uman-board",
+    });
+
+    await drainCommentQueue();
+
+    expect(outbound.sendCommentPrivateReply).toHaveBeenCalledTimes(1);
+    expect(monday.createLeadRow).not.toHaveBeenCalled();
+    expect(dedup.upsertKnownSender).not.toHaveBeenCalled();
+    expect(db.markUmanCommentDm).toHaveBeenCalledWith("commenter-1");
+    expect(db.deleteQueuedComment).toHaveBeenCalledWith(1);
+  });
+
+  it("7. Monday failing AFTER the send for an existing lead → still done, one DM, never retried", async () => {
+    existingLead({ groupId: "SOME_OTHER_GROUP" });
+    vi.mocked(monday.updateLastIgMessage).mockRejectedValue(new Error("monday down"));
+    vi.mocked(monday.moveItemToGroup).mockRejectedValue(new Error("monday down"));
+
+    await drainCommentQueue();
+
+    expect(outbound.sendCommentPrivateReply).toHaveBeenCalledTimes(1);
+    expect(db.deleteQueuedComment).toHaveBeenCalledWith(1);
+    expect(db.bumpQueuedComment).not.toHaveBeenCalled();
+    expect(db.markUmanCommentDm).toHaveBeenCalledWith("commenter-1");
+  });
+
+  it("8. known sender whose row is gone → mapping deleted, treated as new", async () => {
+    vi.mocked(dedup.findKnownSender).mockReturnValue(KNOWN);
+    vi.mocked(monday.getItemBoardAndGroup).mockResolvedValue(null);
+
+    await drainCommentQueue();
+
+    expect(dedup.deleteKnownSenderByItemId).toHaveBeenCalledWith("item-9");
+    expect(monday.createLeadRow).toHaveBeenCalledTimes(1);
+    expect(dedup.upsertKnownSender).toHaveBeenCalledTimes(1);
+    expect(outbound.sendCommentPrivateReply).toHaveBeenCalledTimes(1);
+  });
+
+  it("9. known sender whose row sits on another board → stale, treated as new", async () => {
+    existingLead({ boardId: "old-crm-board" });
+
+    await drainCommentQueue();
+
+    expect(dedup.deleteKnownSenderByItemId).toHaveBeenCalledWith("item-9");
+    expect(monday.createLeadRow).toHaveBeenCalledTimes(1);
+    expect(monday.moveItemToGroup).not.toHaveBeenCalled();
+    expect(outbound.sendCommentPrivateReply).toHaveBeenCalledTimes(1);
+  });
+
+  it("10. DM not sent (transient) → the 7-day mark is NOT written, so a retry can still send", async () => {
+    vi.mocked(outbound.sendCommentPrivateReply).mockResolvedValue("transient");
+
+    await drainCommentQueue();
+
+    expect(db.markUmanCommentDm).not.toHaveBeenCalled();
+    expect(dedup.markMessageProcessed).not.toHaveBeenCalled();
+    expect(db.bumpQueuedComment).toHaveBeenCalledWith(1, expect.any(String), 60);
+    expect(monday.createLeadRow).not.toHaveBeenCalled();
+  });
+
+  it("her Monday row cannot be read after the DM → DM still sent and marked, mapping kept, no row created, row done", async () => {
+    vi.mocked(dedup.findKnownSender).mockReturnValue(KNOWN);
+    vi.mocked(monday.getItemBoardAndGroup).mockRejectedValue(new Error("monday down"));
+
+    await drainCommentQueue();
+
+    expect(outbound.sendCommentPrivateReply).toHaveBeenCalledTimes(1);
+    expect(dedup.markMessageProcessed).toHaveBeenCalledWith("ig_comment", "c-1");
+    expect(db.markUmanCommentDm).toHaveBeenCalledWith("commenter-1");
+    expect(monday.createLeadRow).not.toHaveBeenCalled();
+    expect(dedup.deleteKnownSenderByItemId).not.toHaveBeenCalled();
+    expect(db.deleteQueuedComment).toHaveBeenCalledWith(1);
+    expect(db.bumpQueuedComment).not.toHaveBeenCalled();
+  });
+
+  it("the Uman-board lookup fails (new commenter) → DM sent, her lead is created anyway", async () => {
+    vi.mocked(mondayWebhook.findLeadOnActiveServiceBoards).mockRejectedValue(new Error("monday down"));
+
+    await drainCommentQueue();
+
+    expect(outbound.sendCommentPrivateReply).toHaveBeenCalledTimes(1);
+    expect(monday.createLeadRow).toHaveBeenCalledTimes(1);
+    expect(dedup.upsertKnownSender).toHaveBeenCalledWith(
+      expect.objectContaining({ senderId: "commenter-1", mondayItemId: "item-1" }),
+    );
+    expect(db.deleteQueuedComment).toHaveBeenCalledWith(1);
+    expect(db.bumpQueuedComment).not.toHaveBeenCalled();
+  });
+
+  it("the DM goes out before any Monday read (a Monday outage never holds it back)", async () => {
+    await drainCommentQueue(); // new commenter
+    expect(callOrder(outbound.sendCommentPrivateReply)).toBeLessThan(
+      callOrder(mondayWebhook.findLeadOnActiveServiceBoards),
+    );
+
+    vi.clearAllMocks();
+    vi.mocked(db.getQueuedComments).mockReturnValue([queued({ id: 2, comment_id: "c-2" })]);
+    existingLead({ groupId: "NEW_LEADS", phone: "972501234567" }); // known sender
+    await drainCommentQueue();
+    expect(callOrder(outbound.sendCommentPrivateReply)).toBeLessThan(callOrder(monday.getItemBoardAndGroup));
   });
 });
 
