@@ -9,6 +9,7 @@ const KEYS = [
   "IG_TRIP_REPLIES_ENABLED",
   "IG_COMMENT_BLOCKED_REPLY_ENABLED",
   "IG_MSG_COMMENT_REPLY_SENT",
+  "IG_MSG_COMMENT_UMAN",
   "IG_MSG_COMMENT_REPLY_BLOCKED",
   "LEAD_SHEET_CSV_URL",
 ] as const;
@@ -62,6 +63,15 @@ describe("env — IG comment trip flow", () => {
       "נשלחה אלייך הודעה פרטית❤️",
     );
     expect(Buffer.byteLength(value, "utf8")).toBe(49);
+  });
+
+  it("IG_MSG_COMMENT_UMAN default is the client's exact two lines (176 bytes, ends with U+1FAF6, no link)", async () => {
+    const value = (await loadEnv()).IG_MSG_COMMENT_UMAN;
+    expect(value).toBe(
+      "\u05EA\u05D5\u05D3\u05D4 \u05E9\u05E4\u05E0\u05D9\u05EA\u05DD \u05DC\u05DE\u05E9\u05E8\u05D3\u05D9 \u05D0\u05D5 \u05D4\u05E6\u05D3\u05D9\u05E7 \u05E9\u05DC \u05D4\u05E8\u05D1\u05E0\u05D9\u05EA \u05E8\u05D5\u05E0\u05D9\u05EA \u05D1\u05E8\u05E9\n\u05D9\u05E9 \u05DC\u05D4\u05E9\u05D0\u05D9\u05E8 \u05D0\u05EA \u05DE\u05E1\u05E4\u05E8 \u05D4 \u05D8\u05DC\u05E4\u05D5\u05DF \u05D5\u05E0\u05E6\u05D9\u05D2\u05E0\u05D5 \u05D9\u05D7\u05D6\u05D5\u05E8\u05D5 \u05D1\u05D4\u05E7\u05D3\u05DD \u{1FAF6}",
+    );
+    expect(Buffer.byteLength(value, "utf8")).toBe(176);
+    expect(value).not.toContain("{form_link}");
   });
 
   it("IG_MSG_COMMENT_REPLY_BLOCKED default is byte-exact (carries the 0502696862 contact number)", async () => {

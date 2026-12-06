@@ -138,7 +138,7 @@ const envSchema = z.object({
   // real newlines at send time; "{form_link}" is replaced with the personalized
   // form URL containing ?ig_id=<senderId>. As of the 2026-07 copy update the
   // openers dropped the teaser + link — only IG_MSG_UMAN_ANSWER_PHONE_MISSING
-  // and IG_MSG_COMMENT_UMAN still carry {form_link}.
+  // still carries {form_link}.
   //
   // DEPRECATED (2026-09-16, two-trip flow): the uman DM path no longer reaches
   // these two — a uman opener now gets IG_MSG_UMAN_TRIP_ASK (or, when a trip is
@@ -154,15 +154,15 @@ const envSchema = z.object({
     .min(1)
     .default("היי יקירה 🤍\nאצור איתך קשר בהקדם 🙏📞"),
 
-  // Private-Reply DM sent to someone who comments "אומן" on a post. Carries the
-  // personalized {form_link} (?ig_id=<commenter>) and asks for the phone number.
-  // Deliberately keeps the long teaser copy the DM openers dropped — the comment
-  // funnel has no conversation yet, so the link does the selling.
+  // Private-Reply DM sent to someone who comments "אומן" on a post. The client's own
+  // wording (2026-12-06, per Shahar), kept verbatim on purpose ("או" without ר, the space
+  // in "ה טלפון", "יחזורו"); no {form_link}. It replaces the 2026-09 teaser that linked to
+  // the outdated orhazadik.online page.
   IG_MSG_COMMENT_UMAN: z
     .string()
     .min(1)
     .default(
-      "היי יקירה 🤍\nאשמח שתכתבי לי את מספר הנייד שלך ונחזור אלייך עם כל הפרטים 🙏📞\n\nובינתיים…\nאני מצרפת לך כאן הצצה מרגשת אל תוך המסע לרבינו ✨\n{form_link}",
+      "תודה שפניתם למשרדי או הצדיק של הרבנית רונית ברש\nיש להשאיר את מספר ה טלפון ונציגנו יחזורו בהקדם 🫶",
     ),
 
   // Sent when the lead NAMES a specific service (uman/challah). Neutral wording,

@@ -534,6 +534,30 @@ export function wasKnifeDmSentRecently(commenterId: string): boolean {
   return row !== undefined;
 }
 
+// One "אומן" comment reply per person per 7 days: everyone who comments gets it, but a
+// second comment (same post or another) inside the window must not DM her again.
+const UMAN_COMMENT_DM_SOURCE = "ig_uman_comment_dm";
+
+export function wasUmanCommentDmSentRecently(commenterId: string): boolean {
+  const row = getDb()
+    .prepare(
+      `SELECT id FROM processed_webhooks
+       WHERE source = ? AND external_id = ?
+         AND processed_at >= datetime('now','-7 days')`,
+    )
+    .get(UMAN_COMMENT_DM_SOURCE, commenterId);
+  return row !== undefined;
+}
+
+export function markUmanCommentDm(commenterId: string): void {
+  getDb()
+    .prepare(
+      `INSERT INTO processed_webhooks (source, external_id) VALUES (?, ?)
+       ON CONFLICT(source, external_id) DO UPDATE SET processed_at = datetime('now')`,
+    )
+    .run(UMAN_COMMENT_DM_SOURCE, commenterId);
+}
+
 // One trip reply per person per trip per 24h — a double-tapped trigger word
 // ("כסלו" twice in a minute) must not send the flyer twice. The slot is held from
 // the moment it is claimed, so this is true while a reply is being sent too.
