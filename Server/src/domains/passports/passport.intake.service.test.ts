@@ -1,4 +1,5 @@
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,11 +11,13 @@ vi.mock("../../config/logger.js", () => ({
 import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.js";
 import { buildTd3 } from "../../lib/passport-mrz.fixture.js";
 import type { PassportReading } from "../../lib/passport-reader.js";
+import { openFile } from "../../lib/file-box.js";
 import { receivePassportPhoto, retryPendingIntakes, type IntakeDeps, type PassportPhoto } from "./passport.intake.service.js";
 
 const NOW = new Date("2026-11-02T10:00:00Z");
 const SARA_MRZ = buildTd3({ surname: "COHEN", givenNames: "SARAH", number: "31195855", nationality: "ISR", birth: "900514", sex: "F", expiry: "310309" });
 const SENDER = "972501111111";
+const KEY = randomBytes(32);
 
 function saraReading(overrides: Partial<PassportReading> = {}): PassportReading {
   return {
@@ -41,7 +44,7 @@ let filesDir: string;
 const readPhoto = vi.fn<IntakeDeps["readPhoto"]>();
 
 function deps(overrides: Partial<IntakeDeps> = {}): IntakeDeps {
-  return { db, filesDir, readPhoto, minConfidence: 0.8, now: () => NOW, ...overrides };
+  return { db, filesDir, filesKey: KEY, readPhoto, minConfidence: 0.8, now: () => NOW, ...overrides };
 }
 
 function photo(overrides: Partial<PassportPhoto> = {}): PassportPhoto {
@@ -66,9 +69,14 @@ async function addCustomer(firstName: string, lastName: string, phone: string | 
 }
 
 async function intakeRow() {
-  const { rows } = await db.query<{ status: string; reason: string; extracted: { reading?: PassportReading } | null; attempts: number }>(
-    "SELECT status, reason, extracted, attempts FROM passport_intakes",
-  );
+  const { rows } = await db.query<{
+    status: string;
+    reason: string;
+    extracted: { reading?: PassportReading } | null;
+    attempts: number;
+    photo_path: string | null;
+    reply: string | null;
+  }>("SELECT status, reason, extracted, attempts, photo_path, reply FROM passport_intakes");
   return rows[0]!;
 }
 
@@ -115,7 +123,10 @@ describe("receivePassportPhoto", () => {
         received_via: "whatsapp",
       },
     ]);
-    expect(await readdir(filesDir)).toEqual([`${outcome.intakeId}.jpg`]);
+    expect(await readdir(filesDir)).toEqual([`${outcome.intakeId}.sealed`]);
+    const saved = await readFile(join(filesDir, `${outcome.intakeId}.sealed`));
+    expect(saved.includes(Buffer.from("not really a jpeg"))).toBe(false);
+    expect(openFile(saved, KEY, outcome.intakeId)).toEqual(Buffer.from("not really a jpeg"));
     const audit = await db.query("SELECT action, customer_id FROM audit_log");
     expect(audit.rows).toEqual([{ action: "passport-received", customer_id: outcome.customerId }]);
   });
@@ -140,27 +151,49 @@ describe("receivePassportPhoto", () => {
     expect((await db.query("SELECT 1 FROM customers")).rows).toHaveLength(2);
   });
 
-  it("sends a photo whose MRZ doesn't check out to review, keeping what was read", async () => {
+  it("asks again for a passport whose MRZ doesn't check out, keeping nothing and deleting the photo", async () => {
     // The birth date misread, its check digit as printed: the check fails.
     readPhoto.mockResolvedValue(saraReading({ mrzLine2: SARA_MRZ.line2.replace("900514", "900515") }));
 
     const outcome = await receivePassportPhoto(deps(), photo());
 
-    expect(outcome).toMatchObject({ status: "needs-review", reason: "mrz-unverified", customerId: null });
+    expect(outcome).toMatchObject({ status: "unreadable", reason: "mrz-unverified", customerId: null });
     expect((await db.query("SELECT 1 FROM customers")).rows).toHaveLength(0);
-    expect((await intakeRow()).extracted?.reading?.documentNumber).toBe("31195855");
+    expect(await intakeRow()).toMatchObject({ extracted: null, photo_path: null, reply: "unreadable" });
+    expect(await readdir(filesDir)).toEqual([]);
   });
 
-  it("sends a reading the model isn't sure of to review", async () => {
+  it("asks again when the model isn't sure of its reading", async () => {
     readPhoto.mockResolvedValue(saraReading({ confidence: 0.5 }));
-    expect(await receivePassportPhoto(deps(), photo())).toMatchObject({ status: "needs-review", reason: "low-confidence" });
+    expect(await receivePassportPhoto(deps(), photo())).toMatchObject({ status: "unreadable", reason: "low-confidence" });
   });
 
-  it("files a photo that isn't a passport without keeping what was read", async () => {
+  it("files a photo that isn't a passport without keeping it or what was read, and without a reply", async () => {
     readPhoto.mockResolvedValue(saraReading({ isPassport: false }));
 
     expect(await receivePassportPhoto(deps(), photo())).toMatchObject({ status: "not-passport", reason: "not-a-passport" });
-    expect((await intakeRow()).extracted).toBeNull();
+    expect(await intakeRow()).toMatchObject({ extracted: null, photo_path: null, reply: null });
+    expect(await readdir(filesDir)).toEqual([]);
+  });
+
+  it("keeps a passport whose name several cards share for the office, and thanks the sender", async () => {
+    await addCustomer("שרה", "כהן", "972502222222");
+    await addCustomer("שרה", "כהן", "972503333333");
+
+    expect(await receivePassportPhoto(deps(), photo())).toMatchObject({ status: "needs-review", reason: "several-name-matches" });
+    expect(await intakeRow()).toMatchObject({ reply: "received" });
+    expect(await readdir(filesDir)).toHaveLength(1);
+  });
+
+  it("thanks a WhatsApp sender, and answers nobody for a photo fed by the script", async () => {
+    await receivePassportPhoto(deps(), photo());
+    await receivePassportPhoto(deps(), photo({ source: "script", externalId: null }));
+
+    const { rows } = await db.query<{ source: string; reply: string | null }>("SELECT source, reply FROM passport_intakes ORDER BY source DESC");
+    expect(rows).toEqual([
+      { source: "whatsapp", reply: "received" },
+      { source: "script", reply: null },
+    ]);
   });
 
   it("processes a WhatsApp message only once", async () => {
@@ -174,6 +207,12 @@ describe("receivePassportPhoto", () => {
 
   it("refuses a file type it can't keep", async () => {
     await expect(receivePassportPhoto(deps(), photo({ mimeType: "application/pdf" }))).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  it("saves no photo without the key", async () => {
+    await expect(receivePassportPhoto(deps({ filesKey: null }), photo())).rejects.toMatchObject({ code: "PASSPORT_FILES_KEY_MISSING" });
+    expect(await readdir(filesDir)).toEqual([]);
+    expect((await db.query("SELECT 1 FROM passport_intakes")).rows).toHaveLength(0);
   });
 });
 

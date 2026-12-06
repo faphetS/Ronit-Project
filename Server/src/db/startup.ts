@@ -33,6 +33,20 @@ export function crmDatabase(): Promise<Db | null> {
 }
 
 /**
+ * Uses this database instead of DATABASE_URL's: for the passport sandbox, which keeps its CRM in
+ * PGlite. Call it before anything asks crmDatabase() for the database.
+ */
+export function useCrmDatabase(db: Db): void {
+  ready = migrate(db).then(
+    () => db,
+    (err: unknown) => {
+      logger.error({ err }, "CRM database migration failed");
+      return null;
+    },
+  );
+}
+
+/**
  * Brings up the CRM database and its automations. Never throws: without the database, the
  * passport and greeting crons simply don't start, and every other flow in the server runs
  * as before.

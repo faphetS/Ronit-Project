@@ -5,6 +5,8 @@ import { env } from "../../config/env.js";
 import { logger } from "../../config/logger.js";
 import type { Db, Queryable } from "../../config/pg.js";
 import { crmDatabase } from "../../db/startup.js";
+import { kickPhotoWorker } from "../passports/photo-worker.js";
+import { photoIntakeFromEnv, storeIncomingPhotos, type IncomingMessageEvent, type PhotoIntakeSettings } from "../passports/whatsapp-photos.js";
 import { applyTemplateStatus } from "./whatsapp-templates.js";
 import { isTemplateStatus } from "./zernio.client.js";
 
@@ -30,13 +32,11 @@ const META_FAILURES: Record<string, string> = {
   "131050": "blocked",
 };
 
-interface ZernioEvent {
+interface ZernioEvent extends IncomingMessageEvent {
   id?: string;
   event?: string;
   test?: boolean;
-  account?: { accountId?: string };
   template?: { name?: string; status?: string; reason?: string };
-  message?: { platformMessageId?: string };
   error?: { code?: string | number } | null;
 }
 
@@ -83,6 +83,10 @@ export interface ZernioWebhookDeps {
   /** Events of other accounts on the same Zernio key are ignored. */
   accountId: () => string | undefined;
   now: () => Date;
+  /** The WhatsApp passport intake's settings, or null while it's off: its photos are then ignored. */
+  photoIntake?: () => PhotoIntakeSettings | null;
+  /** Called after a delivery stored new photos, so they're read now rather than at the next minute's run. */
+  photosArrived?: () => void;
 }
 
 const envDeps: ZernioWebhookDeps = {
@@ -90,6 +94,8 @@ const envDeps: ZernioWebhookDeps = {
   secret: () => env.ZERNIO_WEBHOOK_SECRET,
   accountId: () => env.ZERNIO_WHATSAPP_ACCOUNT_ID,
   now: () => new Date(),
+  photoIntake: photoIntakeFromEnv,
+  photosArrived: kickPhotoWorker,
 };
 
 /** Zernio sends about one receipt per greeting; this is far above that, and keeps a flood of junk off the database. */
@@ -135,15 +141,20 @@ export function createZernioWebhookRouter(deps: ZernioWebhookDeps = envDeps, req
     const eventId = event.id;
     const accountId = deps.accountId();
     const ours = !accountId || !event.account?.accountId || event.account.accountId === accountId;
+    let photos = 0;
     if (!event.test && ours) {
       try {
-        await db.transaction(async (tx) => {
+        photos = await db.transaction(async (tx) => {
           // A retried delivery, or a replay of a captured one, changes nothing the second time.
           const { rows } = await tx.query(
             "INSERT INTO zernio_webhook_events (id, event, received_at) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING RETURNING id",
             [eventId, event.event, deps.now()],
           );
-          if (rows.length > 0) await applyZernioEvent(tx, event, deps.now());
+          if (rows.length === 0) return 0;
+          // A customer's message: only its photos are stored, to be read after the answer below.
+          if (event.event === "message.received") return storeIncomingPhotos(tx, event, deps.photoIntake?.() ?? null, deps.now());
+          await applyZernioEvent(tx, event, deps.now());
+          return 0;
         });
       } catch (err) {
         // A 500 makes Zernio retry the delivery later.
@@ -153,6 +164,8 @@ export function createZernioWebhookRouter(deps: ZernioWebhookDeps = envDeps, req
       }
     }
     res.json({ status: "ok" });
+    // Zernio waits 5 seconds at most, so photos are read after the answer, never in the request.
+    if (photos > 0) deps.photosArrived?.();
   });
   return router;
 }

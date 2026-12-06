@@ -169,7 +169,18 @@ export interface Customer {
   mondayBoard: string | null;
 }
 
-export type IntakeResult = "matched" | "new-card" | "needs-review";
+export type IntakeResult = "matched" | "new-card" | "needs-review" | "unreadable";
+
+/** Why an intake ended as it did, as the server's passport domain records it; the dashboard words it. */
+export type IntakeReason =
+  | "name"
+  | "name-and-phone"
+  | "no-match"
+  | "phone-of-other-customer"
+  | "several-name-matches"
+  | "mrz-unverified"
+  | "low-confidence"
+  | "no-name";
 
 export interface PassportIntake {
   id: string;

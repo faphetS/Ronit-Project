@@ -1,6 +1,6 @@
 import { passportExpiresSoon } from "../../data/rules";
 import type { CustomerFilter } from "../../data/services";
-import type { Customer, GroupSummary, Passport, PassportIntake } from "../../data/types";
+import type { Customer, GroupSummary, IntakeReason, Passport, PassportIntake } from "../../data/types";
 import { dayAt, daysBetween, isoDay } from "../../lib/clock";
 
 /** The filter chips, in board order. */
@@ -96,4 +96,9 @@ export function telHref(phone: string): string {
 /** Staff are named by their first name in lists and logs: "רונית" for רונית ברש, as on the boards. */
 export function staffFirstName(name: string): string {
   return name.trim().split(/\s+/)[0] ?? name;
+}
+
+/** An intake's reason code in words; a code the dashboard doesn't know shows as it is. */
+export function reasonWords(words: Readonly<Record<IntakeReason, string>>, code: string): string {
+  return (words as Readonly<Record<string, string>>)[code] ?? code;
 }

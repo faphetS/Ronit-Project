@@ -6,7 +6,7 @@
  *
  * --phone is the number the photo "came from"; --name the sender's WhatsApp name. Prints the
  * outcome (status, reason code, customer id), never the passport's details. Needs
- * DATABASE_URL and OPENROUTER_API_KEY.
+ * DATABASE_URL, OPENROUTER_API_KEY and PASSPORT_FILES_KEY.
  *
  * Lives in src/ because only src/ is compiled into the Docker image. It must not import
  * server.ts or anything that starts a cron or a listener.

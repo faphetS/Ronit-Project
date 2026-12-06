@@ -109,7 +109,7 @@ export const overview = {
     title: "דרכונים מוואטסאפ",
     toReview: (count: number) => `${count} לבדיקה`,
     today: "היום",
-    result: { matched: "התאמה", "new-card": "כרטיס חדש", "needs-review": "בדיקה" } satisfies Record<IntakeResult, string>,
+    result: { matched: "התאמה", "new-card": "כרטיס חדש", "needs-review": "בדיקה", unreadable: "צילום חוזר" } satisfies Record<IntakeResult, string>,
     /** Under a passport that matched a customer. */
     addedToCard: "נוסף לכרטיס הקיים",
     link: "ללקוחות ודרכונים",
@@ -123,7 +123,7 @@ export const overview = {
     /** Under a new lead's name: where she came from and what she asked about. */
     lead: (source: string, service: string | null) => (service ? `ליד חדש · ${source} · ${service}` : `ליד חדש · ${source}`),
     registration: (group: string) => `נרשמה · ${group}`,
-    passport: { matched: "דרכון נקלט לכרטיס", "new-card": "דרכון פתח כרטיס חדש", "needs-review": "דרכון ממתין לבדיקה" } satisfies Record<IntakeResult, string>,
+    passport: { matched: "דרכון נקלט לכרטיס", "new-card": "דרכון פתח כרטיס חדש", "needs-review": "דרכון ממתין לבדיקה", unreadable: "ביקשנו צילום דרכון ברור יותר" } satisfies Record<IntakeResult, string>,
     importTitle: "רענון נתונים",
     importDetail: (leads: string, customers: string) => `${leads} לידים · ${customers} לקוחות`,
   },

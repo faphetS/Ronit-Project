@@ -10,12 +10,13 @@ import { EmptyState, ErrorState, Skeleton } from "../../ui/states";
 import { StatusTag } from "../../ui/StatusTag";
 import { Surface } from "../../ui/Surface";
 import { TextLink } from "../../ui/TextLink";
+import { reasonWords } from "../customers/customer-helpers";
 import { INTAKE_TONE, SHOWN, initialOf, isToday } from "./overview-model";
 import { RowsSkeleton } from "./OverviewStates";
 
 /** Desktop: passports that came in on WhatsApp today, and how many wait for a manual review. */
 export function PassportsCard({ className }: { className?: string }) {
-  const { overview } = useCopy();
+  const { overview, customersCopy } = useCopy();
   const copy = overview.passports;
   const intakes = usePassportIntakes();
   const headingId = useId();
@@ -56,8 +57,8 @@ export function PassportsCard({ className }: { className?: string }) {
                   description={
                     <>
                       {formatTime(new Date(intake.receivedAt))} ·{" "}
-                      {/* A match says what happened to the card; otherwise the reason, as stored (in Hebrew). */}
-                      {intake.result === "matched" ? copy.addedToCard : <bdi>{intake.reason}</bdi>}
+                      {/* A match says what happened to the card; otherwise why, in words. */}
+                      {intake.result === "matched" ? copy.addedToCard : <bdi>{reasonWords(customersCopy.inbox.reason, intake.reason)}</bdi>}
                     </>
                   }
                   trailing={<StatusTag tone={INTAKE_TONE[intake.result]}>{copy.result[intake.result]}</StatusTag>}
