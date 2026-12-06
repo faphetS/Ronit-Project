@@ -10,6 +10,16 @@ export const REPLY_WINDOW_MS = 24 * 3_600_000;
 /** Caps what a flood of photos from one conversation can cost. */
 export const PHOTOS_PER_CONVERSATION_PER_HOUR = 20;
 
+/** RONIT_WA_ALLOWED_NUMBERS as numbers with the country code. "all", which opens the Uman flows to everyone, opens nothing here. */
+export function testList(value: string): Set<string> {
+  return new Set(
+    value
+      .split(",")
+      .map((number) => toMsisdn(number.trim()))
+      .filter((number) => number.length > 0),
+  );
+}
+
 export interface PhotoIntakeSettings {
   /** Ronit's WhatsApp account in Zernio; other accounts' events are ignored. */
   accountId: string;
@@ -45,15 +55,7 @@ export interface PhotoIntakeConfig {
 export function photoIntakeSettings(config: PhotoIntakeConfig): PhotoIntakeSettings | null {
   if (!config.passportsEnabled || config.mode === "off") return null;
   if (!config.zernioApiKey || !config.accountId || !config.filesKey) return null;
-  const allowedNumbers =
-    config.mode === "live"
-      ? null
-      : new Set(
-          config.allowedNumbers
-            .split(",")
-            .map((number) => toMsisdn(number.trim()))
-            .filter((number) => number.length > 0),
-        );
+  const allowedNumbers = config.mode === "live" ? null : testList(config.allowedNumbers);
   return { accountId: config.accountId, allowedNumbers };
 }
 
@@ -116,7 +118,7 @@ export async function storeIncomingPhotos(
   if (photos.length === 0) return skip("no-photo-attachment");
 
   const { rows } = await db.query<{ count: number }>(
-    "SELECT count(*)::int AS count FROM whatsapp_photos WHERE conversation_id = $1 AND created_at > $2",
+    "SELECT count(*)::int AS count FROM whatsapp_photos WHERE chat_id = $1 AND created_at > $2",
     [conversationId, new Date(now.getTime() - 3_600_000)],
   );
   const room = Math.max(PHOTOS_PER_CONVERSATION_PER_HOUR - (rows[0]?.count ?? 0), 0);
@@ -126,13 +128,14 @@ export async function storeIncomingPhotos(
   let stored = 0;
   for (const { attachment, index } of photos.slice(0, room)) {
     const inserted = await db.query(
-      `INSERT INTO whatsapp_photos (message_key, conversation_id, sender_phone, sender_name, media_path, mime_type, sent_at, next_try_at, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $8)
+      `INSERT INTO whatsapp_photos (message_key, channel, chat_id, message_id, sender_phone, sender_name, media_ref, mime_type, sent_at, next_try_at, created_at, updated_at)
+       VALUES ($1, 'zernio', $2, $3, $4, $5, $6, $7, $8, $9, $9, $9)
        ON CONFLICT (message_key) DO NOTHING
        RETURNING id`,
       [
         `${platformMessageId}#${index}`,
         conversationId,
+        platformMessageId,
         phone,
         message.sender?.name?.trim() || null,
         attachment.url,

@@ -9,7 +9,7 @@ vi.mock("../../config/logger.js", () => ({
 
 import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.js";
 import { createZernioWebhookRouter } from "../greetings/zernio.webhook.js";
-import { photoIntakeSettings, storeIncomingPhotos, type IncomingMessageEvent, type PhotoIntakeConfig, type PhotoIntakeSettings } from "./whatsapp-photos.js";
+import { photoIntakeSettings, storeIncomingPhotos, testList, type IncomingMessageEvent, type PhotoIntakeConfig, type PhotoIntakeSettings } from "./whatsapp-photos.js";
 
 const NOW = new Date("2026-11-08T10:00:00Z");
 const LIVE: PhotoIntakeSettings = { accountId: "acc-ronit", allowedNumbers: null };
@@ -44,7 +44,7 @@ beforeEach(async () => {
 
 async function stored() {
   const { rows } = await db.query<Record<string, unknown>>(
-    "SELECT message_key, conversation_id, sender_phone, sender_name, media_path, mime_type FROM whatsapp_photos ORDER BY message_key",
+    "SELECT message_key, channel, chat_id, message_id, sender_phone, sender_name, media_ref, mime_type FROM whatsapp_photos ORDER BY message_key",
   );
   return rows;
 }
@@ -56,10 +56,12 @@ describe("storeIncomingPhotos", () => {
     expect(await stored()).toEqual([
       {
         message_key: "wamid.A#0",
-        conversation_id: "conv-1",
+        channel: "zernio",
+        chat_id: "conv-1",
+        message_id: "wamid.A",
         sender_phone: "972501111111",
         sender_name: "Sara",
-        media_path: "/v1/whatsapp/media/m1",
+        media_ref: "/v1/whatsapp/media/m1",
         mime_type: "image/jpeg",
       },
     ]);
@@ -160,6 +162,10 @@ describe("photoIntakeSettings", () => {
   it("reads only the listed numbers in test mode", () => {
     const settings = photoIntakeSettings({ ...base, mode: "test", allowedNumbers: "0502222222, +972 50-333-3333" });
     expect(settings?.allowedNumbers).toEqual(new Set(["972502222222", "972503333333"]));
+  });
+
+  it("reads the test list the same way everywhere", () => {
+    expect(testList("0502222222, +972 50-333-3333, all, ")).toEqual(new Set(["972502222222", "972503333333"]));
   });
 
   it("reads nobody in test mode when the list is 'all' or empty", () => {

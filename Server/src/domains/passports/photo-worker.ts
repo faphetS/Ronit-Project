@@ -36,9 +36,11 @@ export interface PhotoWorkerDeps {
 interface PhotoRow {
   id: string;
   message_key: string;
+  chat_id: string;
+  message_id: string;
   sender_phone: string | null;
   sender_name: string | null;
-  media_path: string;
+  media_ref: string;
   sent_at: Date;
   attempts: number;
 }
@@ -55,7 +57,7 @@ export async function processDuePhotos(deps: PhotoWorkerDeps, limit = 10): Promi
          SELECT id FROM whatsapp_photos WHERE status = 'pending' AND next_try_at <= $1
          ORDER BY next_try_at, created_at LIMIT 1 FOR UPDATE SKIP LOCKED
        )
-       RETURNING id, message_key, sender_phone, sender_name, media_path, sent_at, attempts`,
+       RETURNING id, message_key, chat_id, message_id, sender_phone, sender_name, media_ref, sent_at, attempts`,
       [at, new Date(at.getTime() + LEASE_MS)],
     );
     const photo = rows[0];
@@ -69,7 +71,7 @@ export async function processDuePhotos(deps: PhotoWorkerDeps, limit = 10): Promi
 async function processPhoto(deps: PhotoWorkerDeps, photo: PhotoRow): Promise<void> {
   const { db, now } = deps.intake;
   try {
-    const download = await deps.inbox.downloadPhoto(photo.media_path);
+    const download = await deps.inbox.downloadPhoto(photo.media_ref);
     // A reading that fails is recorded on the intake and retried there; the photo is done either way.
     const outcome = await receivePassportPhoto(deps.intake, {
       source: "whatsapp",
@@ -114,7 +116,7 @@ interface ReplyRow {
   id: string;
   reply: IntakeReply;
   extracted: { reading?: PassportReading } | null;
-  conversation_id: string;
+  chat_id: string;
   sent_at: Date;
 }
 
@@ -135,9 +137,9 @@ async function skipReason(deps: PhotoWorkerDeps, row: ReplyRow, at: Date): Promi
   if (row.reply !== "unreadable") return null;
   const { rows } = await deps.intake.db.query(
     `SELECT 1 FROM passport_intakes i JOIN whatsapp_photos w ON w.intake_id = i.id
-     WHERE w.conversation_id = $1 AND i.id <> $2 AND i.reply = 'unreadable' AND i.reply_failure IS NULL AND i.reply_claimed_at > $3
+     WHERE w.chat_id = $1 AND i.id <> $2 AND i.reply = 'unreadable' AND i.reply_failure IS NULL AND i.reply_claimed_at > $3
      LIMIT 1`,
-    [row.conversation_id, row.id, new Date(at.getTime() - CLEARER_PHOTO_GAP_MS)],
+    [row.chat_id, row.id, new Date(at.getTime() - CLEARER_PHOTO_GAP_MS)],
   );
   return rows.length > 0 ? "asked-recently" : null;
 }
@@ -149,7 +151,7 @@ async function skipReason(deps: PhotoWorkerDeps, row: ReplyRow, at: Date): Promi
 export async function sendPendingReplies(deps: PhotoWorkerDeps, limit = 20): Promise<number> {
   const { db, now } = deps.intake;
   const { rows } = await db.query<ReplyRow>(
-    `SELECT i.id, i.reply, i.extracted, w.conversation_id, w.sent_at
+    `SELECT i.id, i.reply, i.extracted, w.chat_id, w.sent_at
      FROM passport_intakes i JOIN whatsapp_photos w ON w.intake_id = i.id
      WHERE i.reply IS NOT NULL AND i.reply_claimed_at IS NULL
      ORDER BY i.updated_at
@@ -167,7 +169,7 @@ export async function sendPendingReplies(deps: PhotoWorkerDeps, limit = 20): Pro
       continue;
     }
     try {
-      const { messageId } = await deps.inbox.sendReply(row.conversation_id, replyText(deps.texts, row, at));
+      const { messageId } = await deps.inbox.sendReply(row.chat_id, replyText(deps.texts, row, at));
       await db.query("UPDATE passport_intakes SET reply_sent_at = $2, reply_message_id = $3 WHERE id = $1", [row.id, now(), messageId]);
       sent += 1;
     } catch (err) {
