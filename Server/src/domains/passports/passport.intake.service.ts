@@ -35,6 +35,11 @@ export interface IntakeDeps {
   readPhoto: (image: Buffer, mimeType: string) => Promise<PassportReading>;
   minConfidence: number;
   now: () => Date;
+  /**
+   * Whether a WhatsApp sender's reply is recorded (thanks, or a request for a clearer photo). Only true
+   * records one: phase 1 reads through GreenAPI and sends nothing, so nothing waits to go out.
+   */
+  recordReplies?: boolean;
 }
 
 /** A photo someone sent, as the WhatsApp connection (or the ingest script) hands it over. */
@@ -73,6 +78,9 @@ interface IntakeRow {
   reason: string | null;
   customer_id: string | null;
 }
+
+/** An intake being filed, with whether its reply is recorded. */
+type FilingIntake = IntakeRow & { recordReply: boolean };
 
 let filesKey: Buffer | null | undefined;
 
@@ -169,7 +177,9 @@ export async function processIntake(deps: IntakeDeps, intakeId: string): Promise
     const image = openFile(await readFile(join(deps.filesDir, intake.photo_path)), deps.filesKey, intake.id);
     const reading = await deps.readPhoto(image, intake.photo_mime);
     const verification = verifyReading(reading, deps.now(), deps.minConfidence);
-    outcome = await deps.db.transaction((tx) => fileIntake(tx, intake, reading, verification, deps.now()));
+    outcome = await deps.db.transaction((tx) =>
+      fileIntake(tx, { ...intake, recordReply: deps.recordReplies === true }, reading, verification, deps.now()),
+    );
     logger.info({ intakeId, status: outcome.status, reason: outcome.reason }, "Passport intake processed");
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -228,7 +238,7 @@ function outcomeOf(intake: IntakeRow): IntakeOutcome {
 
 async function fileIntake(
   tx: Queryable,
-  intake: IntakeRow,
+  intake: FilingIntake,
   reading: PassportReading,
   verification: Verification,
   now: Date,
@@ -259,7 +269,7 @@ async function fileIntake(
 
 async function applyDecision(
   tx: Queryable,
-  intake: IntakeRow,
+  intake: FilingIntake,
   reading: PassportReading,
   passport: VerifiedPassport,
   decision: MatchDecision,
@@ -333,7 +343,7 @@ async function applyDecision(
 
 async function finishIntake(
   tx: Queryable,
-  intake: IntakeRow,
+  intake: FilingIntake,
   status: IntakeStatus,
   reason: string,
   customerId: string | null,
@@ -344,7 +354,7 @@ async function finishIntake(
     `UPDATE passport_intakes
      SET status = $2, reason = $3, customer_id = $4, extracted = $5::text::jsonb, reply = $6, last_error = NULL, updated_at = now()
      WHERE id = $1`,
-    [intake.id, status, reason, customerId, extracted === null ? null : JSON.stringify(extracted), replyFor(intake.source, status)],
+    [intake.id, status, reason, customerId, extracted === null ? null : JSON.stringify(extracted), intake.recordReply ? replyFor(intake.source, status) : null],
   );
   return { intakeId: intake.id, status, reason, customerId };
 }

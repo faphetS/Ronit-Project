@@ -2,23 +2,24 @@ import { env } from "../../config/env.js";
 import { logger } from "../../config/logger.js";
 import type { Db } from "../../config/pg.js";
 import type { PassportReading } from "../../lib/passport-reader.js";
-import { ZernioError } from "../greetings/zernio.client.js";
 import { intakeDepsFromEnv, receivePassportPhoto, shownName, type IntakeDeps, type IntakeReply } from "./passport.intake.service.js";
 import { verifyReading } from "./passport.verify.js";
 import { REPLY_WINDOW_MS, photoIntakeFromEnv } from "./whatsapp-photos.js";
-import { permanentDownloadFailure, zernioInboxFromEnv, type ZernioInbox } from "./zernio-inbox.js";
+import { zernioInboxFromEnv, zernioPhotoSource, type PhotoType } from "./zernio-inbox.js";
 
 /**
- * Reads the passport photos that customers send on WhatsApp: downloads each one from Zernio, files
- * it through the passport intake, and answers in the customer's conversation.
- * Spec: docs/superpowers/specs/2026-11-05-passport-whatsapp-design.md, sections 5 and 6.
+ * Reads the passport photos that customers send on WhatsApp: downloads each one from its source and
+ * files it through the passport intake. With a sender, it also answers in the customer's chat.
+ * Phase 1 has no sender, so no reply is recorded and nothing is sent.
+ * Specs: docs/superpowers/specs/2026-11-05-passport-whatsapp-design.md (sections 5 and 6) and
+ * docs/superpowers/specs/2026-12-06-passport-greenapi-readonly-design.md.
  */
 
-/** A failed download is tried again after 1, 5, 15 and 60 minutes; Meta keeps incoming media only for a while. */
+/** A failed download is tried again after 1, 5, 15 and 60 minutes. */
 export const RETRY_MINUTES = [1, 5, 15, 60];
 /** A photo being read is held this long, so a run that dies leaves it to a later one. */
 const LEASE_MS = 10 * 60_000;
-/** At most one request for a clearer photo per conversation per hour. */
+/** At most one request for a clearer photo per chat per hour. */
 const CLEARER_PHOTO_GAP_MS = 3_600_000;
 
 export interface ReplyTexts {
@@ -27,9 +28,32 @@ export interface ReplyTexts {
   unreadable: string;
 }
 
+/** What the queue keeps about a photo, for its download. */
+export interface StoredPhoto {
+  /** GreenAPI's file link, or Zernio's media path. */
+  mediaRef: string;
+  chatId: string;
+  messageId: string;
+}
+
+/** Where a stored photo's bytes come from. */
+export interface PhotoSource {
+  /** The photo's bytes, and the type they show. */
+  downloadPhoto(photo: StoredPhoto): Promise<{ bytes: Buffer; mimeType: PhotoType }>;
+  /** A failure a retry won't change: the photo is given up at once. */
+  isPermanent(err: unknown): boolean;
+}
+
+/** Sends a reply in a customer's chat. */
+export interface ReplySender {
+  sendReply(chatId: string, text: string): Promise<{ messageId: string | null }>;
+}
+
 export interface PhotoWorkerDeps {
   intake: IntakeDeps;
-  inbox: ZernioInbox;
+  source: PhotoSource;
+  /** Null while WhatsApp is read-only (phase 1): no reply is recorded, and none is sent. */
+  sender: ReplySender | null;
   texts: ReplyTexts;
 }
 
@@ -43,6 +67,13 @@ interface PhotoRow {
   media_ref: string;
   sent_at: Date;
   attempts: number;
+}
+
+/** An error's code for the log: the provider's code, or the error's name. */
+function errorCode(err: unknown, fallback: string): string {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (typeof code === "string") return code;
+  return err instanceof Error ? err.name : fallback;
 }
 
 /** Downloads and files the photos that are due, oldest first. Returns how many it took. */
@@ -71,43 +102,38 @@ export async function processDuePhotos(deps: PhotoWorkerDeps, limit = 10): Promi
 async function processPhoto(deps: PhotoWorkerDeps, photo: PhotoRow): Promise<void> {
   const { db, now } = deps.intake;
   try {
-    const download = await deps.inbox.downloadPhoto(photo.media_ref);
+    const download = await deps.source.downloadPhoto({ mediaRef: photo.media_ref, chatId: photo.chat_id, messageId: photo.message_id });
     // A reading that fails is recorded on the intake and retried there; the photo is done either way.
-    const outcome = await receivePassportPhoto(deps.intake, {
-      source: "whatsapp",
-      externalId: photo.message_key,
-      senderPhone: photo.sender_phone,
-      senderName: photo.sender_name,
-      receivedAt: photo.sent_at,
-      image: download.bytes,
-      mimeType: download.mimeType,
-    });
-    await db.query("UPDATE whatsapp_photos SET status = 'done', intake_id = $2, last_error = NULL, updated_at = $3 WHERE id = $1", [
+    // A reply is recorded only when there's a sender to send it.
+    const outcome = await receivePassportPhoto(
+      { ...deps.intake, recordReplies: deps.sender !== null },
+      {
+        source: "whatsapp",
+        externalId: photo.message_key,
+        senderPhone: photo.sender_phone,
+        senderName: photo.sender_name,
+        receivedAt: photo.sent_at,
+        image: download.bytes,
+        mimeType: download.mimeType,
+      },
+    );
+    // The link to the file isn't kept once the photo is filed.
+    await db.query("UPDATE whatsapp_photos SET status = 'done', intake_id = $2, media_ref = '', last_error = NULL, updated_at = $3 WHERE id = $1", [
       photo.id,
       outcome.intakeId,
       now(),
     ]);
   } catch (err) {
     const delay = RETRY_MINUTES[photo.attempts - 1];
-    const giveUp = permanentDownloadFailure(err) || delay === undefined;
+    const giveUp = deps.source.isPermanent(err) || delay === undefined;
     const lastError = (err instanceof Error ? err.message : String(err)).slice(0, 500);
     const nextTry = giveUp ? now() : new Date(now().getTime() + (delay ?? 0) * 60_000);
-    await db.query("UPDATE whatsapp_photos SET status = $2, next_try_at = $3, last_error = $4, updated_at = $5 WHERE id = $1", [
-      photo.id,
-      giveUp ? "failed" : "pending",
-      nextTry,
-      lastError,
-      now(),
-    ]);
-    const code =
-      err instanceof ZernioError
-        ? err.code
-        : typeof (err as { code?: unknown })?.code === "string"
-          ? (err as { code: string }).code
-          : err instanceof Error
-            ? err.name
-            : "unknown";
-    if (giveUp) logger.warn({ photoId: photo.id, attempts: photo.attempts, code }, "WhatsApp photo given up — no reply");
+    await db.query(
+      "UPDATE whatsapp_photos SET status = $2, next_try_at = $3, last_error = $4, updated_at = $5, media_ref = $6 WHERE id = $1",
+      [photo.id, giveUp ? "failed" : "pending", nextTry, lastError, now(), giveUp ? "" : photo.media_ref],
+    );
+    const code = errorCode(err, "unknown");
+    if (giveUp) logger.warn({ photoId: photo.id, attempts: photo.attempts, code }, "WhatsApp photo given up");
     else logger.warn({ photoId: photo.id, attempts: photo.attempts, code, retryInMinutes: delay }, "WhatsApp photo not filed yet — will retry");
   }
 }
@@ -145,10 +171,13 @@ async function skipReason(deps: PhotoWorkerDeps, row: ReplyRow, at: Date): Promi
 }
 
 /**
- * Sends the replies that are due. Each is claimed before it's sent, so it goes out at most once:
- * one cut off mid-send isn't sent again, since a missing thank-you is harmless and a doubled one is noise.
+ * Sends the replies that are due, when there's a sender; read-only, it sends nothing. Each reply is
+ * claimed before it's sent, so it goes out at most once: one cut off mid-send isn't sent again, since
+ * a missing thank-you is harmless and a doubled one is noise.
  */
 export async function sendPendingReplies(deps: PhotoWorkerDeps, limit = 20): Promise<number> {
+  const sender = deps.sender;
+  if (!sender) return 0;
   const { db, now } = deps.intake;
   const { rows } = await db.query<ReplyRow>(
     `SELECT i.id, i.reply, i.extracted, w.chat_id, w.sent_at
@@ -169,11 +198,11 @@ export async function sendPendingReplies(deps: PhotoWorkerDeps, limit = 20): Pro
       continue;
     }
     try {
-      const { messageId } = await deps.inbox.sendReply(row.chat_id, replyText(deps.texts, row, at));
+      const { messageId } = await sender.sendReply(row.chat_id, replyText(deps.texts, row, at));
       await db.query("UPDATE passport_intakes SET reply_sent_at = $2, reply_message_id = $3 WHERE id = $1", [row.id, now(), messageId]);
       sent += 1;
     } catch (err) {
-      const failure = err instanceof ZernioError ? err.code : "send-failed";
+      const failure = errorCode(err, "send-failed");
       await db.query("UPDATE passport_intakes SET reply_failure = $2 WHERE id = $1", [row.id, failure.slice(0, 100)]);
       logger.warn({ intakeId: row.id, code: failure }, "Passport reply not sent");
     }
@@ -182,7 +211,7 @@ export async function sendPendingReplies(deps: PhotoWorkerDeps, limit = 20): Pro
 }
 
 export interface PhotoWorker {
-  /** Reads the photos that are due and sends the replies; a call during a run makes it run once more after it. */
+  /** Reads the photos that are due and sends any replies; a call during a run makes it run once more after it. */
   run(): Promise<void>;
 }
 
@@ -222,14 +251,15 @@ export function kickPhotoWorker(): void {
   registered?.run().catch((err: unknown) => logger.error({ err }, "Passport photo worker failed"));
 }
 
-/** The worker's dependencies from the environment, or null while the WhatsApp intake is off. */
+/** The worker's dependencies from the environment, or null while the WhatsApp intake is off. Phase 1 sends nothing. */
 export function photoWorkerDepsFromEnv(db: Db): PhotoWorkerDeps | null {
   if (!photoIntakeFromEnv()) return null;
   const inbox = zernioInboxFromEnv();
   if (!inbox) return null;
   return {
     intake: intakeDepsFromEnv(db),
-    inbox,
+    source: zernioPhotoSource(inbox),
+    sender: null,
     texts: { received: env.PASSPORT_MSG_RECEIVED, unreadable: env.PASSPORT_MSG_UNREADABLE },
   };
 }

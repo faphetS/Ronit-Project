@@ -155,7 +155,7 @@ describe("receivePassportPhoto", () => {
     // The birth date misread, its check digit as printed: the check fails.
     readPhoto.mockResolvedValue(saraReading({ mrzLine2: SARA_MRZ.line2.replace("900514", "900515") }));
 
-    const outcome = await receivePassportPhoto(deps(), photo());
+    const outcome = await receivePassportPhoto(deps({ recordReplies: true }), photo());
 
     expect(outcome).toMatchObject({ status: "unreadable", reason: "mrz-unverified", customerId: null });
     expect((await db.query("SELECT 1 FROM customers")).rows).toHaveLength(0);
@@ -180,20 +180,25 @@ describe("receivePassportPhoto", () => {
     await addCustomer("שרה", "כהן", "972502222222");
     await addCustomer("שרה", "כהן", "972503333333");
 
-    expect(await receivePassportPhoto(deps(), photo())).toMatchObject({ status: "needs-review", reason: "several-name-matches" });
+    expect(await receivePassportPhoto(deps({ recordReplies: true }), photo())).toMatchObject({ status: "needs-review", reason: "several-name-matches" });
     expect(await intakeRow()).toMatchObject({ reply: "received" });
     expect(await readdir(filesDir)).toHaveLength(1);
   });
 
   it("thanks a WhatsApp sender, and answers nobody for a photo fed by the script", async () => {
-    await receivePassportPhoto(deps(), photo());
-    await receivePassportPhoto(deps(), photo({ source: "script", externalId: null }));
+    await receivePassportPhoto(deps({ recordReplies: true }), photo());
+    await receivePassportPhoto(deps({ recordReplies: true }), photo({ source: "script", externalId: null }));
 
     const { rows } = await db.query<{ source: string; reply: string | null }>("SELECT source, reply FROM passport_intakes ORDER BY source DESC");
     expect(rows).toEqual([
       { source: "whatsapp", reply: "received" },
       { source: "script", reply: null },
     ]);
+  });
+
+  it("records no reply unless replies are on, as in phase 1, where nothing is sent", async () => {
+    await receivePassportPhoto(deps(), photo());
+    expect(await intakeRow()).toMatchObject({ reply: null });
   });
 
   it("processes a WhatsApp message only once", async () => {

@@ -1,5 +1,6 @@
 import { env } from "../../config/env.js";
 import { ZernioError, type ZernioConfig } from "../greetings/zernio.client.js";
+import type { PhotoSource } from "./photo-worker.js";
 
 /**
  * Zernio's inbox, for passport photos: a photo a customer sent, and the reply in their
@@ -92,4 +93,9 @@ export function zernioInboxFromEnv(): ZernioInbox | null {
 /** A failure a retry won't change: Meta dropped the media (400), it isn't there, or it isn't a photo we take. */
 export function permanentDownloadFailure(err: unknown): boolean {
   return err instanceof ZernioError && [400, 403, 404, 410, 413, 415, 422].includes(err.status);
+}
+
+/** Zernio's inbox as the worker's photo source: the stored media path is what it downloads. */
+export function zernioPhotoSource(inbox: ZernioInbox): PhotoSource {
+  return { downloadPhoto: (photo) => inbox.downloadPhoto(photo.mediaRef), isPermanent: permanentDownloadFailure };
 }
