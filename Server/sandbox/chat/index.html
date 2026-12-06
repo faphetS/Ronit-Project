@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Passport bot sandbox</title>
+    <link rel="stylesheet" href="chat.css" />
+  </head>
+  <body>
+    <div class="app">
+      <aside class="side">
+        <header class="side-head">
+          <div class="brand"><span class="brand-dot"></span><span data-t="title"></span></div>
+          <button class="lang" id="lang" type="button"></button>
+        </header>
+        <section class="block">
+          <h2 data-t="customers"></h2>
+          <ul class="convos" id="convos"></ul>
+          <form class="new-convo" id="new-convo">
+            <input id="new-name" data-ph="name" maxlength="40" />
+            <input id="new-phone" data-ph="phone" inputmode="tel" maxlength="20" dir="ltr" />
+            <button type="submit" data-t="add"></button>
+          </form>
+        </section>
+        <section class="block">
+          <h2 data-t="cases"></h2>
+          <label class="toggle"><input type="checkbox" id="t-download" /> <span data-t="failDownload"></span></label>
+          <label class="toggle"><input type="checkbox" id="t-expire" /> <span data-t="expireLink"></span></label>
+          <label class="toggle"><input type="checkbox" id="t-backdate" /> <span data-t="backdate"></span></label>
+          <button class="ghost" id="redeliver" type="button" data-t="redeliver"></button>
+        </section>
+        <section class="block foot">
+          <a class="ghost" id="dashboard" target="_blank" rel="noopener" data-t="openDashboard"></a>
+          <button class="ghost danger" id="reset" type="button" data-t="reset"></button>
+        </section>
+      </aside>
+      <main class="chat" id="chat">
+        <header class="chat-head">
+          <div class="avatar" id="avatar"></div>
+          <div>
+            <div class="who" id="who"></div>
+            <div class="phone" id="phone" dir="ltr"></div>
+          </div>
+        </header>
+        <div class="banner alarm" id="alarm" role="alert" hidden></div>
+        <div class="banner" id="banner" hidden></div>
+        <div class="thread" id="thread"></div>
+        <div class="samples" id="samples"></div>
+        <div class="pending" id="pending" hidden></div>
+        <form class="composer" id="composer">
+          <label class="attach"><input type="file" id="file" accept="image/jpeg,image/png,image/webp" multiple hidden />📎</label>
+          <label class="as-file"><input type="checkbox" id="as-file" /> <span data-t="asFile"></span></label>
+          <input class="text" id="text" autocomplete="off" />
+          <button class="send" type="submit" id="send" data-t="send"></button>
+        </form>
+      </main>
+    </div>
+    <script type="module" src="chat.js"></script>
+  </body>
+</html>

@@ -1,6 +1,6 @@
 import { passportExpiresSoon } from "../../data/rules";
 import type { CustomerFilter } from "../../data/services";
-import type { Customer, GroupSummary, Passport, PassportIntake } from "../../data/types";
+import type { Customer, GroupSummary, IntakeReason, IntakeResult, Passport, PassportIntake } from "../../data/types";
 import { dayAt, daysBetween, isoDay } from "../../lib/clock";
 
 /** The filter chips, in board order. */
@@ -96,4 +96,19 @@ export function telHref(phone: string): string {
 /** Staff are named by their first name in lists and logs: "רונית" for רונית ברש, as on the boards. */
 export function staffFirstName(name: string): string {
   return name.trim().split(/\s+/)[0] ?? name;
+}
+
+/** An intake's reason code in words; a code the dashboard doesn't know shows as it is. */
+export function reasonWords(words: Readonly<Record<IntakeReason, string>>, code: string): string {
+  return (words as Readonly<Record<string, string>>)[code] ?? code;
+}
+
+/** The line on how a WhatsApp passport reached the card. An unreadable one says the customer was asked for a clearer photo only when a reply really went out. */
+export function intakeMatchLine(
+  intake: PassportIntake,
+  words: string,
+  lines: { match: Readonly<Record<IntakeResult, (reason: string) => string>>; askForClearer: (reason: string) => string },
+): string {
+  if (intake.result === "unreadable" && !intake.asked) return lines.askForClearer(words);
+  return lines.match[intake.result](words);
 }

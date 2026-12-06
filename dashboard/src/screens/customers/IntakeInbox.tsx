@@ -18,7 +18,7 @@ import { EmptyState, ErrorState, LockedState } from "../../ui/states";
 import { StatusTag, type StatusTone } from "../../ui/StatusTag";
 import { Surface } from "../../ui/Surface";
 import { TextLink } from "../../ui/TextLink";
-import { initialOf, intakesOn } from "./customer-helpers";
+import { initialOf, intakesOn, reasonWords } from "./customer-helpers";
 import { RowsSkeleton, TilesSkeleton } from "./Skeletons";
 import { momentLabel } from "./when";
 
@@ -26,6 +26,7 @@ const RESULT_TONE: Record<IntakeResult, StatusTone> = {
   matched: "registered",
   "new-card": "sent",
   "needs-review": "warning",
+  unreadable: "neutral",
 };
 
 /** One passport from WhatsApp, as a tile on the black card. */
@@ -40,7 +41,7 @@ function IntakeTile({ intake, row }: { intake: PassportIntake; row: RowMotion })
         <div className="min-w-0 flex-1">
           <p className="font-medium text-cream">{intake.name}</p>
           <p className="text-caption text-ink-mute">
-            {when} · {intake.result === "matched" ? <Ltr>{intake.phone}</Ltr> : intake.reason}
+            {when} · {intake.result === "matched" ? <Ltr>{intake.phone}</Ltr> : reasonWords(copy.inbox.reason, intake.reason)}
           </p>
         </div>
       </div>
@@ -53,13 +54,13 @@ function IntakeTile({ intake, row }: { intake: PassportIntake; row: RowMotion })
             {copy.inbox.open}
             <span className="sr-only">{copy.inbox.whose(intake.name)}</span>
           </TextLink>
-        ) : (
+        ) : intake.result === "needs-review" ? (
           // Reviewing a passport has no service yet, so the button is shown but disabled.
           <Button size="sm" onDark disabled>
             {copy.inbox.review}
             <span className="sr-only">{copy.inbox.whose(intake.name)}</span>
           </Button>
-        )}
+        ) : null}
       </div>
     </motion.li>
   );
@@ -141,7 +142,7 @@ export function IntakeList() {
               to={intake.customerId ? `/customers/${intake.customerId}` : undefined}
               leading={<Avatar initial={initialOf(intake.name)} tone="ink" />}
               title={intake.name}
-              description={`${formatTime(new Date(intake.receivedAt))} · ${intake.result === "matched" ? copy.inbox.result.matched : intake.reason}`}
+              description={`${formatTime(new Date(intake.receivedAt))} · ${intake.result === "matched" ? copy.inbox.result.matched : reasonWords(copy.inbox.reason, intake.reason)}`}
               trailing={
                 <StatusTag tone={RESULT_TONE[intake.result]} onDark>
                   {copy.inbox.resultShort[intake.result]}

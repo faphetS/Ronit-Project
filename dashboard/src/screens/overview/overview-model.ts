@@ -38,6 +38,7 @@ export const INTAKE_TONE: Record<IntakeResult, StatusTone> = {
   matched: "registered",
   "new-card": "sent",
   "needs-review": "warning",
+  unreadable: "neutral",
 };
 
 export const ACTIVITY_ICON: Record<ActivityKind, IconName> = {

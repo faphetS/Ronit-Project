@@ -426,6 +426,25 @@ const envSchema = z.object({
   PASSPORT_MIN_CONFIDENCE: z.coerce.number().min(0).max(1).default(0.8),
   // Retry failed passport intakes every 5 minutes. Off until a WhatsApp connection carries photos.
   PASSPORTS_ENABLED: z.string().default("false").transform((v) => v === "true"),
+  // Passport photos from WhatsApp, read through GreenAPI (docs/superpowers/specs/2026-12-06-passport-greenapi-readonly-design.md):
+  // "off"; "test" reads only RONIT_WA_ALLOWED_NUMBERS; "live" everyone. Nothing is ever sent. Needs PASSPORTS_ENABLED,
+  // PASSPORT_FILES_KEY and the GREENAPI_* settings.
+  PASSPORTS_WHATSAPP: z.enum(["off", "test", "live"]).default("off"),
+  // The passport photos' encryption key: 32 random bytes, base64 (openssl rand -base64 32). Kept only here and in
+  // the team's password manager; a lost key means lost photos. Without it no passport photo is saved.
+  PASSPORT_FILES_KEY: z.preprocess((v) => (v === "" ? undefined : v), z.string().optional()),
+  // The replies to a customer who sent a passport photo. {שם} becomes the name on the passport.
+  PASSPORT_MSG_RECEIVED: z.string().default("תודה רבה! הדרכון של {שם} התקבל ונשמר אצלנו 🙏"),
+  PASSPORT_MSG_UNREADABLE: z
+    .string()
+    .default(
+      "לא הצלחנו לקרוא את הדרכון מהתמונה. אפשר לשלוח שוב צילום של עמוד הפרטים? חשוב שכל העמוד ייכנס לתמונה, כולל שתי השורות שבתחתית, ושלא יהיה סנוור 🙏",
+    ),
+  // GreenAPI, read-only, for passport photos (docs/superpowers/specs/2026-12-06-passport-greenapi-readonly-design.md).
+  // The instance's host from GreenAPI's console (e.g. https://7103.api.greenapi.com); the id and the token are secrets.
+  GREENAPI_API_URL: z.preprocess((v) => (v === "" ? undefined : v), z.string().url().optional()),
+  GREENAPI_INSTANCE_ID: z.preprocess((v) => (v === "" ? undefined : v), z.string().optional()),
+  GREENAPI_API_TOKEN: z.preprocess((v) => (v === "" ? undefined : v), z.string().optional()),
   // Birthday + holiday greetings: queueing and sending. Off by default.
   GREETINGS_ENABLED: z.string().default("false").transform((v) => v === "true"),
   // How greetings leave. "dry-run" sends nothing (messages are logged and marked skipped,

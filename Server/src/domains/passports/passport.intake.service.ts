@@ -4,20 +4,42 @@ import { join } from "node:path";
 import { env } from "../../config/env.js";
 import { logger } from "../../config/logger.js";
 import type { Db, Queryable } from "../../config/pg.js";
-import { NotFoundError, ValidationError } from "../../lib/errors.js";
+import { AppError, NotFoundError, ValidationError } from "../../lib/errors.js";
+import { fileKeyFromBase64, openFile, sealFile } from "../../lib/file-box.js";
 import { readPassportPhoto, type PassportReading } from "../../lib/passport-reader.js";
 import { decideMatch, type MatchCandidate, type MatchDecision } from "./passport.match.js";
 import { verifyReading, type PersonName, type Verification, type VerifiedPassport } from "./passport.verify.js";
 
-export type IntakeStatus = "received" | "matched" | "new-card" | "needs-review" | "not-passport" | "failed";
+export type IntakeStatus = "received" | "matched" | "new-card" | "needs-review" | "unreadable" | "not-passport" | "failed";
+
+/** What a WhatsApp sender is told: thanks, or a request for a clearer photo. */
+export type IntakeReply = "received" | "unreadable";
+
+/**
+ * Thanks for a passport filed, or waiting for the office to say whose it is; a request for a
+ * clearer photo when it can't be read; nothing for anything else, or for the ingest script.
+ */
+export function replyFor(source: PassportPhoto["source"], status: IntakeStatus): IntakeReply | null {
+  if (source !== "whatsapp") return null;
+  if (status === "matched" || status === "new-card" || status === "needs-review") return "received";
+  if (status === "unreadable") return "unreadable";
+  return null;
+}
 
 export interface IntakeDeps {
   db: Db;
-  /** Where photos are kept, one file per intake (0600, in a 0700 folder). */
+  /** Where photos are kept, one encrypted file per intake (0600, in a 0700 folder). */
   filesDir: string;
+  /** PASSPORT_FILES_KEY: photos are saved encrypted under it; without it none is saved. */
+  filesKey: Buffer | null;
   readPhoto: (image: Buffer, mimeType: string) => Promise<PassportReading>;
   minConfidence: number;
   now: () => Date;
+  /**
+   * Whether a WhatsApp sender's reply is recorded (thanks, or a request for a clearer photo). Only true
+   * records one: phase 1 reads through GreenAPI and sends nothing, so nothing waits to go out.
+   */
+  recordReplies?: boolean;
 }
 
 /** A photo someone sent, as the WhatsApp connection (or the ingest script) hands it over. */
@@ -41,11 +63,7 @@ export interface IntakeOutcome {
   customerId: string | null;
 }
 
-const FILE_EXTENSIONS: Record<string, string> = {
-  "image/jpeg": "jpg",
-  "image/png": "png",
-  "image/webp": "webp",
-};
+const PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 
 // Serializes matching, so two photos of a new person processed at once make one card, not two.
 const MATCH_LOCK_KEY = 4_215_012;
@@ -54,11 +72,30 @@ interface IntakeRow {
   id: string;
   source: "whatsapp" | "script";
   sender_phone: string | null;
-  photo_path: string;
+  photo_path: string | null;
   photo_mime: string;
   status: IntakeStatus;
   reason: string | null;
   customer_id: string | null;
+}
+
+/** An intake being filed, with whether its reply is recorded. */
+type FilingIntake = IntakeRow & { recordReply: boolean };
+
+let filesKey: Buffer | null | undefined;
+
+/** PASSPORT_FILES_KEY, checked once: null (with an error in the log) when it's missing or not 32 bytes. */
+export function passportFilesKeyFromEnv(): Buffer | null {
+  if (filesKey !== undefined) return filesKey;
+  filesKey = null;
+  if (env.PASSPORT_FILES_KEY) {
+    try {
+      filesKey = fileKeyFromBase64(env.PASSPORT_FILES_KEY);
+    } catch (err) {
+      logger.error({ err }, "PASSPORT_FILES_KEY is not 32 bytes of base64 — no passport photo will be saved");
+    }
+  }
+  return filesKey;
 }
 
 /** The dependencies the server and the ingest script use. */
@@ -66,6 +103,7 @@ export function intakeDepsFromEnv(db: Db): IntakeDeps {
   return {
     db,
     filesDir: env.PASSPORT_FILES_DIR,
+    filesKey: passportFilesKeyFromEnv(),
     readPhoto: readPassportPhoto,
     minConfidence: env.PASSPORT_MIN_CONFIDENCE,
     now: () => new Date(),
@@ -78,8 +116,10 @@ export function intakeDepsFromEnv(db: Db): IntakeDeps {
  * processed again; its earlier outcome is returned.
  */
 export async function receivePassportPhoto(deps: IntakeDeps, photo: PassportPhoto): Promise<IntakeOutcome> {
-  const extension = FILE_EXTENSIONS[photo.mimeType];
-  if (!extension) throw new ValidationError(`Unsupported passport photo type: ${photo.mimeType}`);
+  if (!PHOTO_TYPES.has(photo.mimeType)) throw new ValidationError(`Unsupported passport photo type: ${photo.mimeType}`);
+  if (!deps.filesKey) {
+    throw new AppError(503, "PASSPORT_FILES_KEY is not set — passport photos are never saved unencrypted", "PASSPORT_FILES_KEY_MISSING");
+  }
 
   if (photo.externalId) {
     const existing = await findIntakeByExternalId(deps.db, photo.source, photo.externalId);
@@ -87,9 +127,10 @@ export async function receivePassportPhoto(deps: IntakeDeps, photo: PassportPhot
   }
 
   const intakeId = randomUUID();
-  const fileName = `${intakeId}.${extension}`;
+  // Encrypted at rest and keyed to this intake; decrypted only in memory, for the AI.
+  const fileName = `${intakeId}.sealed`;
   await mkdir(deps.filesDir, { recursive: true, mode: 0o700 });
-  await writeFile(join(deps.filesDir, fileName), photo.image, { mode: 0o600 });
+  await writeFile(join(deps.filesDir, fileName), sealFile(photo.image, deps.filesKey, intakeId), { mode: 0o600 });
 
   const inserted = await deps.db.query<{ id: string }>(
     `INSERT INTO passport_intakes (id, source, external_id, sender_phone, sender_name, received_at, photo_path, photo_mime)
@@ -129,13 +170,17 @@ export async function processIntake(deps: IntakeDeps, intakeId: string): Promise
     return outcomeOf(existing[0]);
   }
 
+  let outcome: IntakeOutcome;
   try {
-    const image = await readFile(join(deps.filesDir, intake.photo_path));
+    if (!deps.filesKey) throw new Error("PASSPORT_FILES_KEY is not set");
+    if (!intake.photo_path) throw new Error("The photo is no longer kept");
+    const image = openFile(await readFile(join(deps.filesDir, intake.photo_path)), deps.filesKey, intake.id);
     const reading = await deps.readPhoto(image, intake.photo_mime);
     const verification = verifyReading(reading, deps.now(), deps.minConfidence);
-    const outcome = await deps.db.transaction((tx) => fileIntake(tx, intake, reading, verification, deps.now()));
+    outcome = await deps.db.transaction((tx) =>
+      fileIntake(tx, { ...intake, recordReply: deps.recordReplies === true }, reading, verification, deps.now()),
+    );
     logger.info({ intakeId, status: outcome.status, reason: outcome.reason }, "Passport intake processed");
-    return outcome;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     await deps.db.query(
@@ -145,6 +190,16 @@ export async function processIntake(deps: IntakeDeps, intakeId: string): Promise
     logger.warn({ err, intakeId }, "Passport intake failed — will retry");
     return { intakeId, status: "failed", reason: null, customerId: null };
   }
+  // The photo of an unreadable passport, or of something else, isn't kept.
+  if (outcome.status === "unreadable" || outcome.status === "not-passport") {
+    await dropPhoto(deps, intake).catch((err: unknown) => logger.warn({ err, intakeId }, "Passport photo not deleted"));
+  }
+  return outcome;
+}
+
+async function dropPhoto(deps: IntakeDeps, intake: IntakeRow): Promise<void> {
+  if (intake.photo_path) await rm(join(deps.filesDir, intake.photo_path), { force: true });
+  await deps.db.query("UPDATE passport_intakes SET photo_path = NULL, updated_at = now() WHERE id = $1", [intake.id]);
 }
 
 /**
@@ -183,17 +238,18 @@ function outcomeOf(intake: IntakeRow): IntakeOutcome {
 
 async function fileIntake(
   tx: Queryable,
-  intake: IntakeRow,
+  intake: FilingIntake,
   reading: PassportReading,
   verification: Verification,
   now: Date,
 ): Promise<IntakeOutcome> {
   if (verification.kind === "not-passport") {
     // Nothing kept from the reading: a photo of an ID card would hold an ID number.
-    return finishIntake(tx, intake.id, "not-passport", "not-a-passport", null, null);
+    return finishIntake(tx, intake, "not-passport", "not-a-passport", null, null);
   }
   if (verification.kind === "review") {
-    return finishIntake(tx, intake.id, "needs-review", verification.reason, null, { reading });
+    // Nothing kept from the reading either: it couldn't be read well enough to trust any of it.
+    return finishIntake(tx, intake, "unreadable", verification.reason, null, null);
   }
 
   await tx.query("SELECT pg_advisory_xact_lock($1)", [MATCH_LOCK_KEY]);
@@ -213,14 +269,14 @@ async function fileIntake(
 
 async function applyDecision(
   tx: Queryable,
-  intake: IntakeRow,
+  intake: FilingIntake,
   reading: PassportReading,
   passport: VerifiedPassport,
   decision: MatchDecision,
   now: Date,
 ): Promise<IntakeOutcome> {
   if (decision.kind === "needs-review") {
-    return finishIntake(tx, intake.id, "needs-review", decision.reason, null, { reading, candidateIds: decision.candidateIds });
+    return finishIntake(tx, intake, "needs-review", decision.reason, null, { reading, candidateIds: decision.candidateIds });
   }
 
   let customerId: string;
@@ -237,7 +293,7 @@ async function applyDecision(
       [customerId, intake.sender_phone, passport.latin?.first ?? null, passport.latin?.last ?? null],
     );
   } else {
-    const shown = passport.hebrew ?? titleCaseName(passport.latin);
+    const shown = shownName(passport);
     const { rows } = await tx.query<{ id: string }>(
       `INSERT INTO customers (first_name, last_name, first_name_latin, last_name_latin, phone, source)
        VALUES ($1, $2, $3, $4, $5, 'whatsapp')
@@ -282,12 +338,12 @@ async function applyDecision(
 
   const status = decision.kind === "matched" ? "matched" : "new-card";
   const extracted = decision.kind === "new-card" ? { reading, phoneOwnerId: decision.phoneOwnerId } : { reading };
-  return finishIntake(tx, intake.id, status, decision.reason, customerId, extracted);
+  return finishIntake(tx, intake, status, decision.reason, customerId, extracted);
 }
 
 async function finishIntake(
   tx: Queryable,
-  intakeId: string,
+  intake: FilingIntake,
   status: IntakeStatus,
   reason: string,
   customerId: string | null,
@@ -296,11 +352,16 @@ async function finishIntake(
   // JSON passed as text and cast, which node-postgres and PGlite both read the same way.
   await tx.query(
     `UPDATE passport_intakes
-     SET status = $2, reason = $3, customer_id = $4, extracted = $5::text::jsonb, last_error = NULL, updated_at = now()
+     SET status = $2, reason = $3, customer_id = $4, extracted = $5::text::jsonb, reply = $6, last_error = NULL, updated_at = now()
      WHERE id = $1`,
-    [intakeId, status, reason, customerId, extracted === null ? null : JSON.stringify(extracted)],
+    [intake.id, status, reason, customerId, extracted === null ? null : JSON.stringify(extracted), intake.recordReply ? replyFor(intake.source, status) : null],
   );
-  return { intakeId, status, reason, customerId };
+  return { intakeId: intake.id, status, reason, customerId };
+}
+
+/** The name a card shows for a passport: its Hebrew name, or its Latin name in title case. */
+export function shownName(passport: VerifiedPassport): PersonName | null {
+  return passport.hebrew ?? titleCaseName(passport.latin);
 }
 
 function fullName(name: PersonName | null): string | null {

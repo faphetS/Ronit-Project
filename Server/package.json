@@ -7,10 +7,11 @@
     "build": "cross-env NODE_ENV=production tsc",
     "start": "node dist/server.js",
     "dev": "nodemon --watch src --ext ts --exec \"tsx src/server.ts\"",
+    "sandbox": "tsx sandbox/start.ts",
     "lint": "eslint .",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.sandbox.json"
   },
   "keywords": [],
   "author": "",

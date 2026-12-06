@@ -169,7 +169,18 @@ export interface Customer {
   mondayBoard: string | null;
 }
 
-export type IntakeResult = "matched" | "new-card" | "needs-review";
+export type IntakeResult = "matched" | "new-card" | "needs-review" | "unreadable";
+
+/** Why an intake ended as it did, as the server's passport domain records it; the dashboard words it. */
+export type IntakeReason =
+  | "name"
+  | "name-and-phone"
+  | "no-match"
+  | "phone-of-other-customer"
+  | "several-name-matches"
+  | "mrz-unverified"
+  | "low-confidence"
+  | "no-name";
 
 export interface PassportIntake {
   id: string;
@@ -179,6 +190,8 @@ export interface PassportIntake {
   result: IntakeResult;
   reason: string;
   customerId: string | null;
+  /** Whether the customer was really asked for a clearer photo: a reply went out. Phase 1 only reads, so never. */
+  asked: boolean;
 }
 
 /** One flight of a trip. Date and time are the local departure time at the origin, as on the ticket. */

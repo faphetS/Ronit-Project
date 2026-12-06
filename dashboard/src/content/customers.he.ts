@@ -1,5 +1,5 @@
 import type { CustomerFilter } from "../data/services";
-import type { CustomerSource, DeliveryFailure, DeliveryStatus, IntakeResult, MondayPassport, PassportSource } from "../data/types";
+import type { CustomerSource, DeliveryFailure, DeliveryStatus, IntakeReason, IntakeResult, MondayPassport, PassportSource } from "../data/types";
 
 /** Copy for the customers and passports screens (boards Customers, Mobile-Customers, CustomerProfile, Mobile-Profile). */
 export const customersCopy = {
@@ -27,12 +27,25 @@ export const customersCopy = {
       matched: "נוסף לכרטיס הקיים",
       "new-card": "נפתח כרטיס חדש",
       "needs-review": "דורש בדיקה",
+      unreadable: "צריך צילום ברור יותר",
     } satisfies Record<IntakeResult, string>,
     resultShort: {
       matched: "התאמה",
       "new-card": "כרטיס חדש",
       "needs-review": "בדיקה",
+      unreadable: "צילום חוזר",
     } satisfies Record<IntakeResult, string>,
+    /** The intake's reason codes, in words. */
+    reason: {
+      name: "השם תאם לכרטיס",
+      "name-and-phone": "השם והטלפון תאמו לכרטיס",
+      "no-match": "אין כרטיס בשם הזה",
+      "phone-of-other-customer": "המספר שייך ללקוח אחר",
+      "several-name-matches": "כמה כרטיסים באותו שם",
+      "mrz-unverified": "השורות שבתחתית הדרכון לא נקראו",
+      "low-confidence": "הצילום לא ברור מספיק",
+      "no-name": "השם לא נקרא",
+    } satisfies Record<IntakeReason, string>,
     open: "פתיחה",
     review: "בדיקה",
     /** Read after "פתיחה" or "בדיקה", so each button says whose passport it is. */
@@ -177,12 +190,17 @@ export const customersCopy = {
       matched: (reason: string) => `${reason}. הדרכון נוסף לכרטיס הקיים ומספר הוואטסאפ נשמר.`,
       "new-card": (reason: string) => `${reason}. נפתח כרטיס חדש מהדרכון ומספר הוואטסאפ נשמר.`,
       "needs-review": (reason: string) => `${reason}. הדרכון ממתין לבדיקה ידנית.`,
+      unreadable: (reason: string) => `${reason}. ביקשנו מהלקוח צילום ברור יותר.`,
     } satisfies Record<IntakeResult, (reason: string) => string>,
     matchPhone: {
       matched: (reason: string) => `${reason}. הדרכון נוסף לכרטיס הקיים.`,
       "new-card": (reason: string) => `${reason}. נפתח כרטיס חדש מהדרכון.`,
       "needs-review": (reason: string) => `${reason}. הדרכון ממתין לבדיקה ידנית.`,
+      unreadable: (reason: string) => `${reason}. ביקשנו צילום ברור יותר.`,
     } satisfies Record<IntakeResult, (reason: string) => string>,
+    /** An unreadable passport when nobody asked the customer for a clearer photo (phase 1 only reads). */
+    askForClearer: (reason: string) => `${reason}. כדאי לבקש מהלקוח צילום ברור יותר.`,
+    askForClearerPhone: (reason: string) => `${reason}. כדאי לבקש צילום ברור יותר.`,
     missingTitle: "עוד לא התקבל דרכון",
     missingBody: "כשצילום הדרכון יגיע בוואטסאפ, הפרטים ייקלטו כאן אוטומטית.",
     /** No passport on file, but the trip list marks one. */
