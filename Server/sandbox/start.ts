@@ -1,7 +1,7 @@
 /**
  * The passport bot's sandbox. It runs:
  * - the server's own app and photo worker, on a throwaway CRM;
- * - a stand-in for Zernio;
+ * - a stand-in for GreenAPI, read-only like the server;
  * - a test WhatsApp chat on http://localhost:3300, and the dashboard on http://localhost:5180.
  *
  *   npm run sandbox
@@ -15,7 +15,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import dotenv from "dotenv";
-import { ACCOUNT_ID, DASHBOARD_PORT, DATA_DIR, PORT, SANDBOX_DIR } from "./config.js";
+import { DASHBOARD_PORT, DATA_DIR, GREENAPI_INSTANCE_ID, PORT, SANDBOX_DIR } from "./config.js";
 
 function fail(message: string): never {
   console.error(`Sandbox: ${message}`);
@@ -56,10 +56,13 @@ async function main(): Promise<void> {
     PASSPORTS_WHATSAPP: "live",
     PASSPORT_FILES_DIR: join(DATA_DIR, "passports"),
     PASSPORT_FILES_KEY: readFileSync(keyFile, "utf8").trim(),
-    ZERNIO_API_URL: `http://127.0.0.1:${PORT}/zernio/api/v1`,
-    ZERNIO_API_KEY: `sandbox_${randomBytes(12).toString("hex")}`,
-    ZERNIO_WEBHOOK_SECRET: randomBytes(24).toString("hex"),
-    ZERNIO_WHATSAPP_ACCOUNT_ID: ACCOUNT_ID,
+    GREENAPI_API_URL: `http://127.0.0.1:${PORT}/greenapi`,
+    GREENAPI_INSTANCE_ID,
+    GREENAPI_API_TOKEN: randomBytes(16).toString("hex"),
+    // No Zernio here: whatever the sandbox's .env holds, the server gets no key to send with.
+    ZERNIO_API_KEY: "",
+    ZERNIO_WEBHOOK_SECRET: "",
+    ZERNIO_WHATSAPP_ACCOUNT_ID: "",
     DASHBOARD_URL: `http://localhost:${DASHBOARD_PORT}`,
     AUTH_SECRET: randomBytes(32).toString("hex"),
     // Sign-in's settings must be there for the dashboard's routes; the sandbox's own sign-in never calls them.

@@ -23,9 +23,9 @@
           </form>
         </section>
         <section class="block">
-          <h2 data-t="zernio"></h2>
+          <h2 data-t="cases"></h2>
           <label class="toggle"><input type="checkbox" id="t-download" /> <span data-t="failDownload"></span></label>
-          <label class="toggle"><input type="checkbox" id="t-reply" /> <span data-t="failReply"></span></label>
+          <label class="toggle"><input type="checkbox" id="t-expire" /> <span data-t="expireLink"></span></label>
           <label class="toggle"><input type="checkbox" id="t-backdate" /> <span data-t="backdate"></span></label>
           <button class="ghost" id="redeliver" type="button" data-t="redeliver"></button>
         </section>
@@ -42,6 +42,7 @@
             <div class="phone" id="phone" dir="ltr"></div>
           </div>
         </header>
+        <div class="banner alarm" id="alarm" role="alert" hidden></div>
         <div class="banner" id="banner" hidden></div>
         <div class="thread" id="thread"></div>
         <div class="samples" id="samples"></div>

@@ -8,11 +8,11 @@ const STRINGS = {
     name: "שם",
     phone: "טלפון (לא חובה)",
     add: "לקוח חדש",
-    zernio: "מקרים של Zernio",
+    cases: "מקרים של GreenAPI",
     failDownload: "ההורדה הבאה תיכשל",
-    failReply: "התשובה הבאה תיכשל",
+    expireLink: "הקישור הבא לקובץ יפוג",
     backdate: "ההודעה הבאה נשלחה לפני יומיים",
-    redeliver: "שליחה חוזרת של האירוע האחרון",
+    redeliver: "שליחה חוזרת של ההודעה האחרונה",
     openDashboard: "פתיחת הדשבורד",
     reset: "איפוס הכול",
     resetConfirm: "למחוק את כל השיחות, הדרכונים והלקוחות ולהחזיר את לקוחות הדוגמה?",
@@ -27,8 +27,7 @@ const STRINGS = {
     sendFailed: "השליחה נכשלה",
     actionFailed: "הפעולה נכשלה. נסו שוב.",
     remove: "הסרה",
-    delivering: "נשלחת לבוט",
-    deliveryFailed: (status) => `Zernio לא הצליח למסור (${status || "אין חיבור"}). Zernio היה מנסה שוב.`,
+    queued: "בתור של GreenAPI",
     ignored: "הבוט לא קרא את התמונה",
     ignoredOld: "הבוט לא קרא: ההודעה ישנה מ-24 שעות",
     waiting: "התקבלה, ממתינה להורדה",
@@ -45,6 +44,8 @@ const STRINGS = {
     replyPending: "התשובה בדרך",
     replySkipped: { "asked-recently": "בלי בקשה נוספת: כבר ביקשנו בשעה האחרונה", "window-closed": "בלי תשובה: עברו 24 שעות" },
     replyFailed: (code) => `התשובה נכשלה (${code}) ולא תישלח שוב`,
+    replyNone: "בלי תשובה: קריאה בלבד",
+    alarm: (calls) => `אזעקה: השרת קרא ל-GreenAPI מחוץ לחמש פעולות הקריאה: ${calls.join(", ")}`,
     openCard: "פתיחת הכרטיס",
     openInbox: "לתיבת הדרכונים",
     sampleNames: {
@@ -64,11 +65,11 @@ const STRINGS = {
     name: "Name",
     phone: "Phone (optional)",
     add: "New customer",
-    zernio: "Zernio's edge cases",
+    cases: "GreenAPI's edge cases",
     failDownload: "The next download fails",
-    failReply: "The next reply fails",
+    expireLink: "The next file link expires",
     backdate: "The next message is 2 days old",
-    redeliver: "Deliver the last event again",
+    redeliver: "Queue the last message again",
     openDashboard: "Open the dashboard",
     reset: "Reset everything",
     resetConfirm: "Delete every chat, passport and customer, and bring back the sample customers?",
@@ -83,8 +84,7 @@ const STRINGS = {
     sendFailed: "Sending failed",
     actionFailed: "That didn't work. Try again.",
     remove: "Remove",
-    delivering: "Going to the bot",
-    deliveryFailed: (status) => `Zernio couldn't deliver it (${status || "no connection"}). Zernio would try again.`,
+    queued: "In GreenAPI's queue",
     ignored: "The bot didn't read it",
     ignoredOld: "The bot didn't read it: older than 24 hours",
     waiting: "Received, waiting to download",
@@ -101,6 +101,8 @@ const STRINGS = {
     replyPending: "Reply on its way",
     replySkipped: { "asked-recently": "No second request: already asked within the hour", "window-closed": "No reply: 24 hours have passed" },
     replyFailed: (code) => `Reply failed (${code}) and won't be sent again`,
+    replyNone: "No reply: read-only",
+    alarm: (calls) => `Alarm: the server called GreenAPI outside the five read methods: ${calls.join(", ")}`,
     openCard: "Open the card",
     openInbox: "Passport inbox",
     sampleNames: {
@@ -160,14 +162,14 @@ function outcome(view) {
     line.append(anchor);
   };
   const reply = (r) => {
-    if (r.state === "sent") add(s.replySent, "good");
+    if (r.state === "none") add(s.replyNone, "muted");
+    else if (r.state === "sent") add(s.replySent, "good");
     else if (r.state === "pending") add(s.replyPending, "wait");
     else if (r.state === "skipped") add(s.replySkipped[r.why] ?? r.why, "muted");
     else add(s.replyFailed(r.code), "bad");
   };
   switch (view.stage) {
-    case "delivering": add(s.delivering, "wait"); break;
-    case "delivery-failed": add(s.deliveryFailed(view.status), "bad"); break;
+    case "queued": add(s.queued, "wait"); break;
     case "ignored": add(view.old ? s.ignoredOld : s.ignored, "muted"); break;
     case "waiting": add(s.waiting, "wait"); break;
     case "retry": add(s.retry(time(view.at)), "bad"); break;
@@ -250,10 +252,12 @@ function render(force = false) {
   $("phone").textContent = conversation?.phone ? `+${conversation.phone}` : t().noPhone;
   $("avatar").textContent = initial(conversation?.name ?? "");
   $("t-download").checked = ui.data.toggles.failNextDownload;
-  $("t-reply").checked = ui.data.toggles.failNextReply;
+  $("t-expire").checked = ui.data.toggles.expireNextLink;
   $("t-backdate").checked = ui.data.toggles.backdateNext;
   $("banner").hidden = ui.data.aiKey;
   $("banner").textContent = t().noKey;
+  $("alarm").hidden = ui.data.alarms.length === 0;
+  $("alarm").textContent = ui.data.alarms.length ? t().alarm(ui.data.alarms) : "";
   $("dashboard").href = enterUrl("/");
   renderConversations();
   renderThread();
@@ -376,7 +380,7 @@ $("new-convo").addEventListener("submit", async (event) => {
   button.disabled = false;
 });
 
-for (const [id, key] of [["t-download", "failNextDownload"], ["t-reply", "failNextReply"], ["t-backdate", "backdateNext"]]) {
+for (const [id, key] of [["t-download", "failNextDownload"], ["t-expire", "expireNextLink"], ["t-backdate", "backdateNext"]]) {
   $(id).addEventListener("change", (event) => {
     void attempt(() => api("/toggles", { [key]: event.target.checked }));
   });
