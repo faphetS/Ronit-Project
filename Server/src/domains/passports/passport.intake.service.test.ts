@@ -294,13 +294,15 @@ describe("the passport's date and the sender's number", () => {
     expect((await db.query("SELECT action FROM audit_log")).rows).toEqual([{ action: "passport-received" }]);
   });
 
-  it("replaces an older passport with a newer one", async () => {
+  it("replaces an older passport with a newer one, and deletes the photo no card shows any more", async () => {
     await addCustomer("שרה", "כהן", SENDER);
     readPhoto.mockResolvedValueOnce(olderReading());
-    await receivePassportPhoto(deps(), photo({ externalId: "wamid.older", receivedAt: new Date(NOW.getTime() - 20 * 86_400_000) }));
+    const older = await receivePassportPhoto(deps(), photo({ externalId: "wamid.older", receivedAt: new Date(NOW.getTime() - 20 * 86_400_000) }));
 
     const newer = await receivePassportPhoto(deps(), photo({ externalId: "wamid.newer", receivedAt: NOW }));
 
     expect((await db.query("SELECT number, photo_path FROM passports")).rows).toEqual([{ number: "31195855", photo_path: `${newer.intakeId}.sealed` }]);
+    expect(await readdir(filesDir)).toEqual([`${newer.intakeId}.sealed`]);
+    expect((await db.query("SELECT photo_path FROM passport_intakes WHERE id = $1", [older.intakeId])).rows).toEqual([{ photo_path: null }]);
   });
 });

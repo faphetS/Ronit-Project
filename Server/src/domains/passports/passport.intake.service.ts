@@ -90,10 +90,14 @@ interface IntakeRow {
 /** An intake being filed, with whether its reply is recorded and whether its card gets the sender's number. */
 type FilingIntake = IntakeRow & { recordReply: boolean; fillPhone: boolean };
 
-/** An intake's outcome, and whether its photo stays: only a passport now on a card, or one waiting for the office. */
+/**
+ * An intake's outcome, whether its photo stays (only a passport now on a card, or one waiting for the office),
+ * and the photo of the passport it replaced on its card, which no card shows any more.
+ */
 interface Filed {
   outcome: IntakeOutcome;
   keepPhoto: boolean;
+  replacedPhoto?: string | null;
 }
 
 let filesKey: Buffer | null | undefined;
@@ -208,6 +212,10 @@ export async function processIntake(deps: IntakeDeps, intakeId: string): Promise
   if (!filed.keepPhoto) {
     await dropPhoto(deps, intake).catch((err: unknown) => logger.warn({ err, intakeId }, "Passport photo not deleted"));
   }
+  // Nor is the photo of the passport this one replaced on its card.
+  if (filed.replacedPhoto) {
+    await dropReplacedPhoto(deps, filed.replacedPhoto).catch((err: unknown) => logger.warn({ err, intakeId }, "Replaced passport photo not deleted"));
+  }
   return filed.outcome;
 }
 
@@ -215,6 +223,14 @@ async function dropPhoto(deps: IntakeDeps, intake: IntakeRow): Promise<void> {
   if (intake.photo_path) await rm(join(deps.filesDir, intake.photo_path), { force: true });
   await deps.db.query("UPDATE passport_intakes SET photo_path = NULL, updated_at = now() WHERE id = $1", [intake.id]);
 }
+
+async function dropReplacedPhoto(deps: IntakeDeps, photoPath: string): Promise<void> {
+  await rm(join(deps.filesDir, photoPath), { force: true });
+  await deps.db.query("UPDATE passport_intakes SET photo_path = NULL, updated_at = now() WHERE photo_path = $1", [photoPath]);
+}
+
+/** How many times the server tries to read an intake. One still failed after that is left as failed. */
+export const INTAKE_MAX_ATTEMPTS = 3;
 
 /**
  * Processes intakes that failed, or that were saved but never finished (the process died),
@@ -224,7 +240,7 @@ export async function retryPendingIntakes(
   deps: IntakeDeps,
   options: { maxAttempts?: number; olderThanMs?: number; limit?: number } = {},
 ): Promise<number> {
-  const { maxAttempts = 3, olderThanMs = 120_000, limit = 10 } = options;
+  const { maxAttempts = INTAKE_MAX_ATTEMPTS, olderThanMs = 120_000, limit = 10 } = options;
   const cutoff = new Date(deps.now().getTime() - olderThanMs);
   const { rows } = await deps.db.query<{ id: string }>(
     `SELECT id FROM passport_intakes
@@ -312,6 +328,10 @@ async function applyDecision(
     customerId = rows[0]!.id;
   }
 
+  // The card's photo now (the match lock keeps it from changing), deleted once a newer passport replaces it.
+  const { rows: current } = await tx.query<{ photo_path: string | null }>("SELECT photo_path FROM passports WHERE customer_id = $1", [customerId]);
+  const previousPhoto = current[0]?.photo_path ?? null;
+
   // Dated by when the customer sent it. A passport older than the card's (an older photo, imported late) doesn't replace it.
   const saved = await tx.query(
     `INSERT INTO passports (customer_id, number, nationality, sex, birth_date, issue_date, expiry_date, photo_path, received_via, received_at)
@@ -352,7 +372,11 @@ async function applyDecision(
 
   const status = decision.kind === "matched" ? "matched" : "new-card";
   const extracted = decision.kind === "new-card" ? { reading, phoneOwnerId: decision.phoneOwnerId } : { reading };
-  return { outcome: await finishIntake(tx, intake, status, decision.reason, customerId, extracted), keepPhoto: onCard };
+  return {
+    outcome: await finishIntake(tx, intake, status, decision.reason, customerId, extracted),
+    keepPhoto: onCard,
+    replacedPhoto: onCard && previousPhoto !== intake.photo_path ? previousPhoto : null,
+  };
 }
 
 async function finishIntake(
