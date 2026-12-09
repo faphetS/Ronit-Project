@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { createGreenApiClient, GREENAPI_READ_METHODS, GreenApiError } from "./greenapi-client.js";
 
 const READ_URL =
-  /^(GET|POST|DELETE) https:\/\/7103\.api\.greenapi\.com\/waInstance1101000001\/(receiveNotification|deleteNotification|downloadFile|getSettings|getStateInstance)\/token-123(\/\d+|\?receiveTimeout=\d+)?$/;
+  /^(GET|POST|DELETE) https:\/\/7103\.api\.greenapi\.com\/waInstance1101000001\/(receiveNotification|deleteNotification|downloadFile|getSettings|getStateInstance|getChats|getChatHistory)\/token-123(\/\d+|\?receiveTimeout=\d+)?$/;
 
 function recordingClient(answers: Record<string, unknown> = {}) {
   const calls: string[] = [];
@@ -24,7 +24,7 @@ function recordingClient(answers: Record<string, unknown> = {}) {
 }
 
 describe("the GreenAPI client", () => {
-  it("has only the five read methods", () => {
+  it("has only the read methods", () => {
     expect(Object.keys(recordingClient().client).sort()).toEqual([...GREENAPI_READ_METHODS].sort());
   });
 
@@ -35,6 +35,8 @@ describe("the GreenAPI client", () => {
       downloadFile: { downloadUrl: "https://media.example/x.jpg" },
       getSettings: { keepOnlineStatus: "no" },
       getStateInstance: { stateInstance: "authorized" },
+      getChats: [{ id: "972501111111@c.us", name: "Sara" }, { id: "120363000000000001@g.us", name: "A group" }, { name: "no id" }],
+      getChatHistory: [{ type: "incoming", idMessage: "BAE5A", timestamp: 1765000000, typeMessage: "imageMessage" }],
     });
 
     expect(await client.receiveNotification(20)).toEqual({ receiptId: 7, body: { typeWebhook: "incomingMessageReceived" } });
@@ -42,11 +44,34 @@ describe("the GreenAPI client", () => {
     expect(await client.downloadFile("972501111111@c.us", "BAE5A")).toBe("https://media.example/x.jpg");
     expect(await client.getSettings()).toEqual({ keepOnlineStatus: "no" });
     expect(await client.getStateInstance()).toBe("authorized");
+    // Only the chats' ids are kept: no names.
+    expect(await client.getChats()).toEqual([{ id: "972501111111@c.us" }, { id: "120363000000000001@g.us" }]);
+    expect(await client.getChatHistory("972501111111@c.us", 500)).toEqual([
+      { type: "incoming", idMessage: "BAE5A", timestamp: 1765000000, typeMessage: "imageMessage" },
+    ]);
 
-    expect(calls).toHaveLength(5);
+    expect(calls).toHaveLength(7);
     for (const call of calls) expect(call).toMatch(READ_URL);
     expect(calls[0]).toBe("GET https://7103.api.greenapi.com/waInstance1101000001/receiveNotification/token-123?receiveTimeout=20");
     expect(calls[1]).toBe("DELETE https://7103.api.greenapi.com/waInstance1101000001/deleteNotification/token-123/7");
+    expect(calls[5]).toBe("GET https://7103.api.greenapi.com/waInstance1101000001/getChats/token-123");
+    expect(calls[6]).toBe("POST https://7103.api.greenapi.com/waInstance1101000001/getChatHistory/token-123");
+  });
+
+  it("asks for a chat's history by its id and a whole number of messages, and refuses an answer that isn't a list", async () => {
+    const bodies: unknown[] = [];
+    const client = createGreenApiClient({
+      apiUrl: "https://7103.api.greenapi.com",
+      instanceId: "1101000001",
+      apiToken: "token-123",
+      fetch: async (_input, init) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return new Response(JSON.stringify({ not: "a list" }), { status: 200 });
+      },
+    });
+    const refused = await client.getChatHistory("972501111111@c.us", 250.4).catch((err: unknown) => err);
+    expect(bodies).toEqual([{ chatId: "972501111111@c.us", count: 250 }]);
+    expect(refused).toMatchObject({ status: 502, code: "BAD_HISTORY" });
   });
 
   it("reads an empty queue as no notification, and keeps the wait between 5 and 60 seconds", async () => {

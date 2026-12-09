@@ -76,8 +76,15 @@ interface IncomingNotification {
   messageData?: { typeMessage?: unknown; fileMessageData?: { downloadUrl?: unknown; mimeType?: unknown } | null } | null;
 }
 
-const PRIVATE_CHAT = /^(\d{6,15})@c\.us$/;
-const MESSAGE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+/** A private chat's id; its digits are the number with its country code. */
+export const PRIVATE_CHAT = /^(\d{6,15})@c\.us$/;
+/** A WhatsApp message id the intake accepts. */
+export const MESSAGE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/** A photo to read: an image (of a photo type, or with no type given: its bytes decide), or a photo sent as a file. */
+export function isPhotoMessage(typeMessage: unknown, mimeType: string | null): boolean {
+  return (typeMessage === "imageMessage" && (mimeType === null || isPhotoType(mimeType))) || (typeMessage === "documentMessage" && isPhotoType(mimeType));
+}
 
 /**
  * Whether a notification is a photo to read: a customer's incoming message in a private chat, an
@@ -96,8 +103,7 @@ export function photoFromNotification(body: unknown, settings: GreenApiPhotoSett
   const file = notification.messageData?.fileMessageData ?? null;
   const mimeType = typeof file?.mimeType === "string" ? file.mimeType.toLowerCase() : null;
   // An image of unknown type is checked on download; a photo sent as a file must say it's one.
-  const isPhoto = (type === "imageMessage" && (mimeType === null || isPhotoType(mimeType))) || (type === "documentMessage" && isPhotoType(mimeType));
-  if (!isPhoto) return { passed: "not-a-photo" };
+  if (!isPhotoMessage(type, mimeType)) return { passed: "not-a-photo" };
 
   if (typeof notification.idMessage !== "string" || !MESSAGE_ID.test(notification.idMessage)) return { passed: "malformed" };
   if (typeof notification.timestamp !== "number" || !Number.isFinite(notification.timestamp)) return { passed: "malformed" };
