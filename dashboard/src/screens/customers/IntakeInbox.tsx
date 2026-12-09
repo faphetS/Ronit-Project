@@ -100,7 +100,10 @@ export function IntakeInbox({ className }: { className?: string }) {
       {!locked && intakes.isError && !intakes.data ? <ErrorState onDark onRetry={() => void intakes.refetch()} /> : null}
       {all && all.length === 0 ? <EmptyState onDark message={copy.inbox.empty} /> : null}
       {all && all.length > 0 ? (
-        <ul className="grid grid-cols-2 gap-2.5">
+        // Two rows of tiles and part of the third: older passports scroll inside the card, so a busy day doesn't stretch
+        // the page. Like the board's columns, the cut tile shows there's more. The list reaches past the tiles so their
+        // focus rings aren't cut off.
+        <ul className="no-scrollbar -m-2 grid max-h-[19rem] grid-cols-2 gap-2.5 overflow-y-auto p-2">
           {all.map((intake, index) => (
             <IntakeTile key={intake.id} intake={intake} row={{ index, cascade: isFirst(intake.id) }} />
           ))}
