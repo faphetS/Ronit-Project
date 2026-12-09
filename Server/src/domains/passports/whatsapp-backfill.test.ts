@@ -12,6 +12,7 @@ import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.
 import { buildTd3 } from "../../lib/passport-mrz.fixture.js";
 import type { PassportReading } from "../../lib/passport-reader.js";
 import { GreenApiError, type GreenApiHistoryMessage } from "./greenapi-client.js";
+import { storeGreenApiPhoto } from "./greenapi-photos.js";
 import type { IntakeDeps } from "./passport.intake.service.js";
 import type { PhotoSource } from "./photo-worker.js";
 import { runBackfill, type BackfillDeps } from "./whatsapp-backfill.js";
@@ -156,7 +157,8 @@ beforeEach(async () => {
   filesDir = await mkdtemp(join(tmpdir(), "backfill-"));
   readPhoto.mockReset();
   readPhoto.mockImplementation(async (image) => {
-    const reading = READINGS[image.toString().replace("photo:", "")];
+    const id = image.toString().replace("photo:", "");
+    const reading = READINGS[id] ?? (id.startsWith("CAT") ? READINGS.CAT1 : undefined);
     if (!reading) throw new Error("no reading for this made-up photo");
     return reading;
   });
@@ -262,6 +264,36 @@ describe("runBackfill", () => {
     expect(counts).toMatchObject({ readingFailed: 1 });
     expect(readPhoto).toHaveBeenCalledTimes(3);
     expect((await db.query("SELECT status, attempts FROM passport_intakes")).rows).toEqual([{ status: "failed", attempts: 3 }]);
+  });
+
+  it("gives no card the number when the chat also sent a passport the office has to place", async () => {
+    await addCustomer("שרה", "כהן", null);
+    await addCustomer("שרה", "כהן", null);
+    const histories = {
+      [FAMILY_CHAT]: [photoMessage(FAMILY_CHAT, "DAVID1", "2026-11-25T09:00:00Z"), photoMessage(FAMILY_CHAT, "SARA1", "2026-11-24T09:00:00Z")],
+    };
+
+    const counts = await runBackfill(deps({}, histories), { ...WINDOW, dryRun: false });
+
+    expect(counts).toMatchObject({ needsReview: 1, newCards: 1, numbersAdded: 0 });
+    expect((await db.query("SELECT phone FROM customers WHERE first_name = 'דוד'")).rows).toEqual([{ phone: null }]);
+  });
+
+  it("leaves the live intake's hourly limit per chat alone: imported photos count in the hour they were sent", async () => {
+    const cats = Array.from({ length: 21 }, (_, index) => photoMessage(SARA_CHAT, `CAT${index}`, `2026-11-20T09:${String(index).padStart(2, "0")}:00Z`));
+    await runBackfill(deps({}, { [SARA_CHAT]: cats }), { ...WINDOW, dryRun: false });
+
+    const live = {
+      messageKey: "greenapi:LIVE1",
+      messageId: "LIVE1",
+      chatId: SARA_CHAT,
+      senderPhone: "972501111111",
+      senderName: null,
+      downloadUrl: "",
+      mimeType: "image/jpeg",
+      sentAt: NOW,
+    };
+    expect(await storeGreenApiPhoto(db, live, NOW)).toBe("stored");
   });
 
   it("never reads a group's history, and in test mode reads only the numbers on the list", async () => {

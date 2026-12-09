@@ -197,7 +197,8 @@ async function importChat(
     await recordPhoto(intake.db, photo, outcome.intakeId, intake.now());
     tally(counts, outcome);
     if (outcome.status === "matched" || outcome.status === "new-card") filed = true;
-    if (outcome.status === "failed" || outcome.status === "received") unfinished = true;
+    // A reading still to come, or a passport the office has to place, may be someone else's.
+    if (outcome.status === "failed" || outcome.status === "received" || outcome.status === "needs-review") unfinished = true;
   }
   if (filed && !unfinished) await giveNumber(intake.db, phone, counts);
 }
@@ -214,11 +215,14 @@ async function isKnown(db: Queryable, messageKey: string): Promise<boolean> {
   return rows.length > 0;
 }
 
-/** The photo's row, as the live intake keeps one: done, with its intake, and no link. */
+/**
+ * The photo's row, as the live intake keeps one: done, with its intake, and no link. It's dated by when
+ * the photo was sent, so the live intake's limit of photos per chat per hour never counts imported ones.
+ */
 async function recordPhoto(db: Queryable, photo: GreenApiPhoto, intakeId: string, at: Date): Promise<void> {
   await db.query(
     `INSERT INTO whatsapp_photos (message_key, channel, chat_id, message_id, sender_phone, sender_name, media_ref, mime_type, sent_at, status, attempts, next_try_at, intake_id, created_at, updated_at)
-     VALUES ($1, 'greenapi', $2, $3, $4, $5, '', $6, $7, 'done', 1, $8, $9, $8, $8)
+     VALUES ($1, 'greenapi', $2, $3, $4, $5, '', $6, $7, 'done', 1, $8, $9, $7, $8)
      ON CONFLICT (message_key) DO NOTHING`,
     [photo.messageKey, photo.chatId, photo.messageId, photo.senderPhone, photo.senderName, photo.mimeType, photo.sentAt, at, intakeId],
   );

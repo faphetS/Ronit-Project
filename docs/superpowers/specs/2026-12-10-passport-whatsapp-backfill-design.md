@@ -54,12 +54,15 @@ through the same intake.
 
 One person often sends a whole family's passports. The import files without the sender's number. After a
 chat, if every passport ever filed from that number (by the import or the live intake) belongs to one
-person, that person's card gets the number when it has none. When several people's passports came from
+person, and none of the chat's photos is still to be read or waiting for the office to place, that
+person's card gets the number when it has none. When several people's passports came from
 one number, no card gets it; the WhatsApp passports list shows who sent each one.
 
 ## Bookkeeping and failures
 
-- Each photo read gets a `whatsapp_photos` row (`done`, with its intake), as the live intake's do.
+- Each photo read gets a `whatsapp_photos` row (`done`, with its intake), as the live intake's do. The
+  row is dated by when the photo was sent, so the live intake's limit of photos per chat per hour never
+  counts imported ones.
 - A photo whose file can't be downloaded is counted and not stored, so a second run tries it again.
 - A reading that fails (the AI didn't answer) is tried twice more at once. If it still fails, it's left
   `failed` for the server's retries, which file it with the live rule for the number.
