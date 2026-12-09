@@ -245,3 +245,62 @@ describe("retryPendingIntakes", () => {
     expect(await intakeRow()).toMatchObject({ status: "failed", attempts: 2 });
   });
 });
+
+describe("the passport's date and the sender's number", () => {
+  const OLDER_MRZ = buildTd3({ surname: "COHEN", givenNames: "SARAH", number: "29900011", nationality: "ISR", birth: "900514", sex: "F", expiry: "290101" });
+  const olderReading = () =>
+    saraReading({ documentNumber: "29900011", issueDate: "2019-01-02", expiryDate: "2029-01-01", mrzLine1: OLDER_MRZ.line1, mrzLine2: OLDER_MRZ.line2 });
+
+  it("dates the passport by when the customer sent it, not when it was filed", async () => {
+    const sent = new Date("2026-11-20T08:30:00Z");
+
+    await receivePassportPhoto(deps(), photo({ receivedAt: sent }));
+
+    const { rows } = await db.query<{ at: number }>("SELECT extract(epoch FROM received_at)::float8 AS at FROM passports");
+    expect(rows).toEqual([{ at: sent.getTime() / 1000 }]);
+  });
+
+  it("makes a new card without the sender's number when told not to give it", async () => {
+    const outcome = await receivePassportPhoto(deps({ fillSenderPhone: false }), photo());
+
+    expect(outcome).toMatchObject({ status: "new-card" });
+    expect((await db.query("SELECT phone, first_name_latin FROM customers")).rows).toEqual([{ phone: null, first_name_latin: "SARAH" }]);
+    // The intake still says who sent it.
+    expect((await db.query("SELECT sender_phone FROM passport_intakes")).rows).toEqual([{ sender_phone: SENDER }]);
+  });
+
+  it("leaves a matched card's missing number empty when told not to give it, and still fills its Latin name", async () => {
+    const saraId = await addCustomer("שרה", "כהן", null);
+
+    const outcome = await receivePassportPhoto(deps({ fillSenderPhone: false }), photo());
+
+    expect(outcome).toMatchObject({ status: "matched", customerId: saraId });
+    expect((await db.query("SELECT phone, first_name_latin FROM customers WHERE id = $1", [saraId])).rows).toEqual([{ phone: null, first_name_latin: "SARAH" }]);
+  });
+
+  it("never replaces a newer passport with an older one, and keeps no photo of the older one", async () => {
+    const saraId = await addCustomer("שרה", "כהן", SENDER);
+    const newer = await receivePassportPhoto(deps(), photo({ externalId: "wamid.newer", receivedAt: NOW }));
+    readPhoto.mockResolvedValueOnce(olderReading());
+
+    const older = await receivePassportPhoto(deps(), photo({ externalId: "wamid.older", receivedAt: new Date(NOW.getTime() - 20 * 86_400_000) }));
+
+    expect(older).toMatchObject({ status: "matched", customerId: saraId });
+    const passports = await db.query("SELECT number, photo_path FROM passports");
+    expect(passports.rows).toEqual([{ number: "31195855", photo_path: `${newer.intakeId}.sealed` }]);
+    expect(await readdir(filesDir)).toEqual([`${newer.intakeId}.sealed`]);
+    const intake = await db.query("SELECT photo_path FROM passport_intakes WHERE id = $1", [older.intakeId]);
+    expect(intake.rows).toEqual([{ photo_path: null }]);
+    expect((await db.query("SELECT action FROM audit_log")).rows).toEqual([{ action: "passport-received" }]);
+  });
+
+  it("replaces an older passport with a newer one", async () => {
+    await addCustomer("שרה", "כהן", SENDER);
+    readPhoto.mockResolvedValueOnce(olderReading());
+    await receivePassportPhoto(deps(), photo({ externalId: "wamid.older", receivedAt: new Date(NOW.getTime() - 20 * 86_400_000) }));
+
+    const newer = await receivePassportPhoto(deps(), photo({ externalId: "wamid.newer", receivedAt: NOW }));
+
+    expect((await db.query("SELECT number, photo_path FROM passports")).rows).toEqual([{ number: "31195855", photo_path: `${newer.intakeId}.sealed` }]);
+  });
+});

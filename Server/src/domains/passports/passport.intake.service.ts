@@ -40,6 +40,12 @@ export interface IntakeDeps {
    * records one: phase 1 reads through GreenAPI and sends nothing, so nothing waits to go out.
    */
   recordReplies?: boolean;
+  /**
+   * Whether a filed passport gives its card the sender's number: a missing number filled in, a new card
+   * made with it. True unless false. The import of older photos files without it, then adds the number
+   * only where one number sent one person's passports.
+   */
+  fillSenderPhone?: boolean;
 }
 
 /** A photo someone sent, as the WhatsApp connection (or the ingest script) hands it over. */
@@ -72,6 +78,8 @@ interface IntakeRow {
   id: string;
   source: "whatsapp" | "script";
   sender_phone: string | null;
+  /** When the customer sent the photo. */
+  received_at: Date;
   photo_path: string | null;
   photo_mime: string;
   status: IntakeStatus;
@@ -79,8 +87,14 @@ interface IntakeRow {
   customer_id: string | null;
 }
 
-/** An intake being filed, with whether its reply is recorded. */
-type FilingIntake = IntakeRow & { recordReply: boolean };
+/** An intake being filed, with whether its reply is recorded and whether its card gets the sender's number. */
+type FilingIntake = IntakeRow & { recordReply: boolean; fillPhone: boolean };
+
+/** An intake's outcome, and whether its photo stays: only a passport now on a card, or one waiting for the office. */
+interface Filed {
+  outcome: IntakeOutcome;
+  keepPhoto: boolean;
+}
 
 let filesKey: Buffer | null | undefined;
 
@@ -155,14 +169,14 @@ export async function processIntake(deps: IntakeDeps, intakeId: string): Promise
   const { rows } = await deps.db.query<IntakeRow>(
     `UPDATE passport_intakes SET attempts = attempts + 1, updated_at = now()
      WHERE id = $1 AND status IN ('received', 'failed')
-     RETURNING id, source, sender_phone, photo_path, photo_mime, status, reason, customer_id`,
+     RETURNING id, source, sender_phone, received_at, photo_path, photo_mime, status, reason, customer_id`,
     [intakeId],
   );
   const intake = rows[0];
   if (!intake) {
     // Already filed (or unknown): report what it is, don't process it again.
     const { rows: existing } = await deps.db.query<IntakeRow>(
-      `SELECT id, source, sender_phone, photo_path, photo_mime, status, reason, customer_id
+      `SELECT id, source, sender_phone, received_at, photo_path, photo_mime, status, reason, customer_id
        FROM passport_intakes WHERE id = $1`,
       [intakeId],
     );
@@ -170,17 +184,17 @@ export async function processIntake(deps: IntakeDeps, intakeId: string): Promise
     return outcomeOf(existing[0]);
   }
 
-  let outcome: IntakeOutcome;
+  let filed: Filed;
   try {
     if (!deps.filesKey) throw new Error("PASSPORT_FILES_KEY is not set");
     if (!intake.photo_path) throw new Error("The photo is no longer kept");
     const image = openFile(await readFile(join(deps.filesDir, intake.photo_path)), deps.filesKey, intake.id);
     const reading = await deps.readPhoto(image, intake.photo_mime);
     const verification = verifyReading(reading, deps.now(), deps.minConfidence);
-    outcome = await deps.db.transaction((tx) =>
-      fileIntake(tx, { ...intake, recordReply: deps.recordReplies === true }, reading, verification, deps.now()),
+    filed = await deps.db.transaction((tx) =>
+      fileIntake(tx, { ...intake, recordReply: deps.recordReplies === true, fillPhone: deps.fillSenderPhone !== false }, reading, verification),
     );
-    logger.info({ intakeId, status: outcome.status, reason: outcome.reason }, "Passport intake processed");
+    logger.info({ intakeId, status: filed.outcome.status, reason: filed.outcome.reason }, "Passport intake processed");
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     await deps.db.query(
@@ -190,11 +204,11 @@ export async function processIntake(deps: IntakeDeps, intakeId: string): Promise
     logger.warn({ err, intakeId }, "Passport intake failed — will retry");
     return { intakeId, status: "failed", reason: null, customerId: null };
   }
-  // The photo of an unreadable passport, or of something else, isn't kept.
-  if (outcome.status === "unreadable" || outcome.status === "not-passport") {
+  // The photo of an unreadable passport, of something else, or of a passport older than its card's isn't kept.
+  if (!filed.keepPhoto) {
     await dropPhoto(deps, intake).catch((err: unknown) => logger.warn({ err, intakeId }, "Passport photo not deleted"));
   }
-  return outcome;
+  return filed.outcome;
 }
 
 async function dropPhoto(deps: IntakeDeps, intake: IntakeRow): Promise<void> {
@@ -225,7 +239,7 @@ export async function retryPendingIntakes(
 
 async function findIntakeByExternalId(db: Queryable, source: string, externalId: string): Promise<IntakeRow | null> {
   const { rows } = await db.query<IntakeRow>(
-    `SELECT id, source, sender_phone, photo_path, photo_mime, status, reason, customer_id
+    `SELECT id, source, sender_phone, received_at, photo_path, photo_mime, status, reason, customer_id
      FROM passport_intakes WHERE source = $1 AND external_id = $2`,
     [source, externalId],
   );
@@ -236,20 +250,14 @@ function outcomeOf(intake: IntakeRow): IntakeOutcome {
   return { intakeId: intake.id, status: intake.status, reason: intake.reason, customerId: intake.customer_id };
 }
 
-async function fileIntake(
-  tx: Queryable,
-  intake: FilingIntake,
-  reading: PassportReading,
-  verification: Verification,
-  now: Date,
-): Promise<IntakeOutcome> {
+async function fileIntake(tx: Queryable, intake: FilingIntake, reading: PassportReading, verification: Verification): Promise<Filed> {
   if (verification.kind === "not-passport") {
     // Nothing kept from the reading: a photo of an ID card would hold an ID number.
-    return finishIntake(tx, intake, "not-passport", "not-a-passport", null, null);
+    return { outcome: await finishIntake(tx, intake, "not-passport", "not-a-passport", null, null), keepPhoto: false };
   }
   if (verification.kind === "review") {
     // Nothing kept from the reading either: it couldn't be read well enough to trust any of it.
-    return finishIntake(tx, intake, "unreadable", verification.reason, null, null);
+    return { outcome: await finishIntake(tx, intake, "unreadable", verification.reason, null, null), keepPhoto: false };
   }
 
   await tx.query("SELECT pg_advisory_xact_lock($1)", [MATCH_LOCK_KEY]);
@@ -264,7 +272,7 @@ async function fileIntake(
     intake.sender_phone,
     candidates,
   );
-  return applyDecision(tx, intake, reading, passport, decision, now);
+  return applyDecision(tx, intake, reading, passport, decision);
 }
 
 async function applyDecision(
@@ -273,12 +281,13 @@ async function applyDecision(
   reading: PassportReading,
   passport: VerifiedPassport,
   decision: MatchDecision,
-  now: Date,
-): Promise<IntakeOutcome> {
+): Promise<Filed> {
   if (decision.kind === "needs-review") {
-    return finishIntake(tx, intake, "needs-review", decision.reason, null, { reading, candidateIds: decision.candidateIds });
+    return { outcome: await finishIntake(tx, intake, "needs-review", decision.reason, null, { reading, candidateIds: decision.candidateIds }), keepPhoto: true };
   }
 
+  // The sender's number goes on the card, unless this intake files without it (the import of older photos).
+  const senderPhone = intake.fillPhone ? intake.sender_phone : null;
   let customerId: string;
   if (decision.kind === "matched") {
     customerId = decision.customerId;
@@ -290,7 +299,7 @@ async function applyDecision(
          last_name_latin = COALESCE(last_name_latin, $4),
          updated_at = now()
        WHERE id = $1`,
-      [customerId, intake.sender_phone, passport.latin?.first ?? null, passport.latin?.last ?? null],
+      [customerId, senderPhone, passport.latin?.first ?? null, passport.latin?.last ?? null],
     );
   } else {
     const shown = shownName(passport);
@@ -298,12 +307,13 @@ async function applyDecision(
       `INSERT INTO customers (first_name, last_name, first_name_latin, last_name_latin, phone, source)
        VALUES ($1, $2, $3, $4, $5, 'whatsapp')
        RETURNING id`,
-      [shown?.first ?? "", shown?.last ?? "", passport.latin?.first ?? null, passport.latin?.last ?? null, intake.sender_phone],
+      [shown?.first ?? "", shown?.last ?? "", passport.latin?.first ?? null, passport.latin?.last ?? null, senderPhone],
     );
     customerId = rows[0]!.id;
   }
 
-  await tx.query(
+  // Dated by when the customer sent it. A passport older than the card's (an older photo, imported late) doesn't replace it.
+  const saved = await tx.query(
     `INSERT INTO passports (customer_id, number, nationality, sex, birth_date, issue_date, expiry_date, photo_path, received_via, received_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
      ON CONFLICT (customer_id) DO UPDATE SET
@@ -316,7 +326,9 @@ async function applyDecision(
        photo_path = EXCLUDED.photo_path,
        received_via = EXCLUDED.received_via,
        received_at = EXCLUDED.received_at,
-       updated_at = now()`,
+       updated_at = now()
+     WHERE passports.received_at <= EXCLUDED.received_at
+     RETURNING customer_id`,
     [
       customerId,
       passport.number,
@@ -327,18 +339,20 @@ async function applyDecision(
       passport.expiryDate,
       intake.photo_path,
       intake.source === "whatsapp" ? "whatsapp" : "manual",
-      now,
+      intake.received_at,
     ],
   );
-
-  await tx.query(
-    `INSERT INTO audit_log (action, customer_id, details) VALUES ('passport-received', $1, $2::text::jsonb)`,
-    [customerId, JSON.stringify({ via: intake.source, intakeId: intake.id })],
-  );
+  const onCard = saved.rows.length > 0;
+  if (onCard) {
+    await tx.query(
+      `INSERT INTO audit_log (action, customer_id, details) VALUES ('passport-received', $1, $2::text::jsonb)`,
+      [customerId, JSON.stringify({ via: intake.source, intakeId: intake.id })],
+    );
+  }
 
   const status = decision.kind === "matched" ? "matched" : "new-card";
   const extracted = decision.kind === "new-card" ? { reading, phoneOwnerId: decision.phoneOwnerId } : { reading };
-  return finishIntake(tx, intake, status, decision.reason, customerId, extracted);
+  return { outcome: await finishIntake(tx, intake, status, decision.reason, customerId, extracted), keepPhoto: onCard };
 }
 
 async function finishIntake(
