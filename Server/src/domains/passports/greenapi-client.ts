@@ -2,13 +2,23 @@ import { env } from "../../config/env.js";
 
 /**
  * GreenAPI, read-only. GreenAPI joins Ronit's WhatsApp as a linked device, the way WhatsApp Web does.
- * The passport intake only reads through it. This client knows five methods, builds every URL from
- * that list, and has no way to call any other.
- * Spec: docs/superpowers/specs/2026-12-06-passport-greenapi-readonly-design.md ("Nothing goes out").
+ * The passport intake only reads through it. This client knows seven read methods, builds every URL
+ * from that list, and has no way to call any other. getChats and getChatHistory serve only the one-off
+ * import of passports sent before the intake was linked.
+ * Specs: docs/superpowers/specs/2026-12-06-passport-greenapi-readonly-design.md ("Nothing goes out"),
+ * docs/superpowers/specs/2026-12-10-passport-whatsapp-backfill-design.md.
  */
 
 /** Every GreenAPI method the server calls. A test checks each URL against this list. */
-export const GREENAPI_READ_METHODS = ["receiveNotification", "deleteNotification", "downloadFile", "getSettings", "getStateInstance"] as const;
+export const GREENAPI_READ_METHODS = [
+  "receiveNotification",
+  "deleteNotification",
+  "downloadFile",
+  "getSettings",
+  "getStateInstance",
+  "getChats",
+  "getChatHistory",
+] as const;
 type ReadMethod = (typeof GREENAPI_READ_METHODS)[number];
 
 export class GreenApiError extends Error {
@@ -45,6 +55,26 @@ export interface GreenApiSettings {
   incomingWebhook?: unknown;
 }
 
+/** A chat on the phone: only its id is kept. */
+export interface GreenApiChat {
+  /** 9725…@c.us for a person, …@g.us for a group. */
+  id: string;
+}
+
+/** A message in a chat's history, in GreenAPI's journal shape: the fields the import reads. */
+export interface GreenApiHistoryMessage {
+  /** "incoming" or "outgoing". */
+  type?: unknown;
+  idMessage?: unknown;
+  /** Seconds since 1970. */
+  timestamp?: unknown;
+  typeMessage?: unknown;
+  chatId?: unknown;
+  senderName?: unknown;
+  downloadUrl?: unknown;
+  mimeType?: unknown;
+}
+
 export interface GreenApiClient {
   /** The oldest notification in GreenAPI's queue, or null after waiting up to waitSeconds (5 to 60) for one. */
   receiveNotification(waitSeconds: number): Promise<GreenApiNotification | null>;
@@ -55,9 +85,15 @@ export interface GreenApiClient {
   getSettings(): Promise<GreenApiSettings>;
   /** "authorized" while the phone is linked; otherwise notAuthorized, blocked, sleepMode, starting or yellowCard. */
   getStateInstance(): Promise<string>;
+  /** The phone's chats, as GreenAPI lists them (most recent first). */
+  getChats(): Promise<GreenApiChat[]>;
+  /** Up to count of a chat's latest messages. */
+  getChatHistory(chatId: string, count: number): Promise<GreenApiHistoryMessage[]>;
 }
 
 const TIMEOUT_MS = 20_000;
+/** A chat list or a long history can take a while. */
+const LONG_TIMEOUT_MS = 90_000;
 
 export function createGreenApiClient(config: GreenApiConfig): GreenApiClient {
   const base = config.apiUrl.replace(/\/+$/, "");
@@ -122,6 +158,21 @@ export function createGreenApiClient(config: GreenApiConfig): GreenApiClient {
     async getStateInstance() {
       const state = ((await call("getStateInstance", { verb: "GET" })) as { stateInstance?: unknown } | null)?.stateInstance;
       return typeof state === "string" ? state : "unknown";
+    },
+
+    async getChats() {
+      const data = await call("getChats", { verb: "GET", timeoutMs: LONG_TIMEOUT_MS });
+      if (!Array.isArray(data)) throw new GreenApiError(502, "BAD_CHATS", "GreenAPI's chat list isn't a list");
+      return data.flatMap((chat: unknown) => {
+        const id = (chat as { id?: unknown } | null)?.id;
+        return typeof id === "string" ? [{ id }] : [];
+      });
+    },
+
+    async getChatHistory(chatId, count) {
+      const data = await call("getChatHistory", { verb: "POST", body: { chatId, count: Math.max(1, Math.round(count)) }, timeoutMs: LONG_TIMEOUT_MS });
+      if (!Array.isArray(data)) throw new GreenApiError(502, "BAD_HISTORY", "GreenAPI's chat history isn't a list");
+      return data as GreenApiHistoryMessage[];
     },
   };
 }
