@@ -65,6 +65,7 @@ function readingOf(person: Person): PassportReading {
 const READINGS: Record<string, PassportReading> = {
   SARA1: readingOf(SARA),
   DAVID1: readingOf(DAVID),
+  DAVID2: readingOf(DAVID),
   RACHEL1: readingOf(RACHEL),
   CAT1: { ...readingOf(SARA), isPassport: false },
 };
@@ -255,15 +256,40 @@ describe("runBackfill", () => {
     expect((await db.query("SELECT status, photo_path FROM passport_intakes")).rows).toEqual([{ status: "not-passport", photo_path: null }]);
   });
 
-  it("tries a failed reading twice more at once, and leaves it for the server's retries after that", async () => {
+  it("tries a failed reading twice more at once, and reads it again on a later run, as the server's retries stop at three", async () => {
     readPhoto.mockRejectedValue(new Error("OpenRouter 502"));
     const histories = { [SARA_CHAT]: [photoMessage(SARA_CHAT, "SARA1", "2026-11-20T09:00:00Z")] };
 
     const counts = await runBackfill(deps({}, histories), { ...WINDOW, dryRun: false });
 
-    expect(counts).toMatchObject({ readingFailed: 1 });
+    expect(counts).toMatchObject({ readingFailed: 1, numbersAdded: 0, numbersHeld: 0 });
     expect(readPhoto).toHaveBeenCalledTimes(3);
     expect((await db.query("SELECT status, attempts FROM passport_intakes")).rows).toEqual([{ status: "failed", attempts: 3 }]);
+
+    // A reading tried a moment ago may still be under way: only one left a while is read again.
+    await db.query("UPDATE passport_intakes SET updated_at = now() - interval '10 minutes'");
+    expect(await runBackfill(deps({}, histories), { ...WINDOW, dryRun: true })).toMatchObject({ photos: 1, known: 0, readAgain: 1 });
+    readPhoto.mockReset();
+    readPhoto.mockResolvedValue(READINGS.SARA1!);
+
+    const second = await runBackfill(deps({}, histories), { ...WINDOW, dryRun: false });
+
+    expect(second).toMatchObject({ known: 0, readAgain: 1, newCards: 1, readingFailed: 0, numbersAdded: 1 });
+    expect((await db.query("SELECT status FROM passport_intakes")).rows).toEqual([{ status: "new-card" }]);
+    expect((await db.query("SELECT message_key FROM whatsapp_photos")).rows).toEqual([{ message_key: "greenapi:SARA1" }]);
+    expect((await db.query("SELECT phone FROM customers")).rows).toEqual([{ phone: "972501111111" }]);
+  });
+
+  it("stops when five readings in a row fail, as the AI isn't answering, before reading the next chat", async () => {
+    readPhoto.mockRejectedValue(new Error("OpenRouter 502"));
+    const cats = Array.from({ length: 7 }, (_, index) => photoMessage(SARA_CHAT, `CAT${index}`, `2026-11-20T09:0${index}:00Z`));
+    const run = deps({}, { [SARA_CHAT]: cats, [FAMILY_CHAT]: standardHistories()[FAMILY_CHAT]! });
+
+    const counts = await runBackfill(run, { ...WINDOW, dryRun: false });
+
+    expect(counts).toMatchObject({ photos: 7, readingFailed: 5, stoppedEarly: true });
+    expect(readPhoto).toHaveBeenCalledTimes(15);
+    expect(run.asked.map(([chatId]) => chatId)).toEqual([SARA_CHAT]);
   });
 
   it("gives no card the number when the chat also sent a passport the office has to place", async () => {
@@ -275,8 +301,35 @@ describe("runBackfill", () => {
 
     const counts = await runBackfill(deps({}, histories), { ...WINDOW, dryRun: false });
 
-    expect(counts).toMatchObject({ needsReview: 1, newCards: 1, numbersAdded: 0 });
+    expect(counts).toMatchObject({ needsReview: 1, newCards: 1, numbersAdded: 0, numbersHeld: 1 });
     expect((await db.query("SELECT phone FROM customers WHERE first_name = 'דוד'")).rows).toEqual([{ phone: null }]);
+  });
+
+  it("still holds the number on a later run, while that passport waits for the office", async () => {
+    await addCustomer("שרה", "כהן", null);
+    await addCustomer("שרה", "כהן", null);
+    const first = [photoMessage(FAMILY_CHAT, "DAVID1", "2026-11-25T09:00:00Z"), photoMessage(FAMILY_CHAT, "SARA1", "2026-11-24T09:00:00Z")];
+    await runBackfill(deps({}, { [FAMILY_CHAT]: first }), { ...WINDOW, dryRun: false });
+
+    const later = [photoMessage(FAMILY_CHAT, "DAVID2", "2026-11-28T09:00:00Z"), ...first];
+    const counts = await runBackfill(deps({}, { [FAMILY_CHAT]: later }), { ...WINDOW, dryRun: false });
+
+    expect(counts).toMatchObject({ known: 2, matched: 1, numbersAdded: 0, numbersHeld: 1 });
+    expect((await db.query("SELECT phone FROM customers WHERE first_name = 'דוד'")).rows).toEqual([{ phone: null }]);
+  });
+
+  it("holds the number while a photo from that chat waits for the live intake", async () => {
+    await db.query(
+      `INSERT INTO whatsapp_photos (message_key, channel, chat_id, message_id, media_ref, sent_at, status)
+       VALUES ('greenapi:LIVE1', 'greenapi', $1, 'LIVE1', 'https://media.example/live1.jpg', $2, 'pending')`,
+      [SARA_CHAT, NOW],
+    );
+    const histories = { [SARA_CHAT]: [photoMessage(SARA_CHAT, "SARA1", "2026-11-20T09:00:00Z")] };
+
+    const counts = await runBackfill(deps({}, histories), { ...WINDOW, dryRun: false });
+
+    expect(counts).toMatchObject({ newCards: 1, numbersAdded: 0, numbersHeld: 1 });
+    expect((await db.query("SELECT phone FROM customers")).rows).toEqual([{ phone: null }]);
   });
 
   it("leaves the live intake's hourly limit per chat alone: imported photos count in the hour they were sent", async () => {
@@ -319,6 +372,16 @@ describe("runBackfill", () => {
       [SARA_CHAT, 2000],
     ]);
     expect(counts).toMatchObject({ photos: 1 });
+  });
+
+  it("reads at most 16,000 messages of a chat, and counts the chats cut short inside the window", async () => {
+    const texts = Array.from({ length: 16_001 }, (_, index) => textMessage(SARA_CHAT, `T${index}`, new Date(Date.UTC(2026, 11, 1) - index * 1000).toISOString()));
+    const run = deps({}, { [SARA_CHAT]: texts });
+
+    const counts = await runBackfill(run, { ...WINDOW, dryRun: true });
+
+    expect(run.asked.map(([, count]) => count)).toEqual([500, 1000, 2000, 4000, 8000, 16_000]);
+    expect(counts).toMatchObject({ chats: 1, cutChats: 1 });
   });
 
   it("skips a chat whose history fails three times, and carries on with the next", async () => {

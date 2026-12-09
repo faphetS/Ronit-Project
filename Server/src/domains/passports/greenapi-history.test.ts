@@ -75,6 +75,10 @@ describe("photosFromHistory", () => {
     ).toEqual(["FIRST"]);
   });
 
+  it("leaves out a photo the customer deleted", () => {
+    expect(ids([message({ idMessage: "DELETED", isDeleted: true }), message({ idMessage: "KEPT", isDeleted: false })])).toEqual(["KEPT"]);
+  });
+
   it("leaves out messages without a usable id or time", () => {
     expect(ids([message({ idMessage: "has spaces" }), message({ idMessage: 7 }), message({ timestamp: "yesterday" }), message({ timestamp: Number.NaN })])).toEqual([]);
   });

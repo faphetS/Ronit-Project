@@ -73,6 +73,8 @@ export interface GreenApiHistoryMessage {
   senderName?: unknown;
   downloadUrl?: unknown;
   mimeType?: unknown;
+  /** True once the customer deleted the message for everyone. */
+  isDeleted?: unknown;
 }
 
 export interface GreenApiClient {

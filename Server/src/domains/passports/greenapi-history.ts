@@ -22,6 +22,8 @@ export function photosFromHistory(chatId: string, messages: readonly GreenApiHis
   for (const message of messages) {
     // Only what the customer sent: never Ronit's side of the chat.
     if (message.type !== "incoming") continue;
+    // A photo the customer deleted is no longer theirs to give.
+    if (message.isDeleted === true) continue;
     if (typeof message.chatId === "string" && message.chatId !== chatId) continue;
     const mimeType = typeof message.mimeType === "string" && message.mimeType ? message.mimeType.toLowerCase() : null;
     if (!isPhotoMessage(message.typeMessage, mimeType)) continue;

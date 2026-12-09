@@ -3,7 +3,7 @@ import type { Queryable } from "../../config/pg.js";
 import type { GreenApiClient, GreenApiHistoryMessage } from "./greenapi-client.js";
 import { photosFromHistory, type HistoryWindow } from "./greenapi-history.js";
 import { PRIVATE_CHAT, type GreenApiPhoto } from "./greenapi-photos.js";
-import { processIntake, receivePassportPhoto, type IntakeDeps, type IntakeOutcome } from "./passport.intake.service.js";
+import { INTAKE_MAX_ATTEMPTS, processIntake, receivePassportPhoto, type IntakeDeps, type IntakeOutcome } from "./passport.intake.service.js";
 import type { PhotoSource } from "./photo-worker.js";
 
 /**
@@ -38,11 +38,15 @@ export interface BackfillCounts {
   chats: number;
   /** Chats whose history couldn't be read, three times over. */
   chatErrors: number;
+  /** Chats with more than 16,000 messages inside the window: their older photos weren't seen. */
+  cutChats: number;
   chatsWithPhotos: number;
   /** Photos sent inside the window. */
   photos: number;
-  /** Stored or filed before: not read again. */
+  /** Stored or filed before, or being read by the live intake: not read again. */
   known: number;
+  /** Photos whose reading failed before and that the server no longer retries: read again (a dry run counts them). */
+  readAgain: number;
   /** Not downloaded (WhatsApp no longer has the file, or the download failed): nothing stored, so a later run tries again. */
   notDownloaded: number;
   matched: number;
@@ -50,12 +54,16 @@ export interface BackfillCounts {
   needsReview: number;
   unreadable: number;
   notPassport: number;
-  /** Readings that still failed after two more tries: left for the server's retries. */
+  /** Readings that still failed after two more tries: a later run reads them again. */
   readingFailed: number;
   /** Numbers whose passports were all one person's: that card got the number. */
   numbersAdded: number;
+  /** Numbers whose passports were one person's so far, with a photo still to read or a passport for the office to place: no card got them yet. */
+  numbersHeld: number;
   /** Numbers that sent several people's passports: no card got them. */
   sharedNumbers: number;
+  /** The run stopped early, after five readings in a row failed (the AI isn't answering): run it again once it does. */
+  stoppedEarly: boolean;
 }
 
 /** A pause between GreenAPI calls, so the import never crowds the live intake's pulls. */
@@ -66,15 +74,21 @@ const HISTORY_TRIES = 3;
 /** More tries for a reading that failed (the AI didn't answer), right away. */
 const MORE_READING_TRIES = 2;
 const READING_RETRY_MS = 10_000;
+/** Readings in a row that failed even after their tries: the AI isn't answering, so the run stops. */
+const STOP_AFTER_FAILED_READINGS = 5;
+/** A reading left this long is no longer under way: one that failed, or whose process died. */
+const READING_LEFT_MS = 5 * 60_000;
 const REPORT_EVERY = 100;
 
 function emptyCounts(): BackfillCounts {
   return {
     chats: 0,
     chatErrors: 0,
+    cutChats: 0,
     chatsWithPhotos: 0,
     photos: 0,
     known: 0,
+    readAgain: 0,
     notDownloaded: 0,
     matched: 0,
     newCards: 0,
@@ -83,16 +97,29 @@ function emptyCounts(): BackfillCounts {
     notPassport: 0,
     readingFailed: 0,
     numbersAdded: 0,
+    numbersHeld: 0,
     sharedNumbers: 0,
+    stoppedEarly: false,
   };
 }
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/** One run's state: its counts, and how many readings in a row have failed. */
+interface Run {
+  deps: BackfillDeps;
+  /** The live intake's dependencies, with the import's rules: no reply recorded, no sender's number filled in. */
+  intake: IntakeDeps;
+  counts: BackfillCounts;
+  sleep: (ms: number) => Promise<void>;
+  failedInARow: number;
+}
+
 /** Goes through the chats in the list's order, and through each chat's photos oldest first. */
 export async function runBackfill(deps: BackfillDeps, options: BackfillOptions): Promise<BackfillCounts> {
   const sleep = deps.sleep ?? wait;
   const counts = emptyCounts();
+  const run: Run = { deps, intake: { ...deps.intake, recordReplies: false, fillSenderPhone: false }, counts, sleep, failedInARow: 0 };
   const chats = (await deps.client.getChats()).flatMap((chat) => {
     const phone = PRIVATE_CHAT.exec(chat.id)?.[1];
     // Groups, statuses and anything else are never read.
@@ -109,14 +136,21 @@ export async function runBackfill(deps: BackfillDeps, options: BackfillOptions):
       continue;
     }
     counts.chats += 1;
-    const photos = photosFromHistory(chat.chatId, history, options);
+    if (history.cut) counts.cutChats += 1;
+    const photos = photosFromHistory(chat.chatId, history.messages, options);
     if (photos.length > 0) {
       counts.chatsWithPhotos += 1;
       counts.photos += photos.length;
       if (options.dryRun) {
-        for (const photo of photos) if (await isKnown(deps.intake.db, photo.messageKey)) counts.known += 1;
-      } else {
-        await importChat(deps, chat.phone, photos, counts, sleep);
+        for (const photo of photos) {
+          const known = await knownPhoto(deps.intake.db, photo.messageKey);
+          if (known.kind === "known") counts.known += 1;
+          if (known.kind === "read-again") counts.readAgain += 1;
+        }
+      } else if ((await importChat(run, chat.chatId, chat.phone, photos)) === "stopped") {
+        counts.stoppedEarly = true;
+        logger.warn({ failedInARow: run.failedInARow }, "WhatsApp passport import stopped: readings keep failing (the AI isn't answering)");
+        return counts;
       }
     }
     if (counts.chats % REPORT_EVERY === 0) deps.report?.({ ...counts });
@@ -124,19 +158,23 @@ export async function runBackfill(deps: BackfillDeps, options: BackfillOptions):
   return counts;
 }
 
-/** A chat's history back to the window's start: a bigger page while the page is full and still inside the window. Null after three failures. */
+/**
+ * A chat's history back to the window's start: a bigger page while the page is full and still inside the window,
+ * up to 16,000 messages (cut: the page was still full and inside the window). Null after three failures.
+ */
 async function readHistory(
   deps: BackfillDeps,
   chatId: string,
   since: Date,
   sleep: (ms: number) => Promise<void>,
-): Promise<GreenApiHistoryMessage[] | null> {
+): Promise<{ messages: GreenApiHistoryMessage[]; cut: boolean } | null> {
   for (let count = FIRST_PAGE; ; count *= 2) {
     const messages = await withTries(() => deps.client.getChatHistory(chatId, count), sleep);
     if (!messages) return null;
     const oldest = messages.reduce((min, message) => (typeof message.timestamp === "number" && message.timestamp < min ? message.timestamp : min), Infinity);
-    const more = messages.length >= count && oldest * 1000 >= since.getTime() && count < LARGEST_PAGE;
-    if (!more) return messages;
+    const full = messages.length >= count && oldest * 1000 >= since.getTime();
+    if (!full) return { messages, cut: false };
+    if (count >= LARGEST_PAGE) return { messages, cut: true };
   }
 }
 
@@ -156,63 +194,83 @@ async function withTries<T>(call: () => Promise<T>, sleep: (ms: number) => Promi
   }
 }
 
-/** Files one chat's photos, then gives its number to the card when all its passports are one person's. */
-async function importChat(
-  deps: BackfillDeps,
-  phone: string,
-  photos: GreenApiPhoto[],
-  counts: BackfillCounts,
-  sleep: (ms: number) => Promise<void>,
-): Promise<void> {
-  const intake: IntakeDeps = { ...deps.intake, recordReplies: false, fillSenderPhone: false };
-  let filed = false;
-  // A photo still to read may be someone else's passport: then the number waits for a later run.
-  let unfinished = false;
+/**
+ * Files one chat's photos, then gives its number to the card when all its passports are one person's.
+ * "stopped" when readings keep failing: the rest waits for a later run.
+ */
+async function importChat(run: Run, chatId: string, phone: string, photos: GreenApiPhoto[]): Promise<"done" | "stopped"> {
+  const { deps, intake, counts } = run;
+  // A photo not downloaded may be someone else's passport: then the number waits for a later run.
+  let notDownloaded = false;
   for (const photo of photos) {
-    if (await isKnown(intake.db, photo.messageKey)) {
+    const known = await knownPhoto(intake.db, photo.messageKey);
+    if (known.kind === "known") {
       counts.known += 1;
       continue;
     }
-    let download: Awaited<ReturnType<PhotoSource["downloadPhoto"]>>;
-    try {
-      download = await deps.source.downloadPhoto({ mediaRef: photo.downloadUrl, chatId: photo.chatId, messageId: photo.messageId });
-    } catch {
-      counts.notDownloaded += 1;
-      unfinished = true;
-      continue;
-    }
-    let outcome = await receivePassportPhoto(intake, {
-      source: "whatsapp",
-      externalId: photo.messageKey,
-      senderPhone: photo.senderPhone,
-      senderName: photo.senderName,
-      receivedAt: photo.sentAt,
-      image: download.bytes,
-      mimeType: download.mimeType,
-    });
-    for (let retry = 0; outcome.status === "failed" && retry < MORE_READING_TRIES; retry += 1) {
-      await sleep(READING_RETRY_MS);
-      outcome = await processIntake(intake, outcome.intakeId);
+    let outcome: IntakeOutcome;
+    if (known.kind === "read-again") {
+      counts.readAgain += 1;
+      outcome = await readWithTries(run, () => processIntake(intake, known.intakeId));
+    } else {
+      let download: Awaited<ReturnType<PhotoSource["downloadPhoto"]>>;
+      try {
+        download = await deps.source.downloadPhoto({ mediaRef: photo.downloadUrl, chatId: photo.chatId, messageId: photo.messageId });
+      } catch {
+        counts.notDownloaded += 1;
+        notDownloaded = true;
+        continue;
+      }
+      outcome = await readWithTries(run, () =>
+        receivePassportPhoto(intake, {
+          source: "whatsapp",
+          externalId: photo.messageKey,
+          senderPhone: photo.senderPhone,
+          senderName: photo.senderName,
+          receivedAt: photo.sentAt,
+          image: download.bytes,
+          mimeType: download.mimeType,
+        }),
+      );
     }
     await recordPhoto(intake.db, photo, outcome.intakeId, intake.now());
     tally(counts, outcome);
-    if (outcome.status === "matched" || outcome.status === "new-card") filed = true;
-    // A reading still to come, or a passport the office has to place, may be someone else's.
-    if (outcome.status === "failed" || outcome.status === "received" || outcome.status === "needs-review") unfinished = true;
+    run.failedInARow = outcome.status === "failed" ? run.failedInARow + 1 : 0;
+    if (run.failedInARow >= STOP_AFTER_FAILED_READINGS) return "stopped";
   }
-  if (filed && !unfinished) await giveNumber(intake.db, phone, counts);
+  if (!notDownloaded) await giveNumber(intake.db, phone, chatId, counts);
+  return "done";
 }
 
-/** Stored by the live intake, or filed already. */
-async function isKnown(db: Queryable, messageKey: string): Promise<boolean> {
-  const { rows } = await db.query(
-    `SELECT 1 FROM whatsapp_photos WHERE message_key = $1
-     UNION ALL
-     SELECT 1 FROM passport_intakes WHERE source = 'whatsapp' AND external_id = $1
-     LIMIT 1`,
-    [messageKey],
+/** A reading, and two more tries right away when it fails. */
+async function readWithTries(run: Run, read: () => Promise<IntakeOutcome>): Promise<IntakeOutcome> {
+  let outcome = await read();
+  for (let retry = 0; outcome.status === "failed" && retry < MORE_READING_TRIES; retry += 1) {
+    await run.sleep(READING_RETRY_MS);
+    outcome = await processIntake(run.intake, outcome.intakeId);
+  }
+  return outcome;
+}
+
+type KnownPhoto = { kind: "new" } | { kind: "known" } | { kind: "read-again"; intakeId: string };
+
+/**
+ * New; known (stored by the live intake, filed already, or a reading the server still retries); or a reading that
+ * failed and that the server no longer retries, left a while: the import reads it again.
+ */
+async function knownPhoto(db: Queryable, messageKey: string): Promise<KnownPhoto> {
+  const { rows } = await db.query<{ id: string; status: string; attempts: number; left_a_while: boolean }>(
+    `SELECT id, status, attempts, updated_at < now() - make_interval(secs => $2) AS left_a_while
+     FROM passport_intakes WHERE source = 'whatsapp' AND external_id = $1`,
+    [messageKey, READING_LEFT_MS / 1000],
   );
-  return rows.length > 0;
+  const intake = rows[0];
+  if (intake) {
+    const unread = intake.status === "failed" || intake.status === "received";
+    return unread && intake.attempts >= INTAKE_MAX_ATTEMPTS && intake.left_a_while ? { kind: "read-again", intakeId: intake.id } : { kind: "known" };
+  }
+  const stored = await db.query("SELECT 1 FROM whatsapp_photos WHERE message_key = $1", [messageKey]);
+  return stored.rows.length > 0 ? { kind: "known" } : { kind: "new" };
 }
 
 /**
@@ -251,17 +309,31 @@ function tally(counts: BackfillCounts, outcome: IntakeOutcome): void {
 }
 
 /**
- * When every passport ever filed from this number (by the import or the live intake) is one person's,
- * that card gets the number if it has none. A number that sent several people's passports goes on no card.
+ * When every passport ever filed from this number (by the import or the live intake) is one person's, and
+ * nothing from it is still to be read or waiting for the office to place, that card gets the number if it has
+ * none. A number that sent several people's passports goes on no card.
  */
-async function giveNumber(db: Queryable, phone: string, counts: BackfillCounts): Promise<void> {
+async function giveNumber(db: Queryable, phone: string, chatId: string, counts: BackfillCounts): Promise<void> {
   const { rows } = await db.query<{ customer_id: string }>(
     `SELECT DISTINCT customer_id FROM passport_intakes
      WHERE source = 'whatsapp' AND sender_phone = $1 AND status IN ('matched', 'new-card') AND customer_id IS NOT NULL`,
     [phone],
   );
-  if (rows.length !== 1) {
+  if (rows.length === 0) return;
+  if (rows.length > 1) {
     counts.sharedNumbers += 1;
+    return;
+  }
+  // A reading still to come, a photo the live intake hasn't read, or a passport the office has to place may be someone else's.
+  const open = await db.query(
+    `SELECT 1 FROM passport_intakes WHERE source = 'whatsapp' AND sender_phone = $1 AND status IN ('received', 'failed', 'needs-review')
+     UNION ALL
+     SELECT 1 FROM whatsapp_photos WHERE chat_id = $2 AND status IN ('pending', 'failed')
+     LIMIT 1`,
+    [phone, chatId],
+  );
+  if (open.rows.length > 0) {
+    counts.numbersHeld += 1;
     return;
   }
   const updated = await db.query("UPDATE customers SET phone = $2, updated_at = now() WHERE id = $1 AND phone IS NULL RETURNING id", [rows[0]!.customer_id, phone]);

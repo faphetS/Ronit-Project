@@ -98,7 +98,12 @@ async function main(): Promise<void> {
       },
       options,
     );
-    logger.info(counts, options.dryRun ? "WhatsApp passport import: dry run done, nothing changed" : "WhatsApp passport import: done");
+    if (counts.stoppedEarly) {
+      logger.warn(counts, "WhatsApp passport import: stopped early, readings kept failing; run it again once the AI answers");
+      process.exitCode = 1;
+    } else {
+      logger.info(counts, options.dryRun ? "WhatsApp passport import: dry run done, nothing changed" : "WhatsApp passport import: done");
+    }
   } finally {
     await closeCrmDb();
   }
