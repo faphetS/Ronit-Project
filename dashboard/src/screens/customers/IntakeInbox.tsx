@@ -1,5 +1,5 @@
-import { motion } from "motion/react";
-import { useId } from "react";
+import { AnimatePresence, motion } from "motion/react";
+import { useId, type Ref } from "react";
 import { useCopy, useLocale } from "../../content/locale";
 import { useMaySee, usePassportIntakes } from "../../data/queries";
 import type { IntakeResult, PassportIntake } from "../../data/types";
@@ -7,17 +7,20 @@ import { now } from "../../lib/clock";
 import { cx } from "../../lib/cx";
 import { formatTime } from "../../lib/format";
 import { useFirstKeys, type RowMotion } from "../../motion/cascade";
+import { springs } from "../../motion/springs";
 import { rowVariants } from "../../motion/variants";
 import { Avatar } from "../../ui/Avatar";
 import { Button } from "../../ui/Button";
 import { CountPill } from "../../ui/CountPill";
 import { ListRow } from "../../ui/ListRow";
 import { Ltr } from "../../ui/Ltr";
+import { Pager } from "../../ui/Pager";
 import { SectionHeader } from "../../ui/SectionHeader";
 import { EmptyState, ErrorState, LockedState } from "../../ui/states";
 import { StatusTag, type StatusTone } from "../../ui/StatusTag";
 import { Surface } from "../../ui/Surface";
 import { TextLink } from "../../ui/TextLink";
+import { usePage } from "../../ui/usePage";
 import { initialOf, intakesOn, reasonWords } from "./customer-helpers";
 import { RowsSkeleton, TilesSkeleton } from "./Skeletons";
 import { momentLabel } from "./when";
@@ -29,13 +32,16 @@ const RESULT_TONE: Record<IntakeResult, StatusTone> = {
   unreadable: "neutral",
 };
 
-/** One passport from WhatsApp, as a tile on the black card. */
-function IntakeTile({ intake, row }: { intake: PassportIntake; row: RowMotion }) {
+/** Tiles on a page of the inbox: two rows, so the card keeps its size however many passports come in. */
+const INBOX_PAGE_SIZE = 4;
+
+/** One passport from WhatsApp, as a tile on the black card. Its element is passed on, so a tile leaving the page fades out where it was. */
+function IntakeTile({ intake, row, ref }: { intake: PassportIntake; row: RowMotion; ref?: Ref<HTMLLIElement> }) {
   const { customersCopy: copy } = useCopy();
   const { locale } = useLocale();
   const when = momentLabel(new Date(intake.receivedAt), now(), locale, copy.when);
   return (
-    <motion.li variants={rowVariants} custom={row} className="flex flex-col gap-2.5 rounded-inner bg-white/6 p-4">
+    <motion.li ref={ref} variants={rowVariants} custom={row} className="flex flex-col gap-2.5 rounded-inner bg-white/6 p-4">
       <div className="flex items-center gap-3">
         <Avatar initial={initialOf(intake.name)} tone="ink" />
         <div className="min-w-0 flex-1">
@@ -78,7 +84,10 @@ export function IntakeInbox({ className }: { className?: string }) {
   const all = locked ? undefined : intakes.data;
   const today = all ? intakesOn(all, now()).length : null;
   const waiting = all?.filter((intake) => intake.result === "needs-review").length ?? 0;
-  const isFirst = useFirstKeys(all?.map((intake) => intake.id) ?? []);
+  // Newest first: a passport that comes in lands on page 1.
+  const paging = usePage(all?.length ?? 0, INBOX_PAGE_SIZE);
+  const shown = all?.slice((paging.page - 1) * INBOX_PAGE_SIZE, paging.page * INBOX_PAGE_SIZE) ?? [];
+  const isFirst = useFirstKeys(shown.map((intake) => intake.id));
   return (
     <Surface variant="ink" aria-labelledby={headingId} className={cx("flex flex-col gap-4", className)}>
       <SectionHeader
@@ -100,14 +109,24 @@ export function IntakeInbox({ className }: { className?: string }) {
       {!locked && intakes.isError && !intakes.data ? <ErrorState onDark onRetry={() => void intakes.refetch()} /> : null}
       {all && all.length === 0 ? <EmptyState onDark message={copy.inbox.empty} /> : null}
       {all && all.length > 0 ? (
-        // Two rows of tiles and part of the third: older passports scroll inside the card, so a busy day doesn't stretch
-        // the page. Like the board's columns, the cut tile shows there's more. The list reaches past the tiles so their
-        // focus rings aren't cut off.
-        <ul className="no-scrollbar -m-2 grid max-h-[19rem] grid-cols-2 gap-2.5 overflow-y-auto p-2">
-          {all.map((intake, index) => (
-            <IntakeTile key={intake.id} intake={intake} row={{ index, cascade: isFirst(intake.id) }} />
-          ))}
-        </ul>
+        <>
+          {/* A turned page fades in as a whole, as the customer table's pages do. With more than one page the list keeps
+              two rows' height (108px tiles, as the loading ones), so the pager stays put on a last page of one row. */}
+          <motion.ul
+            key={paging.page}
+            initial={paging.turned ? { opacity: 0 } : false}
+            animate={{ opacity: 1 }}
+            transition={springs.surface}
+            className={cx("relative grid grid-cols-2 content-start gap-2.5", all.length > INBOX_PAGE_SIZE && "min-h-[226px]")}
+          >
+            <AnimatePresence initial={!paging.turned} mode="popLayout">
+              {shown.map((intake, index) => (
+                <IntakeTile key={intake.id} intake={intake} row={{ index, cascade: isFirst(intake.id) }} />
+              ))}
+            </AnimatePresence>
+          </motion.ul>
+          <Pager page={paging.page} pageSize={INBOX_PAGE_SIZE} total={all.length} onChange={paging.goTo} surface="ink" className="mt-auto" />
+        </>
       ) : null}
     </Surface>
   );
