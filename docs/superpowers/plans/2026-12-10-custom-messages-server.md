@@ -4819,7 +4819,7 @@ import { zernioChannel } from "../greetings/greetings.channels.js";
 import { runGreetingsTick } from "../greetings/greetings.cron.js";
 import { optIn, optOut } from "../greetings/opt-outs.js";
 import type { SenderDeps } from "../greetings/outbox.sender.js";
-import { refreshWaitingTemplates } from "../greetings/whatsapp-templates.js";
+import { applyTemplateStatus, refreshWaitingTemplates } from "../greetings/whatsapp-templates.js";
 import { createZernioWebhookRouter } from "../greetings/zernio.webhook.js";
 ```
 
@@ -4966,6 +4966,28 @@ describe("sending a custom message", () => {
     expect((await post(shira, `/messages/${id}/submit`).expect(409)).body.code).toBe("CHANGED_MEANWHILE");
     expect((await get(shira, `/messages/${id}`).expect(200)).body.data).toMatchObject({ status: "draft", template: null });
     expect(zernio.templates.size).toBe(0);
+  });
+
+  it("goes on to approval when WhatsApp's verdict comes before the review is recorded", async () => {
+    const { id } = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
+    await post(shira, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון", audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
+    // WhatsApp's webhook approves the template the moment it's stored, before the message is marked
+    // in review. Nothing would move the message on after that, so the submit itself must see it.
+    const original = db.query;
+    db.query = (async (text: string, values?: unknown[]) => {
+      const result = await original.call(db, text, values);
+      if (text.trimStart().startsWith("INSERT INTO whatsapp_templates")) await applyTemplateStatus(db, String(values?.[0]), "APPROVED", "NONE", clock);
+      return result;
+    }) as typeof db.query;
+    try {
+      expect((await post(shira, `/messages/${id}/submit`).expect(200)).body.data).toMatchObject({
+        status: "awaiting-approval",
+        stage: "approve",
+        template: { status: "APPROVED" },
+      });
+    } finally {
+      db.query = original;
+    }
   });
 
   it("approves only after a test that went, in time, and when someone would get it", async () => {
@@ -5189,20 +5211,18 @@ export async function submitMessage(deps: MessagesDeps, viewer: MessagesViewer, 
     throw whatsappFailed(err);
   }
   // Only if the message is still the one that went for review: a change meanwhile makes this
-  // template no use, and it must never end up beside another text or file.
+  // template no use, and it must never end up beside another text or file. The stage comes from the
+  // template as it stands now, not as Zernio first answered: WhatsApp's verdict can arrive on the
+  // webhook before this line, and nothing would move the message on after it.
   const { rows: claimed } = await deps.db.query(
-    `UPDATE campaigns SET template_name = $2, status = $3, updated_at = $4
-     WHERE id = $1 AND kind = 'custom' AND status = 'draft' AND message = $5 AND is_ad = $6 AND media_id IS NOT DISTINCT FROM $7::uuid
-     RETURNING id`,
-    [
-      id,
-      template.name,
-      template.status === "APPROVED" ? "awaiting-approval" : template.status === "REJECTED" ? "draft" : "in-review",
-      deps.now(),
-      row.message,
-      row.is_ad,
-      row.media_id,
-    ],
+    `UPDATE campaigns c
+     SET template_name = t.name, updated_at = $3,
+       status = CASE t.status WHEN 'APPROVED' THEN 'awaiting-approval' WHEN 'REJECTED' THEN 'draft' ELSE 'in-review' END
+     FROM whatsapp_templates t
+     WHERE t.name = $2 AND c.id = $1 AND c.kind = 'custom' AND c.status = 'draft' AND c.message = $4 AND c.is_ad = $5
+       AND c.media_id IS NOT DISTINCT FROM $6::uuid
+     RETURNING c.id`,
+    [id, template.name, deps.now(), row.message, row.is_ad, row.media_id],
   );
   if (claimed.length === 0) {
     await discardTemplate(templates, template.name);
