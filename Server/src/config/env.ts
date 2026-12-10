@@ -430,6 +430,9 @@ const envSchema = z.object({
   // "off"; "test" reads only RONIT_WA_ALLOWED_NUMBERS; "live" everyone. Nothing is ever sent. Needs PASSPORTS_ENABLED,
   // PASSPORT_FILES_KEY and the GREENAPI_* settings.
   PASSPORTS_WHATSAPP: z.enum(["off", "test", "live"]).default("off"),
+  // The business's own WhatsApp numbers (Ronit's phones), comma-separated. A passport she forwards from one of them is
+  // filed like any other, but that number never goes on a customer's card. Kept only in the server's .env.
+  PASSPORTS_OWN_NUMBERS: z.string().default(""),
   // The passport photos' encryption key: 32 random bytes, base64 (openssl rand -base64 32). Kept only here and in
   // the team's password manager; a lost key means lost photos. Without it no passport photo is saved.
   PASSPORT_FILES_KEY: z.preprocess((v) => (v === "" ? undefined : v), z.string().optional()),

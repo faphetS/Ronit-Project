@@ -241,6 +241,7 @@ Status of each integration. When a new decision is made, update this section and
   - `OPENROUTER_PASSPORT_MODEL` reads it, with `provider.data_collection: "deny"`.
   - The details are written only when the MRZ check digits hold ([lib/passport-mrz.ts](Server/src/lib/passport-mrz.ts)).
   - Matching is by name, as the PRD says: one namesake gets the passport; none gets a new card with the sender's number; ambiguous goes to review.
+  - Ronit forwards customers' passports from her own phones. Those numbers (`PASSPORTS_OWN_NUMBERS`, set only on the server) never go on a card and never pick one.
   - Reasons are stored as codes.
   - A local sandbox runs the whole bot with a stand-in GreenAPI: `npm run sandbox` in `Server/` ([spec](docs/superpowers/specs/2026-11-08-passport-sandbox-design.md)).
   - To feed one by hand, use `docker exec root-crm-1 node dist/scripts/ingest-passport.js --file /data/inbox/x.jpg --phone 05…`.

@@ -19,6 +19,8 @@ export function startPassportCrons(db: Db): void {
     if (tried > 0) logger.info({ tried }, "Passport intakes retried");
   });
   logger.info("Passport cron scheduled (retry failed intakes every 5 min) Asia/Jerusalem");
+  // How many of Ronit's own numbers are set (never which): passports she forwards from them give no card her number.
+  logger.info({ ownNumbers: deps.ownNumbers?.size ?? 0 }, "Passport intake: the business's own WhatsApp numbers never go on a card");
 
   const workerDeps = photoWorkerDepsFromEnv(db);
   const settings = greenApiPhotoSettingsFromEnv();

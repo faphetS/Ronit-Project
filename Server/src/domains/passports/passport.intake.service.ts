@@ -7,6 +7,7 @@ import type { Db, Queryable } from "../../config/pg.js";
 import { AppError, NotFoundError, ValidationError } from "../../lib/errors.js";
 import { fileKeyFromBase64, openFile, sealFile } from "../../lib/file-box.js";
 import { readPassportPhoto, type PassportReading } from "../../lib/passport-reader.js";
+import { toMsisdn } from "../whatsapp/whatsapp.gateway.js";
 import { decideMatch, type MatchCandidate, type MatchDecision } from "./passport.match.js";
 import { verifyReading, type PersonName, type Verification, type VerifiedPassport } from "./passport.verify.js";
 
@@ -46,6 +47,11 @@ export interface IntakeDeps {
    * only where one number sent one person's passports.
    */
   fillSenderPhone?: boolean;
+  /**
+   * The business's own WhatsApp numbers (Ronit's phones; digits with the country code). A passport she forwards
+   * from one of them is filed like any other, but that number never goes on a card and never picks one.
+   */
+  ownNumbers?: ReadonlySet<string>;
 }
 
 /** A photo someone sent, as the WhatsApp connection (or the ingest script) hands it over. */
@@ -87,8 +93,11 @@ interface IntakeRow {
   customer_id: string | null;
 }
 
-/** An intake being filed, with whether its reply is recorded and whether its card gets the sender's number. */
-type FilingIntake = IntakeRow & { recordReply: boolean; fillPhone: boolean };
+/**
+ * An intake being filed, with whether its reply is recorded, whether its card gets the sender's number, and whether
+ * it came from one of the business's own numbers (then the number neither goes on a card nor picks one).
+ */
+type FilingIntake = IntakeRow & { recordReply: boolean; fillPhone: boolean; fromOwnNumber: boolean };
 
 /**
  * An intake's outcome, whether its photo stays (only a passport now on a card, or one waiting for the office),
@@ -116,6 +125,20 @@ export function passportFilesKeyFromEnv(): Buffer | null {
   return filesKey;
 }
 
+/**
+ * PASSPORTS_OWN_NUMBERS as numbers the intake compares with a sender's (9725XXXXXXXX): separated by commas, each
+ * written with or without +972, spaces, dashes or a leading 0. Anything that isn't a number is left out.
+ */
+export function parseOwnNumbers(raw: string): Set<string> {
+  return new Set(
+    raw
+      .split(/[,;\n]+/)
+      .filter((part) => /\d/.test(part))
+      .map(toMsisdn)
+      .filter((digits) => /^\d{6,15}$/.test(digits)),
+  );
+}
+
 /** The dependencies the server and the ingest script use. */
 export function intakeDepsFromEnv(db: Db): IntakeDeps {
   return {
@@ -125,6 +148,7 @@ export function intakeDepsFromEnv(db: Db): IntakeDeps {
     readPhoto: readPassportPhoto,
     minConfidence: env.PASSPORT_MIN_CONFIDENCE,
     now: () => new Date(),
+    ownNumbers: parseOwnNumbers(env.PASSPORTS_OWN_NUMBERS),
   };
 }
 
@@ -195,8 +219,14 @@ export async function processIntake(deps: IntakeDeps, intakeId: string): Promise
     const image = openFile(await readFile(join(deps.filesDir, intake.photo_path)), deps.filesKey, intake.id);
     const reading = await deps.readPhoto(image, intake.photo_mime);
     const verification = verifyReading(reading, deps.now(), deps.minConfidence);
+    const fromOwnNumber = intake.sender_phone !== null && (deps.ownNumbers?.has(intake.sender_phone) ?? false);
     filed = await deps.db.transaction((tx) =>
-      fileIntake(tx, { ...intake, recordReply: deps.recordReplies === true, fillPhone: deps.fillSenderPhone !== false }, reading, verification),
+      fileIntake(
+        tx,
+        { ...intake, recordReply: deps.recordReplies === true, fillPhone: deps.fillSenderPhone !== false, fromOwnNumber },
+        reading,
+        verification,
+      ),
     );
     logger.info({ intakeId, status: filed.outcome.status, reason: filed.outcome.reason }, "Passport intake processed");
   } catch (err) {
@@ -285,7 +315,8 @@ async function fileIntake(tx: Queryable, intake: FilingIntake, reading: Passport
   );
   const decision = decideMatch(
     { hebrewName: fullName(passport.hebrew), latinName: fullName(passport.latin) },
-    intake.sender_phone,
+    // Ronit's own number says nothing about whose passport it is.
+    intake.fromOwnNumber ? null : intake.sender_phone,
     candidates,
   );
   return applyDecision(tx, intake, reading, passport, decision);
@@ -302,8 +333,9 @@ async function applyDecision(
     return { outcome: await finishIntake(tx, intake, "needs-review", decision.reason, null, { reading, candidateIds: decision.candidateIds }), keepPhoto: true };
   }
 
-  // The sender's number goes on the card, unless this intake files without it (the import of older photos).
-  const senderPhone = intake.fillPhone ? intake.sender_phone : null;
+  // The sender's number goes on the card, unless this intake files without it (the import of older photos) or it is
+  // one of the business's own numbers (Ronit forwarding someone's passport).
+  const senderPhone = intake.fillPhone && !intake.fromOwnNumber ? intake.sender_phone : null;
   let customerId: string;
   if (decision.kind === "matched") {
     customerId = decision.customerId;

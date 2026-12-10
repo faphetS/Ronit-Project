@@ -12,7 +12,7 @@ import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.
 import { buildTd3 } from "../../lib/passport-mrz.fixture.js";
 import type { PassportReading } from "../../lib/passport-reader.js";
 import { openFile } from "../../lib/file-box.js";
-import { receivePassportPhoto, retryPendingIntakes, type IntakeDeps, type PassportPhoto } from "./passport.intake.service.js";
+import { parseOwnNumbers, receivePassportPhoto, retryPendingIntakes, type IntakeDeps, type PassportPhoto } from "./passport.intake.service.js";
 
 const NOW = new Date("2026-11-02T10:00:00Z");
 const SARA_MRZ = buildTd3({ surname: "COHEN", givenNames: "SARAH", number: "31195855", nationality: "ISR", birth: "900514", sex: "F", expiry: "310309" });
@@ -218,6 +218,56 @@ describe("receivePassportPhoto", () => {
     await expect(receivePassportPhoto(deps({ filesKey: null }), photo())).rejects.toMatchObject({ code: "PASSPORT_FILES_KEY_MISSING" });
     expect(await readdir(filesDir)).toEqual([]);
     expect((await db.query("SELECT 1 FROM passport_intakes")).rows).toHaveLength(0);
+  });
+});
+
+describe("the business's own numbers (Ronit forwarding someone's passport)", () => {
+  const OWN = new Set([SENDER]);
+
+  it("files the passport on a new card without her number, and still records who sent it", async () => {
+    const outcome = await receivePassportPhoto(deps({ ownNumbers: OWN }), photo());
+
+    expect(outcome).toMatchObject({ status: "new-card", reason: "no-match" });
+    expect((await db.query("SELECT phone, first_name_latin FROM customers")).rows).toEqual([{ phone: null, first_name_latin: "SARAH" }]);
+    expect((await db.query("SELECT sender_phone FROM passport_intakes")).rows).toEqual([{ sender_phone: SENDER }]);
+  });
+
+  it("never fills a matched card's missing number with hers", async () => {
+    const saraId = await addCustomer("שרה", "כהן", null);
+
+    const outcome = await receivePassportPhoto(deps({ ownNumbers: OWN }), photo());
+
+    expect(outcome).toEqual({ intakeId: outcome.intakeId, status: "matched", reason: "name", customerId: saraId });
+    expect((await db.query("SELECT phone, first_name_latin FROM customers WHERE id = $1", [saraId])).rows).toEqual([{ phone: null, first_name_latin: "SARAH" }]);
+  });
+
+  it("never lets her number pick between cards of the same name", async () => {
+    // Her number on one of them by mistake: the office decides, as with any two cards of one name.
+    await addCustomer("שרה", "כהן", SENDER);
+    await addCustomer("שרה", "כהן", "972503333333");
+
+    expect(await receivePassportPhoto(deps({ ownNumbers: OWN }), photo())).toMatchObject({ status: "needs-review", reason: "several-name-matches" });
+  });
+
+  it("never counts her number as a relative's", async () => {
+    await addCustomer("רחל", "כהן", SENDER);
+
+    expect(await receivePassportPhoto(deps({ ownNumbers: OWN }), photo())).toMatchObject({ status: "new-card", reason: "no-match" });
+    expect((await db.query("SELECT phone FROM customers WHERE first_name = 'שרה'")).rows).toEqual([{ phone: null }]);
+  });
+
+  it("still gives a customer's number to her card", async () => {
+    await receivePassportPhoto(deps({ ownNumbers: new Set(["972509999999"]) }), photo());
+
+    expect((await db.query("SELECT phone FROM customers")).rows).toEqual([{ phone: SENDER }]);
+  });
+});
+
+describe("parseOwnNumbers", () => {
+  it("reads numbers written any usual way, comma-separated, and skips what isn't one", () => {
+    expect(parseOwnNumbers("+972 50-111-1111, 050 222 2222;972503333333")).toEqual(new Set(["972501111111", "972502222222", "972503333333"]));
+    expect(parseOwnNumbers("")).toEqual(new Set());
+    expect(parseOwnNumbers("none, -")).toEqual(new Set());
   });
 });
 
