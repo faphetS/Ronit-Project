@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "motion/react";
-import { useState, type MouseEvent, type ReactElement, type ReactNode } from "react";
+import type { MouseEvent, ReactElement, ReactNode } from "react";
 import { usePassing } from "../motion/passing";
 import { useNavigate } from "react-router";
 import { cx } from "../lib/cx";
@@ -8,6 +8,7 @@ import { springs } from "../motion/springs";
 import { rowVariants } from "../motion/variants";
 import { CountPill } from "./CountPill";
 import { Pager } from "./Pager";
+import { usePage } from "./usePage";
 
 export interface DataColumn<Row> {
   key: string;
@@ -249,18 +250,6 @@ export function DataTable<Row>(props: DataTableProps<Row>) {
 
 /** The rows a passing page draws: a screenful, at most. */
 const PASSING_ROWS = 14;
-
-/** The page a paged table shows: the first again when `resetKey` changes, and never past the last. */
-function usePage(total: number, pageSize: number, resetKey: string | undefined) {
-  const [state, setState] = useState({ resetKey, page: 1, turned: false });
-  if (state.resetKey !== resetKey) setState({ resetKey, page: 1, turned: false });
-  const current = state.resetKey === resetKey;
-  return {
-    page: current ? Math.min(state.page, Math.max(1, Math.ceil(total / pageSize))) : 1,
-    turned: current && state.turned,
-    goTo: (page: number) => setState({ resetKey, page, turned: true }),
-  };
-}
 
 /** One page of the rows, or of the grouped rows: a group split by the page's edge shows on both pages. */
 function pageOf<Row>(rows: Row[] | undefined, groups: DataRowGroup<Row>[] | undefined, page: number, pageSize: number) {
