@@ -216,6 +216,15 @@ describe("runBackfill", () => {
     ]);
   });
 
+  it("gives no card the number of one of the business's own phones, even when it sent one person's passport", async () => {
+    const run = deps();
+
+    const counts = await runBackfill({ ...run, intake: { ...run.intake, ownNumbers: new Set(["972501111111"]) } }, { ...WINDOW, dryRun: false });
+
+    expect(counts).toMatchObject({ numbersAdded: 0, sharedNumbers: 1 });
+    expect((await db.query("SELECT first_name, phone FROM customers WHERE first_name = 'שרה'")).rows).toEqual([{ first_name: "שרה", phone: null }]);
+  });
+
   it("never changes a number a card already has", async () => {
     const saraId = await addCustomer("שרה", "כהן", "972509999999");
 

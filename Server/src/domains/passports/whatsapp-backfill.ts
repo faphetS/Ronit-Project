@@ -238,7 +238,8 @@ async function importChat(run: Run, chatId: string, phone: string, photos: Green
     run.failedInARow = outcome.status === "failed" ? run.failedInARow + 1 : 0;
     if (run.failedInARow >= STOP_AFTER_FAILED_READINGS) return "stopped";
   }
-  if (!notDownloaded) await giveNumber(intake.db, phone, chatId, counts);
+  // Ronit's own phones forward other people's passports: their number goes on no card.
+  if (!notDownloaded && !intake.ownNumbers?.has(phone)) await giveNumber(intake.db, phone, chatId, counts);
   return "done";
 }
 
