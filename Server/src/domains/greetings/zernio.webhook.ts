@@ -90,7 +90,8 @@ export async function applyZernioEvent(db: Queryable, event: ZernioEvent, now: D
  */
 export async function applyStopReply(db: Queryable, event: ZernioEvent, now: Date): Promise<boolean> {
   const message = event.message;
-  if (!message || (message.direction && message.direction !== "incoming")) return false;
+  // Only WhatsApp replies: other platforms' sender ids are not phone numbers.
+  if (!message || message.platform !== "whatsapp" || message.direction !== "incoming") return false;
   if (!isStopWord(message.text)) return false;
   const phone = message.sender?.phoneNumber ?? message.sender?.id;
   if (!phone) return false;

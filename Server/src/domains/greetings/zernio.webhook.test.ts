@@ -80,6 +80,18 @@ describe("replies asking to stop", () => {
     await deliver({ ...reply("הסר", sender), account: { accountId: "acc-2" } });
     expect(await optOuts()).toEqual([]);
   });
+
+  it("ignores a stop word from another platform, whose sender id is not a phone number", async () => {
+    await deliver(reply("stop", { id: "17841400000000001" }, { platform: "instagram" }));
+    expect(await optOuts()).toEqual([]);
+  });
+
+  it("refuses a stop reply with a bad or missing signature", async () => {
+    const body = JSON.stringify({ id: "evt-unsigned", account: { accountId: "acc-1" }, ...reply("stop", { id: "972501110001" }) });
+    await request(server()).post("/api/zernio/webhook").set("Content-Type", "application/json").set("X-Zernio-Signature", "0".repeat(64)).send(body).expect(401);
+    await request(server()).post("/api/zernio/webhook").set("Content-Type", "application/json").send(body).expect(401);
+    expect(await optOuts()).toEqual([]);
+  });
 });
 
 describe("WhatsApp's block (131050)", () => {
