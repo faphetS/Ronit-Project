@@ -1,11 +1,14 @@
 import type {
   AccessLevel,
   Activity,
+  AudienceCount,
   AudienceOption,
   AuditEntry,
   BirthdaySettings,
   BirthdaysOverview,
   CopyRun,
+  CustomMessage,
+  CustomMessageSummary,
   Customer,
   CustomerMessage,
   GroupParticipant,
@@ -19,6 +22,7 @@ import type {
   LeadSource,
   LeadStatus,
   MentionFeed,
+  MessageAudience,
   MondayCopy,
   NoteCategory,
   OverviewStats,
@@ -92,6 +96,24 @@ export interface PassportReveal {
 export interface CampaignPatch {
   message?: string;
   audienceId?: string;
+}
+
+/** A new custom message: its title, and people already picked (the leads board's "Send a message"). */
+export interface NewMessageInput {
+  title: string;
+  customerIds?: string[];
+  leadIds?: string[];
+}
+
+/** What a save sends: only what changed. `sendAt: null` is "as soon as it's approved"; `removeMedia` takes the file off. */
+export interface MessagePatch {
+  title?: string;
+  message?: string;
+  isAd?: boolean;
+  /** Always normalizeAudience(…): the server's schema is strict, and has no `groups`. */
+  audience?: MessageAudience;
+  sendAt?: string | null;
+  removeMedia?: true;
 }
 
 export type BirthdaySettingsPatch = Partial<Pick<BirthdaySettings, "enabled" | "sendTime" | "shabbatRule" | "template">>;
@@ -230,6 +252,33 @@ export interface GreetingsService {
   approve(id: string): Promise<HolidayCampaign>;
   /** Sends the greeting to the signed-in user's WhatsApp. */
   sendTest(id: string): Promise<HolidayCampaign>;
+}
+
+export interface MessagesService {
+  /** Every custom message, newest first. */
+  list(): Promise<CustomMessageSummary[]>;
+  get(id: string): Promise<CustomMessage>;
+  /** Opens a new draft. */
+  create(input: NewMessageInput): Promise<CustomMessage>;
+  /** Saves changes. A new text, advertisement switch or file sends it back to writing; a new audience or time sends an approved one back to approval. */
+  update(id: string, patch: MessagePatch): Promise<CustomMessage>;
+  /** Attaches the message's one file, in place of any before it. */
+  attach(id: string, file: File): Promise<CustomMessage>;
+  /** Where the browser reads the attached file. `version` is the file's id, so a new file is never read from the cache. */
+  mediaUrl(id: string, version: string): string;
+  /** Deletes a message that isn't approved yet, with its file. */
+  remove(id: string): Promise<void>;
+  /** Who would get a message with this audience and text now, and why the others won't. */
+  count(audience: MessageAudience, message: string): Promise<AudienceCount>;
+  /** Sends the text to WhatsApp for review. */
+  submit(id: string): Promise<CustomMessage>;
+  /** Sends the message to the signed-in person's WhatsApp. */
+  sendTest(id: string): Promise<CustomMessage>;
+  approve(id: string): Promise<CustomMessage>;
+  /** Stops sending: the ones still waiting don't get it. */
+  stop(id: string): Promise<CustomMessage>;
+  /** Puts the ones that failed, and can be tried again, back in the queue. */
+  resendFailed(id: string): Promise<CustomMessage>;
 }
 
 export interface BirthdaysService {

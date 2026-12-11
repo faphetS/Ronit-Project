@@ -18,6 +18,8 @@ export class ApiError extends Error {
 export interface ApiClient {
   get<T>(path: string): Promise<T>;
   post<T>(path: string, body?: unknown): Promise<T>;
+  /** Sends a file as the raw body: its type as Content-Type and its name, URI-encoded, in X-File-Name. */
+  upload<T>(path: string, file: Blob, fileName: string): Promise<T>;
   /** The full address of an API path, for a browser navigation (like "Continue with Google"). */
   url(path: string): string;
 }
@@ -33,15 +35,10 @@ export function createApiClient({ baseUrl, fetch: fetchImpl }: ApiClientOptions)
   // Called through a wrapper: window.fetch throws "Illegal invocation" when detached.
   const send: typeof fetch = fetchImpl ?? ((input, init) => fetch(input, init));
 
-  async function call<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+  async function call<T>(method: "GET" | "POST", path: string, headers: Record<string, string>, body?: BodyInit): Promise<T> {
     let response: Response;
     try {
-      response = await send(`${origin}${path}`, {
-        method,
-        credentials: "include",
-        headers: body === undefined ? { Accept: "application/json" } : { Accept: "application/json", "Content-Type": "application/json" },
-        body: body === undefined ? undefined : JSON.stringify(body),
-      });
+      response = await send(`${origin}${path}`, { method, credentials: "include", headers, body });
     } catch {
       throw new ApiError(0, "NETWORK_ERROR", "The server can't be reached");
     }
@@ -54,9 +51,16 @@ export function createApiClient({ baseUrl, fetch: fetchImpl }: ApiClientOptions)
   }
 
   return {
-    get: (path) => call("GET", path),
+    get: (path) => call("GET", path, { Accept: "application/json" }),
     // Always a JSON body, so the server's JSON parser and the Origin check see a normal request.
-    post: (path, body = {}) => call("POST", path, body),
+    post: (path, body = {}) => call("POST", path, { Accept: "application/json", "Content-Type": "application/json" }, JSON.stringify(body)),
+    upload: (path, file, fileName) =>
+      call(
+        "POST",
+        path,
+        { Accept: "application/json", "Content-Type": file.type || "application/octet-stream", "X-File-Name": encodeURIComponent(fileName) },
+        file,
+      ),
     url: (path) => `${origin}${path}`,
   };
 }

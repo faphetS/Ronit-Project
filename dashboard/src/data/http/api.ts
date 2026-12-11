@@ -7,6 +7,8 @@ export interface DashboardApi {
   /** `what` and `id` name the thing asked for, for the NotFoundError a 404 becomes. */
   get<T>(path: string, what?: string, id?: string): Promise<T>;
   post<T>(path: string, body?: unknown, what?: string, id?: string): Promise<T>;
+  /** Sends a file as the raw body (ApiClient.upload). */
+  upload<T>(path: string, file: Blob, fileName: string, what?: string, id?: string): Promise<T>;
 }
 
 /**
@@ -25,6 +27,7 @@ export function dashboardApi(api: ApiClient): DashboardApi {
   return {
     get: (path, what = "Item", id = "") => unwrap(api.get(`${BASE}${path}`), what, id),
     post: (path, body, what = "Item", id = "") => unwrap(api.post(`${BASE}${path}`, body), what, id),
+    upload: (path, file, fileName, what = "Item", id = "") => unwrap(api.upload(`${BASE}${path}`, file, fileName), what, id),
   };
 }
 
