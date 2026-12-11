@@ -17,6 +17,7 @@ export function createHttpCustomersService(api: ApiClient): CustomersService {
     messages: (id) => http.get<CustomerMessage[]>(`/customers/${segment(id)}/messages`, "Customer", id),
     accessLog: (id) => http.get<PassportAccessEntry[]>(`/customers/${segment(id)}/access-log`, "Customer", id),
     addNote: (id, text) => http.post<Customer>(`/customers/${segment(id)}/notes`, { text }, "Customer", id),
+    setOptOut: (id, optedOut) => http.post<Customer>(`/customers/${segment(id)}/opt-out`, { optedOut }, "Customer", id),
     logPassportView: (id, part) => http.post<PassportReveal>(`/customers/${segment(id)}/passport-views`, { part }, "Passport", id),
   };
 }

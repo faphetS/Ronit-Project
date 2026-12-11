@@ -4,6 +4,7 @@ import { createHttpCustomersService } from "./http/customers";
 import { createHttpBirthdaysService, createHttpGreetingsService } from "./http/greetings";
 import { createHttpGroupsService, createHttpOverviewService } from "./http/groups";
 import { createHttpLeadsService } from "./http/leads";
+import { createHttpMessagesService } from "./http/messages";
 import { createHttpSessionService } from "./http/session";
 import { createHttpImportsService, createHttpUsersService } from "./http/users";
 import type { Services, SessionService, SignedIn } from "./services";
@@ -15,7 +16,7 @@ export interface ServicesOptions {
   fetch?: typeof fetch;
 }
 
-const DATA_SERVICES = ["leads", "customers", "groups", "overview", "greetings", "birthdays", "users", "imports"] as const satisfies readonly (keyof DataServices)[];
+const DATA_SERVICES = ["leads", "customers", "groups", "overview", "greetings", "messages", "birthdays", "users", "imports"] as const satisfies readonly (keyof DataServices)[];
 
 /** Tells `onSignedIn` who is signed in each time the session service learns it: on load, after signing in, and after signing out. */
 function watchSession(session: SessionService, onSignedIn: (signedIn: SignedIn | null) => void): SessionService {
@@ -67,6 +68,7 @@ export function createServices({ apiUrl, fetch }: ServicesOptions): Services {
     groups: createHttpGroupsService(api),
     overview: createHttpOverviewService(api),
     greetings: createHttpGreetingsService(api),
+    messages: createHttpMessagesService(api),
     birthdays: createHttpBirthdaysService(api),
     users: createHttpUsersService(api),
     imports: createHttpImportsService(api),

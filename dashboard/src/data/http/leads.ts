@@ -41,6 +41,7 @@ export function createHttpLeadsService(api: ApiClient): LeadsService {
     days: () => http.get<LeadDay[]>("/leads/days"),
     get: async (id) => withTags(await http.get<ApiLead>(`/leads/${segment(id)}`, "Lead", id)),
     setStatus: async (id, status) => withTags(await http.post<ApiLead>(`/leads/${segment(id)}/status`, { status }, "Lead", id)),
+    setOptOut: async (id, optedOut) => withTags(await http.post<ApiLead>(`/leads/${segment(id)}/opt-out`, { optedOut }, "Lead", id)),
     addNote: async (id, text, mentions, category) =>
       withKind(await http.post<ApiEvent>(`/leads/${segment(id)}/notes`, noteBody(text, mentions, category), "Lead", id)),
     editNote: async (id, noteId, text, mentions, category) =>

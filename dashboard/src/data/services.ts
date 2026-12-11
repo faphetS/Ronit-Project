@@ -179,6 +179,8 @@ export interface LeadsService {
   get(id: string): Promise<Lead>;
   /** Gives the lead a new status. Resolves with the lead as saved; mondayPending until Monday has the label. */
   setStatus(id: string, status: SettableLeadStatus): Promise<Lead>;
+  /** Stops (`optedOut`) or restarts messages to the lead's number; resolves with the lead as saved. Refused with NO_NUMBER when it has no number messages can go to. */
+  setOptOut(id: string, optedOut: boolean): Promise<Lead>;
   /** Adds a CRM note to the lead; resolves with the note as saved. `mentions`: the staff it tags, by user id; `category`: its kind (a plain note by default). */
   addNote(id: string, text: string, mentions?: string[], category?: NoteCategory): Promise<LeadEvent>;
   /** Changes a note's text. With `mentions`, they replace the note's tags, and with `category` its kind; without, they stay as they were. */
@@ -202,6 +204,8 @@ export interface CustomersService {
   accessLog(id: string): Promise<PassportAccessEntry[]>;
   /** Adds an internal note by the signed-in user. */
   addNote(id: string, text: string): Promise<Customer>;
+  /** Stops (`optedOut`) or restarts messages to the customer's number: custom messages, holiday and birthday greetings. */
+  setOptOut(id: string, optedOut: boolean): Promise<Customer>;
   /** Records that the signed-in user opened the passport, and returns the full number for "details". */
   logPassportView(id: string, part: PassportPart): Promise<PassportReveal>;
 }
@@ -364,6 +368,7 @@ export interface Services {
   groups: GroupsService;
   overview: OverviewService;
   greetings: GreetingsService;
+  messages: MessagesService;
   birthdays: BirthdaysService;
   users: UsersService;
   imports: ImportsService;
