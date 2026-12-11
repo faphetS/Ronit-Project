@@ -110,3 +110,32 @@ describe("zernioChannel", () => {
     expect(await refused.sendTemplate!("972501112233", { name: "m", language: "he", params: [] })).toEqual({ ok: false, error: "zernio:131056" });
   });
 });
+
+describe("network failures", () => {
+  const failing = (make: () => unknown) => (async () => {
+    throw make();
+  }) as unknown as typeof globalThis.fetch;
+  const withCause = (code: string) => () => new TypeError("fetch failed", { cause: Object.assign(new Error(code), { code }) });
+  const send = (fetch: typeof globalThis.fetch) => client(fetch).sendTemplate({ to: "972501112233", name: "x", language: "he", params: [] });
+
+  it("calls a refused connection NETWORK_ERROR: the request never left", async () => {
+    await expect(send(failing(withCause("ECONNREFUSED")))).rejects.toMatchObject({ status: 0, code: "NETWORK_ERROR" });
+  });
+
+  it("calls a timeout, a reset and an unknown failure NETWORK_UNCERTAIN: the message may have gone out", async () => {
+    await expect(send(failing(() => new DOMException("timed out", "TimeoutError")))).rejects.toMatchObject({ code: "NETWORK_UNCERTAIN" });
+    await expect(send(failing(withCause("ECONNRESET")))).rejects.toMatchObject({ code: "NETWORK_UNCERTAIN" });
+    await expect(send(failing(() => new TypeError("fetch failed")))).rejects.toMatchObject({ code: "NETWORK_UNCERTAIN" });
+  });
+
+  it("calls a 2xx send without a message id NETWORK_UNCERTAIN: Zernio took it", async () => {
+    await expect(send(fakeFetch(200, { data: {} }).fetch)).rejects.toMatchObject({ code: "NETWORK_UNCERTAIN" });
+    await expect(send(fakeFetch(200, null).fetch)).rejects.toMatchObject({ code: "NETWORK_UNCERTAIN" });
+  });
+
+  it("turns them into final failures, without a retry", async () => {
+    const run = (fetch: typeof globalThis.fetch) => zernioChannel(client(fetch)).sendTemplate!("972501112233", { name: "m", language: "he", params: [] });
+    expect(await run(failing(withCause("ECONNREFUSED")))).toEqual({ ok: false, error: "zernio:NETWORK_ERROR" });
+    expect(await run(failing(withCause("ECONNRESET")))).toEqual({ ok: false, error: "zernio:NETWORK_UNCERTAIN" });
+  });
+});

@@ -634,4 +634,45 @@ describe("sending a custom message", () => {
     const { rows } = await db.query<{ details: object }>("SELECT details FROM audit_log WHERE action = 'message-resend'");
     expect(rows).toEqual([{ details: { title: "עדכון", count: 1 } }]);
   });
+
+  it("sends again only where it can't double-send: not after an uncertain failure", async () => {
+    const id = await approvedMessage({ ...NOBODY, customerIds: [sara, dana] });
+    await tick();
+    const fail = (phone: string, failure: string) =>
+      db.query("UPDATE messages SET status = 'failed', failure = $2 WHERE campaign_id = $1 AND to_phone = $3", [id, failure, phone]);
+    await fail("972501111111", "zernio:NETWORK_ERROR");
+    await fail("972502222222", "zernio:NETWORK_UNCERTAIN");
+    await tick();
+    expect((await post(shira, `/messages/${id}/resend-failed`).expect(200)).body.data).toMatchObject({ stats: { waiting: 1, failed: 1 } });
+    await tick();
+    await fail("972501111111", "blocked");
+    expect((await post(shira, `/messages/${id}/resend-failed`).expect(409)).body.code).toBe("NOTHING_TO_RESEND");
+  });
+
+  it("stops a scheduled message before anything went out, and logs it", async () => {
+    const id = await approvedMessage({ ...NOBODY, customerIds: [sara] });
+    const stopped = (await post(shira, `/messages/${id}/stop`).expect(200)).body.data;
+    expect(stopped).toMatchObject({ status: "stopped", stoppedByUserId: shira.id, stats: { waiting: 0 } });
+    await tick();
+    expect(zernio.sent).toHaveLength(1);
+    const { rows } = await db.query<{ details: object }>("SELECT details FROM audit_log WHERE action = 'message-stop' AND campaign_id = $1", [id]);
+    expect(rows).toEqual([{ details: { title: "עדכון", cancelled: 0 } }]);
+  });
+
+  it("refuses an approval of a message that is already past it", async () => {
+    const id = await approvedMessage({ ...NOBODY, customerIds: [sara] });
+    expect((await post(ronit, `/messages/${id}/approve`).expect(409)).body.code).toBe("WRONG_STAGE");
+  });
+
+  it("never pairs a template with people who changed while it went for review", async () => {
+    const { id } = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
+    await post(shira, `/messages/${id}`, { message: "שלום {שם פרטי}!", audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
+    const create = zernio.createTemplate;
+    zernio.createTemplate = async (draft) => {
+      await db.query("UPDATE campaigns SET audience_customer_ids = $2::uuid[] WHERE id = $1", [id, [sara, dana]]);
+      return create(draft);
+    };
+    expect((await post(shira, `/messages/${id}/submit`).expect(409)).body.code).toBe("CHANGED_MEANWHILE");
+    expect(zernio.templates.size).toBe(0);
+  });
 });

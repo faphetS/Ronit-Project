@@ -70,6 +70,33 @@ export interface ZernioConfig {
   timeoutMs?: number;
 }
 
+/** Failures that happen before a request can leave: nothing reached Zernio, so sending again is safe. */
+const NEVER_LEFT = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+]);
+
+/**
+ * Only a known early failure counts as "never left". Our own timeout, a reset and anything unknown may
+ * have happened after Zernio got the request, so they are NETWORK_UNCERTAIN and never sent again.
+ */
+function requestNeverLeft(err: unknown): boolean {
+  const cause = err instanceof Error ? (err as { cause?: unknown }).cause : undefined;
+  const code = (cause as { code?: unknown } | undefined)?.code;
+  return typeof code === "string" && NEVER_LEFT.has(code);
+}
+
 export function createZernioClient(config: ZernioConfig): ZernioClient {
   const base = config.baseUrl.replace(/\/+$/, "");
   const send: typeof fetch = config.fetch ?? ((input, init) => fetch(input, init));
@@ -89,7 +116,7 @@ export function createZernioClient(config: ZernioConfig): ZernioClient {
         signal: AbortSignal.timeout(config.timeoutMs ?? 20_000),
       });
     } catch (err) {
-      throw new ZernioError(0, "NETWORK_ERROR", err instanceof Error ? err.message : String(err));
+      throw new ZernioError(0, requestNeverLeft(err) ? "NETWORK_ERROR" : "NETWORK_UNCERTAIN", err instanceof Error ? err.message : String(err));
     }
     const data: unknown = await response.json().catch(() => null);
     if (!response.ok) {
@@ -134,7 +161,7 @@ export function createZernioClient(config: ZernioConfig): ZernioClient {
     },
 
     async sendTemplate({ to, name, language, params, headerLink }) {
-      const { data } = await call<{ data: { messageId: string } }>("POST", "/inbox/conversations", {
+      const answer = await call<{ data?: { messageId?: string } | null } | null>("POST", "/inbox/conversations", {
         accountId: config.accountId,
         participantId: to,
         templateName: name,
@@ -142,7 +169,12 @@ export function createZernioClient(config: ZernioConfig): ZernioClient {
         templateParams: params,
         ...(headerLink ? { headerMedia: { link: headerLink } } : {}),
       });
-      return { messageId: data.messageId };
+      // Zernio answered 2xx, so the message went out; without its id it can't be tracked, and it must not be sent again.
+      const messageId = answer?.data?.messageId;
+      if (typeof messageId !== "string" || !messageId) {
+        throw new ZernioError(0, "NETWORK_UNCERTAIN", "Zernio took the message but its answer had no message id");
+      }
+      return { messageId };
     },
   };
 }

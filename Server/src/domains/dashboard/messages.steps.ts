@@ -85,8 +85,25 @@ export async function submitMessage(deps: MessagesDeps, viewer: MessagesViewer, 
      FROM whatsapp_templates t
      WHERE t.name = $2 AND c.id = $1 AND c.kind = 'custom' AND c.status = 'draft' AND c.message = $4 AND c.is_ad = $5
        AND c.media_id IS NOT DISTINCT FROM $6::uuid
+       AND c.audience_all_customers IS NOT DISTINCT FROM $7::boolean
+       AND c.audience_group_ids IS NOT DISTINCT FROM $8::uuid[]
+       AND c.audience_lead_statuses IS NOT DISTINCT FROM $9::text[]
+       AND c.audience_customer_ids IS NOT DISTINCT FROM $10::uuid[]
+       AND c.audience_lead_ids IS NOT DISTINCT FROM $11::uuid[]
      RETURNING c.id`,
-    [id, template.name, deps.now(), row.message, row.is_ad, row.media_id],
+    [
+      id,
+      template.name,
+      deps.now(),
+      row.message,
+      row.is_ad,
+      row.media_id,
+      row.audience_all_customers,
+      row.audience_group_ids,
+      row.audience_lead_statuses,
+      row.audience_customer_ids,
+      row.audience_lead_ids,
+    ],
   );
   if (claimed.length === 0) {
     await discardTemplate(templates, template.name);
@@ -157,6 +174,9 @@ export async function sendMessageTest(deps: MessagesDeps, viewer: MessagesViewer
 export async function approveMessage(deps: MessagesDeps, viewer: MessagesViewer, id: string): Promise<MessageDto> {
   const now = deps.now();
   const row = await messageRow(deps.db, id);
+  if (row.status === "scheduled" || row.status === "sending" || row.status === "completed" || row.status === "stopped") {
+    throw new AppError(409, "This message has already been approved", "WRONG_STAGE");
+  }
   if (row.status !== "awaiting-approval" || row.template_status !== "APPROVED") {
     throw new AppError(409, "WhatsApp hasn't approved this message yet", "NOT_REVIEWED");
   }
@@ -206,12 +226,12 @@ export async function stopMessage(deps: MessagesDeps, viewer: MessagesViewer, id
   return getMessage(deps, viewer, id);
 }
 
-/** Failures that sending again can't fix: the number isn't on WhatsApp, or it blocked the sender. */
-const FINAL_FAILURES = ["invalid-number", "blocked"];
+/** Failures that sending again can't fix, or could double-send: not on WhatsApp, blocked the sender, or Zernio may already have sent it. */
+const FINAL_FAILURES = ["invalid-number", "blocked", "zernio:NETWORK_UNCERTAIN"];
 
 /**
  * Puts failed messages back in the queue at the message's pace, except to numbers that aren't on
- * WhatsApp, that blocked the sender, or that have opted out since.
+ * WhatsApp, that blocked the sender, that Zernio may already have sent to, or that have opted out since.
  */
 export async function resendFailed(deps: MessagesDeps, viewer: MessagesViewer, id: string): Promise<MessageDto> {
   const now = deps.now();
