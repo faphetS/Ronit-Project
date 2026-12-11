@@ -238,27 +238,27 @@ function holidayTokens(audienceKind: "all" | "groups"): MessageToken[] {
 
 const BIRTHDAY_TOKENS: MessageToken[] = ["firstName", "age"];
 
-function problemError(problem: string): AppError {
-  return new AppError(400, `The greeting can't go to WhatsApp as it is: ${problem}`, problem.toUpperCase().replace(/-/g, "_"));
+export function problemError(problem: string): AppError {
+  return new AppError(400, `The text can't go to WhatsApp as it is: ${problem}`, problem.toUpperCase().replace(/-/g, "_"));
 }
 
-function whatsappOff(): AppError {
+export function whatsappOff(): AppError {
   return new AppError(503, "WhatsApp isn't connected on this server yet", "WHATSAPP_NOT_CONNECTED");
 }
 
 /** Zernio's answer stays in the server's log; the screen gets its code only. */
-function whatsappFailed(err: unknown): AppError {
+export function whatsappFailed(err: unknown): AppError {
   logger.warn({ err }, "Zernio refused a greeting call");
   const code = err instanceof ZernioError ? err.code : "UNKNOWN";
   return new AppError(502, `WhatsApp didn't take it (${code})`, "WHATSAPP_ERROR");
 }
 
 /**
- * Each test is a real WhatsApp message from Ronit's number, and Meta charges for it: one per greeting
- * every 30 seconds, and ten a day per person.
+ * Each test is a real WhatsApp message, and Meta charges for it: one per greeting or message every
+ * 30 seconds, and ten a day per person, holiday greetings and custom messages together.
  */
-const TEST_COOLDOWN_MS = 30_000;
-const TESTS_PER_DAY = 10;
+export const TEST_COOLDOWN_MS = 30_000;
+export const TESTS_PER_DAY = 10;
 
 async function recordCampaignAudit(db: Queryable, at: Date, action: string, byUserId: string, campaignId: string, details: Record<string, unknown> = {}) {
   await db.query("INSERT INTO audit_log (at, by_user_id, action, campaign_id, details) VALUES ($1, $2, $3, $4, $5::text::jsonb)", [
@@ -410,8 +410,8 @@ export async function approveCampaign(deps: GreetingsDeps, viewer: SignedInDto, 
 }
 
 /** The signed-in person's WhatsApp number for tests, or an error saying what's missing. */
-async function testNumber(deps: GreetingsDeps, viewer: SignedInDto): Promise<string> {
-  const { rows } = await deps.db.query<{ whatsapp_phone: string | null }>("SELECT whatsapp_phone FROM staff_users WHERE id = $1", [viewer.user.id]);
+export async function testNumber(deps: { db: Queryable; isAllowed: (msisdn: string) => boolean }, userId: string): Promise<string> {
+  const { rows } = await deps.db.query<{ whatsapp_phone: string | null }>("SELECT whatsapp_phone FROM staff_users WHERE id = $1", [userId]);
   const phone = rows[0]?.whatsapp_phone;
   if (!phone) throw new AppError(400, "Add your WhatsApp number to your details first", "NO_TEST_NUMBER");
   if (!deps.isAllowed(phone)) throw new AppError(400, "Your number isn't open for WhatsApp sends on this server", "NUMBER_NOT_ALLOWED");
@@ -430,10 +430,10 @@ export async function sendCampaignTest(deps: GreetingsDeps, viewer: SignedInDto,
     throw new AppError(409, "Tests go out while a greeting waits to be sent", "WRONG_STAGE");
   }
   if (row.template_status !== "APPROVED" || !row.template_name) throw new AppError(409, "WhatsApp hasn't approved this text yet", "NOT_REVIEWED");
-  const phone = await testNumber(deps, viewer);
+  const phone = await testNumber(deps, viewer.user.id);
   const now = deps.now();
   const { rows: sentToday } = await deps.db.query<{ n: number }>(
-    "SELECT count(*)::int AS n FROM audit_log WHERE action = 'greeting-test' AND by_user_id = $1 AND at > $2",
+    "SELECT count(*)::int AS n FROM audit_log WHERE action IN ('greeting-test', 'message-test') AND by_user_id = $1 AND at > $2",
     [viewer.user.id, new Date(now.getTime() - 86_400_000)],
   );
   if (sentToday[0].n >= TESTS_PER_DAY) throw new AppError(429, "That's today's tests", "TEST_LIMIT");

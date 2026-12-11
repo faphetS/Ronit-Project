@@ -88,6 +88,7 @@ import {
   type MessagesDeps,
   type MessagesViewer,
 } from "./messages.service.js";
+import { approveMessage, resendFailed, sendMessageTest, stopMessage, submitMessage } from "./messages.steps.js";
 import { overviewStats, recentActivity } from "./overview.service.js";
 import { rawFile, uploadedFile } from "./upload.js";
 import {
@@ -426,6 +427,16 @@ export function createDashboardRouter(resolveDeps: AuthDepsResolver, options: Da
     await deleteMessage(messagesDeps(res), messagesViewer(req), idParam(req.params.id, "Message"));
     sendData(res, { deleted: true });
   });
+  // WhatsApp's review, a test to your own WhatsApp, the approval; then stopping, or sending the failed ones again.
+  const messageStep = (path: string, step: typeof submitMessage) =>
+    router.post(`/messages/:id/${path}`, requireAccess("greetings", "full"), async (req, res) => {
+      sendData(res, await step(messagesDeps(res), messagesViewer(req), idParam(req.params.id, "Message")));
+    });
+  messageStep("submit", submitMessage);
+  messageStep("test", sendMessageTest);
+  messageStep("approve", approveMessage);
+  messageStep("stop", stopMessage);
+  messageStep("resend-failed", resendFailed);
 
   // ---- Users and access ----
   // Everyone reads the team (for "who did it" lines), the permission table and the switches.

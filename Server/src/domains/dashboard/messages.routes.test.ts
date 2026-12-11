@@ -1,3 +1,4 @@
+import { createHmac, randomUUID } from "node:crypto";
 import cookieParser from "cookie-parser";
 import express from "express";
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
@@ -16,6 +17,12 @@ import { hashToken, newToken } from "../../lib/tokens.js";
 import { SESSION_COOKIE } from "../auth/auth.cookies.js";
 import type { AuthDeps, Role } from "../auth/auth.service.js";
 import type { TemplateDraft, TemplateSend, TemplateStatus, ZernioClient } from "../greetings/zernio.client.js";
+import { zernioChannel } from "../greetings/greetings.channels.js";
+import { runGreetingsTick } from "../greetings/greetings.cron.js";
+import { optIn, optOut } from "../greetings/opt-outs.js";
+import type { SenderDeps } from "../greetings/outbox.sender.js";
+import { applyTemplateStatus, refreshWaitingTemplates } from "../greetings/whatsapp-templates.js";
+import { createZernioWebhookRouter } from "../greetings/zernio.webhook.js";
 import { createDashboardRouter, type DashboardOptions } from "./dashboard.routes.js";
 
 /**
@@ -384,5 +391,247 @@ describe("deleting and locking", () => {
       "INSERT INTO campaigns (holiday, hebrew_year, eve, send_at, message) VALUES ('purim', 5787, '2027-03-22', '2027-03-22T10:00:00Z', 'x') RETURNING id",
     );
     await get(shira, `/messages/${rows[0]!.id}`).expect(404);
+  });
+});
+
+describe("sending a custom message", () => {
+  const WEBHOOK_SECRET = "zernio-test-secret";
+
+  const approveAll = async () => {
+    for (const template of zernio.templates.values()) template.status = "APPROVED";
+    await refreshWaitingTemplates({ db, zernio, now: () => clock });
+  };
+  /** The minute's run, as the server makes it, through the fake Zernio. */
+  const tick = (overrides: Partial<SenderDeps> = {}) =>
+    runGreetingsTick({
+      db,
+      channel: zernioChannel(zernio),
+      isAllowed: () => true,
+      maxPerRun: 10,
+      pacingMs: 0,
+      now: () => clock,
+      sleep: async () => {},
+      quiet: () => false,
+      dailyLimit: 250,
+      mediaLink: (token) => `${MEDIA_URL}/${token}`,
+      ...overrides,
+    });
+  const deliver = (event: object) => {
+    const server = express();
+    server.use(
+      "/api/zernio",
+      express.raw({ type: "application/json" }),
+      createZernioWebhookRouter({ db: async () => db, secret: () => WEBHOOK_SECRET, accountId: () => "acc-1", now: () => clock }),
+    );
+    const body = JSON.stringify({ id: randomUUID(), account: { accountId: "acc-1" }, ...event });
+    return request(server)
+      .post("/api/zernio/webhook")
+      .set("Content-Type", "application/json")
+      .set("X-Zernio-Signature", createHmac("sha256", WEBHOOK_SECRET).update(body).digest("hex"))
+      .send(body);
+  };
+  /** Written, reviewed, tested and approved by Ronit: it goes at the next run. */
+  async function approvedMessage(audience: object): Promise<string> {
+    const { id } = (await post(ronit, "/messages", { title: "עדכון" }).expect(201)).body.data;
+    await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון", audience }).expect(200);
+    await post(ronit, `/messages/${id}/submit`).expect(200);
+    await approveAll();
+    await post(ronit, `/messages/${id}/test`).expect(200);
+    await post(ronit, `/messages/${id}/approve`).expect(200);
+    return id;
+  }
+
+  beforeEach(async () => {
+    // Tests go to your own WhatsApp.
+    await post(ronit, "/users/me", { name: "רונית", whatsappPhone: "050-111-2233" }).expect(200);
+  });
+
+  it("is reviewed with its file, tested, approved, sent and tracked", async () => {
+    const { id } = (await post(shira, "/messages", { title: "הרשמה לאומן" }).expect(201)).body.data;
+    const at = (step = "") => `/messages/${id}${step}`;
+
+    // What WhatsApp would refuse is caught before it goes.
+    expect((await post(ronit, at("/submit")).expect(400)).body.code).toBe("EMPTY_MESSAGE");
+    await post(ronit, at(), { message: "{שם פרטי}, נפתחה הרשמה לאומן!" }).expect(200);
+    expect((await post(ronit, at("/submit")).expect(400)).body.code).toBe("EMPTY_AUDIENCE");
+    await post(ronit, at(), { isAd: false, audience: { ...NOBODY, customerIds: [sara], leadStatuses: ["new"] } }).expect(200);
+    expect((await post(ronit, at("/submit")).expect(400)).body.code).toBe("STARTS_WITH_PLACEHOLDER");
+    // An advertisement opens with פרסומת, so the name can open the office's own text.
+    await post(ronit, at(), { isAd: true }).expect(200);
+    await upload(ronit, id, PNG, "image/png").expect(200);
+    const { rows: files } = await db.query<{ token: string }>("SELECT token FROM message_media");
+    const link = `${MEDIA_URL}/${files[0]!.token}`;
+
+    const inReview = (await post(ronit, at("/submit")).expect(200)).body.data;
+    expect(inReview).toMatchObject({ status: "in-review", stage: "review", template: { status: "PENDING", reason: null } });
+    const [template] = [...zernio.templates.values()];
+    expect(template).toMatchObject({
+      language: "he",
+      body: "פרסומת\n{{1}}, נפתחה הרשמה לאומן!",
+      examples: ["שרה"],
+      header: { kind: "image", sampleLink: link },
+      footer: "רונית ברש. להסרה השיבו הסר",
+    });
+    expect((await post(ronit, at("/approve")).expect(409)).body.code).toBe("NOT_REVIEWED");
+
+    await approveAll();
+    expect((await get(shira, at()).expect(200)).body.data).toMatchObject({ status: "awaiting-approval", stage: "approve", template: { status: "APPROVED" } });
+    // Approving needs your own test of this very text and file.
+    expect((await post(ronit, at("/approve")).expect(409)).body.code).toBe("NEEDS_TEST");
+    const tested = (await post(ronit, at("/test")).expect(200)).body.data;
+    expect(tested).toMatchObject({ lastTest: { at: clock.toISOString(), toUserId: ronit.id }, testedByYou: true });
+    // The approved text and file, with a sample name: no customer's details.
+    expect(zernio.sent).toEqual([{ to: "972501112233", name: template!.name, language: "he", params: ["שרה"], headerLink: link }]);
+    expect((await post(ronit, at("/test")).expect(429)).body.code).toBe("TEST_TOO_SOON");
+    // Ronit's test is hers: Shira needs her own before she approves.
+    expect((await post(shira, at("/approve")).expect(409)).body.code).toBe("NEEDS_TEST");
+
+    const approved = (await post(ronit, at("/approve")).expect(200)).body.data;
+    expect(approved).toMatchObject({ status: "scheduled", stage: "track", approvedByUserId: ronit.id, sendAt: clock.toISOString() });
+
+    // The next minute's run sends it as the approved template, with the file, once per person.
+    await tick();
+    const sends = zernio.sent.slice(1).sort((a, b) => a.to.localeCompare(b.to));
+    expect(sends).toEqual([
+      { to: "972501111111", name: template!.name, language: "he", params: ["שרה"], headerLink: link },
+      { to: "972505555555", name: template!.name, language: "he", params: ["אבי"], headerLink: link },
+    ]);
+    const { rows: sent } = await db.query<{ provider_message_id: string }>(
+      "SELECT provider_message_id FROM messages WHERE campaign_id = $1 ORDER BY to_phone",
+      [id],
+    );
+    await deliver({ event: "message.read", message: { platformMessageId: sent[0]!.provider_message_id } }).expect(200);
+    await tick();
+    expect((await get(shira, at()).expect(200)).body.data).toMatchObject({
+      status: "completed",
+      count: null,
+      stats: { waiting: 0, sent: 2, delivered: 1, read: 1, failed: 0, skipped: 0 },
+    });
+    // The test and the approval are in the security log, by title.
+    const { rows: log } = await db.query<{ action: string; details: object }>(
+      "SELECT action, details FROM audit_log WHERE campaign_id = $1 AND action IN ('message-test', 'message-approve') ORDER BY action",
+      [id],
+    );
+    expect(log).toEqual([
+      { action: "message-approve", details: { title: "הרשמה לאומן", recipients: 2 } },
+      { action: "message-test", details: { title: "הרשמה לאומן", to: "0501112233" } },
+    ]);
+  });
+
+  it("never pairs a template with a message that changed while it went for review", async () => {
+    const { id } = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
+    await post(shira, `/messages/${id}`, { message: "שלום {שם פרטי}!", audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
+    connected = null;
+    expect((await post(shira, `/messages/${id}/submit`).expect(503)).body.code).toBe("WHATSAPP_NOT_CONNECTED");
+    connected = zernio;
+
+    const create = zernio.createTemplate;
+    zernio.createTemplate = async (draft) => {
+      // Another tab turns the advertisement switch off while WhatsApp is asked.
+      await db.query("UPDATE campaigns SET is_ad = false WHERE id = $1", [id]);
+      return create(draft);
+    };
+    expect((await post(shira, `/messages/${id}/submit`).expect(409)).body.code).toBe("CHANGED_MEANWHILE");
+    expect((await get(shira, `/messages/${id}`).expect(200)).body.data).toMatchObject({ status: "draft", template: null });
+    expect(zernio.templates.size).toBe(0);
+  });
+
+  it("goes on to approval when WhatsApp's verdict comes before the review is recorded", async () => {
+    const { id } = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
+    await post(shira, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון", audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
+    // WhatsApp's webhook approves the template the moment it's stored, before the message is marked
+    // in review. Nothing would move the message on after that, so the submit itself must see it.
+    const original = db.query;
+    db.query = (async (text: string, values?: unknown[]) => {
+      const result = await original.call(db, text, values);
+      if (text.trimStart().startsWith("INSERT INTO whatsapp_templates")) await applyTemplateStatus(db, String(values?.[0]), "APPROVED", "NONE", clock);
+      return result;
+    }) as typeof db.query;
+    try {
+      expect((await post(shira, `/messages/${id}/submit`).expect(200)).body.data).toMatchObject({
+        status: "awaiting-approval",
+        stage: "approve",
+        template: { status: "APPROVED" },
+      });
+    } finally {
+      db.query = original;
+    }
+  });
+
+  it("approves only after a test that went, in time, and when someone would get it", async () => {
+    const { id } = (await post(ronit, "/messages", { title: "עדכון" }).expect(201)).body.data;
+    const at = (step = "") => `/messages/${id}${step}`;
+    await post(ronit, at(), { message: "שלום {שם פרטי}, יש עדכון", audience: { ...NOBODY, customerIds: [sara] }, sendAt: "2026-12-08T10:10:00.000Z" }).expect(
+      200,
+    );
+    await post(ronit, at("/submit")).expect(200);
+    await approveAll();
+
+    // A test WhatsApp didn't take is no test.
+    const send = zernio.sendTemplate;
+    zernio.sendTemplate = async () => {
+      throw new Error("connection reset");
+    };
+    expect((await post(ronit, at("/test")).expect(502)).body.code).toBe("WHATSAPP_ERROR");
+    zernio.sendTemplate = send;
+    expect((await post(ronit, at("/approve")).expect(409)).body.code).toBe("NEEDS_TEST");
+    clock = new Date(clock.getTime() + 31_000);
+    await post(ronit, at("/test")).expect(200);
+
+    // Sara asked to stop meanwhile: nobody would get it.
+    await optOut(db, "0501111111", "replied-stop", null, clock);
+    expect((await post(ronit, at("/approve")).expect(400)).body.code).toBe("EMPTY_AUDIENCE");
+    await optIn(db, "0501111111", clock);
+
+    // Its time came while it waited: it needs a new one.
+    clock = new Date("2026-12-08T10:11:00Z");
+    expect((await post(ronit, at("/approve")).expect(409)).body.code).toBe("SEND_TIME_PASSED");
+    await post(ronit, at(), { sendAt: "2026-12-08T10:30:00.000Z" }).expect(200);
+    expect((await post(ronit, at("/approve")).expect(200)).body.data).toMatchObject({ status: "scheduled", sendAt: "2026-12-08T10:30:00.000Z" });
+
+    // Ten tests a day, holiday greetings' and messages' together: two of today's were this message's.
+    for (let i = 0; i < 8; i += 1) await db.query("INSERT INTO audit_log (at, by_user_id, action) VALUES ($1, $2, 'greeting-test')", [clock, ronit.id]);
+    clock = new Date(clock.getTime() + 31_000);
+    expect((await post(ronit, at("/test")).expect(429)).body.code).toBe("TEST_LIMIT");
+  });
+
+  it("stops: whatever hasn't gone out is cancelled", async () => {
+    const id = await approvedMessage({ ...NOBODY, allCustomers: true });
+    expect((await post(shira, `/messages/${id}/resend-failed`).expect(409)).body.code).toBe("WRONG_STAGE");
+    // One goes out; the other is still waiting when Shira stops it.
+    await tick({ maxPerRun: 1 });
+    const stopped = (await post(shira, `/messages/${id}/stop`).expect(200)).body.data;
+    expect(stopped).toMatchObject({ status: "stopped", stage: "track", stoppedByUserId: shira.id, stats: { waiting: 0, sent: 1, skipped: 1 } });
+    await tick();
+    // Ronit's test and the one that went before the stop.
+    expect(zernio.sent).toHaveLength(2);
+    expect((await post(shira, `/messages/${id}/stop`).expect(409)).body.code).toBe("NOT_SENDING");
+    expect((await post(shira, `/messages/${id}`, { title: "אחר" }).expect(409)).body.code).toBe("MESSAGE_SENT");
+  });
+
+  it("sends again to the ones that failed, except where it can't help", async () => {
+    const noa = await customer("נועה", "0503333333");
+    const id = await approvedMessage({ ...NOBODY, customerIds: [sara, dana, noa] });
+    await tick();
+    expect(zernio.sent).toHaveLength(4);
+    // Sara's failed for a reason that can pass, Dana isn't on WhatsApp, and Noa asked to stop after hers failed.
+    const fail = (phone: string, failure: string) =>
+      db.query("UPDATE messages SET status = 'failed', failure = $2 WHERE campaign_id = $1 AND to_phone = $3", [id, failure, phone]);
+    await fail("972501111111", "meta:131000");
+    await fail("972502222222", "invalid-number");
+    await fail("972503333333", "meta:131000");
+    await optOut(db, "0503333333", "replied-stop", null, clock);
+    await tick();
+    expect((await get(shira, `/messages/${id}`).expect(200)).body.data).toMatchObject({ status: "completed", stats: { failed: 3 } });
+
+    const again = (await post(shira, `/messages/${id}/resend-failed`).expect(200)).body.data;
+    expect(again).toMatchObject({ status: "sending", stats: { waiting: 1, failed: 2 } });
+    await tick();
+    expect(zernio.sent).toHaveLength(5);
+    expect(zernio.sent.at(-1)).toMatchObject({ to: "972501111111", params: ["שרה"] });
+    expect((await get(shira, `/messages/${id}`).expect(200)).body.data).toMatchObject({ status: "completed", stats: { sent: 1, failed: 2 } });
+    expect((await post(shira, `/messages/${id}/resend-failed`).expect(409)).body.code).toBe("NOTHING_TO_RESEND");
+    const { rows } = await db.query<{ details: object }>("SELECT details FROM audit_log WHERE action = 'message-resend'");
+    expect(rows).toEqual([{ details: { title: "עדכון", count: 1 } }]);
   });
 });
