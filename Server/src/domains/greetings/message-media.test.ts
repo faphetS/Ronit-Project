@@ -107,6 +107,15 @@ describe("stored files", () => {
     await request(server()).get("/api/media/..%2F..%2Fetc%2Fpasswd").expect(404);
   });
 
+  it("answers a plain 404 when the row's file is gone from disk", async () => {
+    const media = await storeMedia(db, dir, { bytes: pdf(), type: "application/pdf", fileName: "x.pdf", createdBy: null, now: NOW });
+    await rm(path.join(dir, media.id));
+    const res = await request(server()).get(`/api/media/${media.token}`).expect(404);
+    expect(res.headers["content-type"]).toMatch(/json/);
+    expect(res.headers["cache-control"] ?? "").not.toContain("public");
+    expect(res.headers["content-disposition"]).toBeUndefined();
+  });
+
   it("refuses a file that isn't what it says, and stores nothing", async () => {
     await expect(storeMedia(db, dir, { bytes: png(), type: "image/jpeg", createdBy: null, now: NOW })).rejects.toMatchObject({ problem: "not-what-it-says" });
     expect(await readdir(dir)).toEqual([]);

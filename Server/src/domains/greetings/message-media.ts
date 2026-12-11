@@ -4,6 +4,7 @@ import path from "node:path";
 import express, { type Request, type Response, type Router } from "express";
 import rateLimit from "express-rate-limit";
 import { env } from "../../config/env.js";
+import { logger } from "../../config/logger.js";
 import type { Db, Queryable } from "../../config/pg.js";
 import { crmDatabase } from "../../db/startup.js";
 
@@ -115,7 +116,11 @@ export async function storeMedia(
     await mkdir(dir, { recursive: true });
     await writeFile(path.join(dir, media.id), input.bytes, { flag: "wx" });
   } catch (err) {
-    await db.query("DELETE FROM message_media WHERE id = $1", [media.id]);
+    try {
+      await db.query("DELETE FROM message_media WHERE id = $1", [media.id]);
+    } catch {
+      // The write's own error is the one worth reporting.
+    }
     throw err;
   }
   return media;
@@ -136,7 +141,7 @@ export async function removeMediaIfUnused(db: Queryable, dir: string, mediaId: s
     [mediaId],
   );
   if (rows.length === 0) return false;
-  await rm(path.join(dir, mediaId), { force: true });
+  await rm(path.join(dir, rows[0]!.id), { force: true });
   return true;
 }
 
@@ -156,12 +161,19 @@ function notFound(res: Response): void {
 
 /** Sends a stored file with its own type and length, and a PDF's name. Range requests work, for videos. */
 export function sendMediaFile(res: Response, dir: string, media: MediaRow, cacheControl: string): void {
-  res.type(media.mime_type);
-  res.set("Cache-Control", cacheControl);
-  res.set("X-Content-Type-Options", "nosniff");
-  if (media.kind === "document") res.set("Content-Disposition", `inline; filename*=UTF-8''${encodeFileName(media.file_name)}`);
-  res.sendFile(media.id, { root: dir, cacheControl: false }, (err) => {
-    if (err && !res.headersSent) notFound(res);
+  // The headers go through sendFile, so they apply only once the file is open: a missing file's 404 carries none of them.
+  const headers: Record<string, string> = {
+    "Content-Type": media.mime_type,
+    "Cache-Control": cacheControl,
+    "X-Content-Type-Options": "nosniff",
+  };
+  if (media.kind === "document") headers["Content-Disposition"] = `inline; filename*=UTF-8''${encodeFileName(media.file_name)}`;
+  res.sendFile(media.id, { root: dir, cacheControl: false, headers }, (err) => {
+    if (!err || res.headersSent) return;
+    if ((err as NodeJS.ErrnoException).code !== "ECONNABORTED") {
+      logger.warn({ mediaId: media.id, code: (err as NodeJS.ErrnoException).code }, "Message file could not be sent");
+    }
+    notFound(res);
   });
 }
 
