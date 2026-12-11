@@ -143,7 +143,7 @@ describe("the demo's sample data", () => {
     const current = await demo.greetings.current();
     expect(current).toMatchObject({ status: "draft", stage: "write" });
     if (!current) return;
-    expect(await demo.greetings.whatsapp()).toEqual({ connected: true, sending: true });
+    expect(await demo.greetings.whatsapp()).toEqual({ connected: true, sending: true, dailyLimit: 250, filesReady: true });
     const audiences = await demo.greetings.audiences();
     await demo.greetings.update(current.id, { message: "חג שמח {שם פרטי}!", audienceId: audiences[1].id });
     expect(await demo.greetings.submit(current.id)).toMatchObject({ status: "awaiting-approval", stage: "approve", template: { status: "APPROVED" } });

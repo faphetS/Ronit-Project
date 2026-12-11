@@ -110,6 +110,8 @@ export interface Lead {
   tagged: string[];
   /** The CRM groups the lead was added to. */
   groups?: Array<{ id: string; name: string; type: GroupType }>;
+  /** The number asked not to get messages. Only on the lead's own card (GET /leads/:id); lists leave it out. */
+  messagesOptOut?: boolean;
   /** Newest first. Empty in lists. */
   history: LeadEvent[];
 }
@@ -167,6 +169,8 @@ export interface Customer {
   leadId: string | null;
   /** The Monday board of her newest row there, e.g. "טיסה טו באב 26". */
   mondayBoard: string | null;
+  /** The number asked not to get messages. Only on the customer's own card (GET /customers/:id); lists leave it out. */
+  messagesOptOut?: boolean;
 }
 
 export type IntakeResult = "matched" | "new-card" | "needs-review" | "unreadable";
@@ -301,7 +305,7 @@ export interface OverviewStats {
 
 // ---- Messages to customers ----
 
-export type MessageKind = "holiday" | "birthday";
+export type MessageKind = "holiday" | "birthday" | "custom";
 
 /**
  * Where a WhatsApp message stands. "delivered" means delivered and not read yet.
@@ -318,6 +322,8 @@ export interface CustomerMessage {
   /** Holiday greetings only. */
   holiday: HolidayKey | null;
   hebrewYear: number | null;
+  /** Custom messages only: the title the office gave the message. */
+  title: string | null;
   campaignId: string | null;
   /** When it went out, or when it is due to. */
   at: string;
@@ -349,6 +355,10 @@ export interface WhatsAppStatus {
   connected: boolean;
   /** Approved greetings actually go out to customers. */
   sending: boolean;
+  /** How many different numbers WhatsApp lets the sending number reach in 24 hours. */
+  dailyLimit: number;
+  /** Files can be attached to custom messages: the server has a public address for them. */
+  filesReady: boolean;
 }
 
 export interface SendRate {
@@ -418,6 +428,126 @@ export interface HolidayCampaign {
   template: TemplateReview | null;
   /** Null until sending starts. */
   stats: CampaignStats | null;
+}
+
+// ---- Custom messages ----
+
+/** Where a custom message stands: written, with WhatsApp, waiting for approval, approved, going out, sent, or stopped. */
+export type MessageStatus = "draft" | "in-review" | "awaiting-approval" | "scheduled" | "sending" | "completed" | "stopped";
+
+/** Who a custom message goes to: any mix of these. The server keeps ids lowercase, each once and sorted (normalizeAudience). */
+export interface MessageAudience {
+  allCustomers: boolean;
+  /** Everyone registered to these trips and groups. */
+  groupIds: string[];
+  /** Leads at these stages; archived leads are left out. */
+  leadStatuses: LeadStatus[];
+  /** People picked by hand. */
+  customerIds: string[];
+  leadIds: string[];
+}
+
+/** The audience as the API sends it: with the chosen groups' names, for roles that can't list groups. */
+export interface MessageAudienceView extends MessageAudience {
+  groups: Array<{ id: string; name: string }>;
+}
+
+/** Someone picked by hand, as the editor names them. */
+export interface PickedPerson {
+  id: string;
+  name: string;
+  phone: string;
+}
+
+/**
+ * How a message's sends stand. `sent` counts every one that went out (delivered and read ones too), `delivered` counts
+ * the read ones too; `skipped` never went (stopped, or too late).
+ */
+export interface MessageStats {
+  waiting: number;
+  sent: number;
+  delivered: number;
+  read: number;
+  failed: number;
+  skipped: number;
+}
+
+export type MediaKind = "image" | "video" | "document";
+export type MediaType = "image/jpeg" | "image/png" | "video/mp4" | "application/pdf";
+
+/** A message's one file. */
+export interface MessageMedia {
+  id: string;
+  kind: MediaKind;
+  type: MediaType;
+  fileName: string;
+  sizeBytes: number;
+}
+
+/** Why some of the chosen people won't get the message. */
+export interface LeftOut {
+  /** No number WhatsApp can take. */
+  noPhone: number;
+  /** The number asked not to get messages. */
+  optedOut: number;
+  /** The text greets by first name and there is none. */
+  noFirstName: number;
+  /** The number is on the list already, through someone else. */
+  duplicates: number;
+}
+
+export interface AudienceCount {
+  recipients: number;
+  leftOut: LeftOut;
+}
+
+/** A custom message in the list. */
+export interface CustomMessageSummary {
+  id: string;
+  title: string;
+  status: MessageStatus;
+  stage: CampaignStage;
+  audience: MessageAudienceView;
+  /** When it goes or went out; null: as soon as it's approved. */
+  sendAt: string | null;
+  savedAt: string;
+  template: TemplateReview | null;
+  /** Once it starts going out, or was stopped. */
+  stats: MessageStats | null;
+}
+
+/** A custom message, as its editor opens it. */
+export interface CustomMessage extends CustomMessageSummary {
+  message: string;
+  /** "פרסומת" above the text, and the sender and how to stop below it. */
+  isAd: boolean;
+  /** The advertisement's two lines; the editor shows them and never edits them. */
+  ad: { firstLine: string; footer: string };
+  media: MessageMedia | null;
+  /** The people picked by hand, for roles that see them; null for a role that doesn't. */
+  picked: { customers: PickedPerson[] | null; leads: PickedPerson[] | null };
+  /** {שם הקבוצה} can be used: the saved audience is one trip or group and nobody else. */
+  groupNameAllowed: boolean;
+  /** The saved time (or now) falls in a quiet time: when sending really starts. */
+  quietUntil: string | null;
+  /** Who it would go to now; null once sending starts. */
+  count: AudienceCount | null;
+  rate: SendRate;
+  /** How many different numbers WhatsApp lets the sending number reach in 24 hours. */
+  dailyLimit: number;
+  /** About how many days sending takes; null without a count. */
+  estimatedDays: number | null;
+  /** "" before anyone saved it. */
+  savedByUserId: string;
+  approvedAt: string | null;
+  approvedByUserId: string | null;
+  lastTest: { at: string; toUserId: string } | null;
+  /** The signed-in person had a test of this text, file and advertisement switch, as approving asks. */
+  testedByYou: boolean;
+  stoppedAt: string | null;
+  stoppedByUserId: string | null;
+  /** Files can be attached: the server has a public address for them. */
+  filesReady: boolean;
 }
 
 // ---- Birthdays ----

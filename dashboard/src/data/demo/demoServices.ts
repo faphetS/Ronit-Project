@@ -900,6 +900,7 @@ export function createDemoServices(me: StaffUser): DataServices {
           kind: "holiday",
           holiday: campaign.holiday,
           hebrewYear: campaign.hebrewYear,
+          title: null,
           campaignId: campaign.id,
           at: campaign.sendAt,
           status:
@@ -1120,7 +1121,7 @@ export function createDemoServices(me: StaffUser): DataServices {
         log({ id: nextId("a"), at: iso(now()), byUserId: me.id, action: "greeting-edit", campaignId: campaign.id, holiday: campaign.holiday });
         return touch(campaign);
       },
-      whatsapp: async () => ({ connected: true, sending: true }),
+      whatsapp: async () => ({ connected: true, sending: true, dailyLimit: 250, filesReady: true }),
       history: async () => campaigns.map((campaign) => ({ ...campaign })),
       audiences: async () => audiences(),
       update: async (id, patch) => {

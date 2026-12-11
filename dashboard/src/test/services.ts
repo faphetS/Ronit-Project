@@ -193,7 +193,7 @@ export function createTestServices({ failing = [], signedIn = false }: TestServi
       current: async () => null,
       create: () => Promise.reject(new NotFoundError("Campaign", "next")),
       submit: missing("Campaign"),
-      whatsapp: async () => ({ connected: false, sending: false }),
+      whatsapp: async () => ({ connected: false, sending: false, dailyLimit: 250, filesReady: false }),
       history: async () => [],
       audiences: async () => [{ id: "all", kind: "all", name: null, shortName: null, groupIds: [], recipients: 0 }],
       update: missing("Campaign"),
