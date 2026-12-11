@@ -50,6 +50,14 @@ async function addMessage(
   return rows[0]!.id;
 }
 
+async function addCampaign(status: string, sendAt: string): Promise<string> {
+  const { rows } = await db.query<{ id: string }>(
+    "INSERT INTO campaigns (holiday, hebrew_year, eve, send_at, message, status) VALUES ('hanukkah', 5787, '2026-12-08', $1, 'x', $2) RETURNING id",
+    [sendAt, status],
+  );
+  return rows[0]!.id;
+}
+
 async function addTemplate(name: string, status: string): Promise<void> {
   await db.query("INSERT INTO whatsapp_templates (name, language, purpose, source_text, body, status) VALUES ($1, 'he', 'custom', 'x', 'x', $2)", [
     name,
@@ -136,6 +144,20 @@ describe("claimDueMessages", () => {
     expect((await statusOf(toC)).status).toBe("queued");
   });
 
+  it("doesn't claim a message whose campaign was stopped", async () => {
+    const campaignId = await addCampaign("stopped", "2026-12-08T09:00:00Z");
+    const id = await addMessage({ campaignId });
+    expect(await claimDueMessages(db, NOW, 10, open)).toEqual([]);
+    expect((await statusOf(id)).status).toBe("queued");
+  });
+
+  it("counts a number being sent right now in the daily window", async () => {
+    await addMessage({ to: "972501111111", status: "sending" });
+    const toB = await addMessage({ to: "972502222222" });
+    expect(await claimDueMessages(db, NOW, 10, { quiet: () => false, dailyLimit: 1 })).toEqual([]);
+    expect((await statusOf(toB)).status).toBe("queued");
+  });
+
   it("gives the token of a custom message's file", async () => {
     const { rows } = await db.query<{ id: string }>(
       "INSERT INTO message_media (token, kind, mime_type, file_name, size_bytes) VALUES ('tok-1', 'video', 'video/mp4', 'trip.mp4', 10) RETURNING id",
@@ -157,6 +179,19 @@ describe("requeue", () => {
   });
 });
 
+describe("requeue after a stop", () => {
+  it("skips a message whose campaign was stopped while it was being sent", async () => {
+    const campaignId = await addCampaign("sending", "2026-12-08T09:00:00Z");
+    const id = await addMessage({ campaignId });
+    expect(await claimDueMessages(db, NOW, 10, open)).toHaveLength(1);
+    await db.query("UPDATE campaigns SET status = 'stopped' WHERE id = $1", [campaignId]);
+    const later = new Date(NOW.getTime() + 10 * MINUTE);
+    await requeue(db, id, later, "zernio:rate-limited");
+    expect(await statusOf(id)).toMatchObject({ status: "skipped", failure: "stopped" });
+    expect(await claimDueMessages(db, new Date(later.getTime() + HOUR), 10, open)).toEqual([]);
+  });
+});
+
 describe("dropLateHolidayGreetings", () => {
   it("drops holiday greetings still queued after their day, and nothing else", async () => {
     const { rows } = await db.query<{ id: string }>(
@@ -173,5 +208,12 @@ describe("dropLateHolidayGreetings", () => {
     expect(await statusOf(late)).toMatchObject({ status: "skipped", failure: "too-late" });
     expect((await statusOf(today)).status).toBe("queued");
     expect((await statusOf(custom)).status).toBe("queued");
+  });
+
+  it("keeps to Israel's day: a campaign at 00:30 Israel time on the 8th isn't late on the 8th", async () => {
+    const campaignId = await addCampaign("sending", "2026-12-07T22:30:00Z");
+    const id = await addMessage({ kind: "holiday", campaignId });
+    expect(await dropLateHolidayGreetings(db, NOW)).toBe(0);
+    expect((await statusOf(id)).status).toBe("queued");
   });
 });

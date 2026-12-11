@@ -39,6 +39,7 @@ export async function claimDueMessages(db: Queryable, now: Date, limit: number, 
     `SELECT m.id, m.to_phone FROM messages m
      LEFT JOIN whatsapp_templates t ON t.name = m.template_name
      WHERE m.status = 'queued' AND m.send_at <= $1 AND (m.template_name IS NULL OR t.status = 'APPROVED')
+       AND NOT EXISTS (SELECT 1 FROM campaigns c WHERE c.id = m.campaign_id AND c.status = 'stopped')
      ORDER BY ${CLAIM_ORDER}`,
     [now],
   );
@@ -67,7 +68,7 @@ export async function claimDueMessages(db: Queryable, now: Date, limit: number, 
     media_token: string | null;
   }>(
     `UPDATE messages m SET status = 'sending', claimed_at = $1, attempts = attempts + 1, updated_at = now()
-     WHERE m.id = ANY($2::uuid[]) AND m.status = 'queued'
+     WHERE m.id = ANY($2::uuid[]) AND m.status = 'queued' AND m.send_at <= $1
      RETURNING m.id, m.kind, m.to_phone, m.body, m.template_name, m.template_language, m.template_params,
        (SELECT x.token FROM message_media x WHERE x.id = m.media_id) AS media_token`,
     [now, picked],
@@ -121,13 +122,20 @@ export async function failInterruptedSends(db: Queryable, now: Date, staleMinute
   return rows.length;
 }
 
-/** Puts a message back in the queue for later: nothing went out (WhatsApp's API was busy). */
+/**
+ * Puts a message back in the queue for later: nothing went out (WhatsApp's API was busy). If the
+ * office stopped its campaign meanwhile, it is skipped instead, so it never goes out after the Stop.
+ */
 export async function requeue(db: Queryable, id: string, sendAt: Date, reason: string): Promise<void> {
-  await db.query("UPDATE messages SET status = 'queued', send_at = $2, claimed_at = NULL, failure = $3, updated_at = now() WHERE id = $1", [
-    id,
-    sendAt,
-    reason,
-  ]);
+  await db.query(
+    `UPDATE messages m SET
+       status = CASE WHEN EXISTS (SELECT 1 FROM campaigns c WHERE c.id = m.campaign_id AND c.status = 'stopped') THEN 'skipped' ELSE 'queued' END,
+       send_at = $2, claimed_at = NULL,
+       failure = CASE WHEN EXISTS (SELECT 1 FROM campaigns c WHERE c.id = m.campaign_id AND c.status = 'stopped') THEN 'stopped' ELSE $3 END,
+       updated_at = now()
+     WHERE m.id = $1`,
+    [id, sendAt, reason],
+  );
 }
 
 /**
