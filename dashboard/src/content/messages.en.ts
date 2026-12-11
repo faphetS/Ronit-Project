@@ -222,7 +222,7 @@ export const messagesCopy: Widen<typeof he> = {
     resend: "Send again to those who didn't get it",
     resendTitle: "Send again to those who didn't get it?",
     resendBody:
-      "It goes again only to those worth another try. Numbers that aren't on WhatsApp, that blocked it or that asked to opt out won't get it.",
+      "It goes again only to those worth another try. It won't go to numbers that aren't on WhatsApp, blocked it or opted out, nor to anyone who may have got it already.",
     resendConfirm: "Send again",
     resent: "The message is queued again for those who didn't get it",
     resendFailed: "Sending again didn't work. Please try again.",
@@ -276,7 +276,7 @@ export const messagesCopy: Widen<typeof he> = {
     "test-too-soon": "A test just went out. You can send another in half a minute.",
     "test-limit": "Ten tests went out today. You can send more tomorrow.",
     "not-sending": "The message isn't sending anymore.",
-    "nothing-to-resend": "Nobody to send to again: those who didn't get it aren't on WhatsApp, blocked it, asked to opt out, or may have got it already.",
+    "nothing-to-resend": "Nobody to send to again. It won't go again to numbers that aren't on WhatsApp, blocked it or opted out, nor to anyone who may have got it already.",
     "files-off": "Attaching files isn't on yet.",
     "unsupported-file": "Only a JPEG or PNG picture, an MP4 video or a PDF can be attached.",
     "empty-file": "The file is empty.",
