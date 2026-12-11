@@ -37,6 +37,25 @@ function hebrewDate(day: string): { day: number; month: string; year: number } {
   return { day: Number(parts.day), month: String(parts.month), year: Number(parts.year) };
 }
 
+// The days work stops on Israel's calendar, when no message goes out: Rosh Hashana's two days,
+// Yom Kippur, Sukkot's first day, Shemini Atzeret, Pesach's first and seventh days, and Shavuot.
+const WORK_FREE: ReadonlyArray<{ months: readonly string[]; day: number }> = [
+  { months: ["תשרי"], day: 1 },
+  { months: ["תשרי"], day: 2 },
+  { months: ["תשרי"], day: 10 },
+  { months: ["תשרי"], day: 15 },
+  { months: ["תשרי"], day: 22 },
+  { months: ["ניסן"], day: 15 },
+  { months: ["ניסן"], day: 21 },
+  { months: ["סיוון"], day: 6 },
+];
+
+/** Whether a day (YYYY-MM-DD in Israel) is a holiday when work stops. */
+export function isWorkFreeHoliday(day: string): boolean {
+  const date = hebrewDate(day);
+  return WORK_FREE.some((rule) => rule.day === date.day && rule.months.some((month) => normalizeMonth(month) === normalizeMonth(date.month)));
+}
+
 export interface UpcomingHoliday {
   key: HolidayKey;
   /** The Hebrew year of the holiday itself: 5787 for Hanukkah in December 2026. */
