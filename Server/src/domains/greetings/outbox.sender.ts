@@ -2,13 +2,16 @@ import { logger } from "../../config/logger.js";
 import type { Db } from "../../config/pg.js";
 import { claimDueMessages, markFailed, markSent, markSkipped } from "./outbox.repository.js";
 
-export type SendResult = { ok: true; providerMessageId: string | null } | { ok: false; error: string };
+/** `retry`: nothing went out (WhatsApp's API was busy), so the message can wait its turn again. */
+export type SendResult = { ok: true; providerMessageId: string | null } | { ok: false; error: string; retry?: boolean };
 
 /** A template Meta approved, with one value per {{n}}. */
 export interface TemplateMessage {
   name: string;
   language: string;
   params: string[];
+  /** The public link of the template's picture, video or PDF, for a template that has one. */
+  headerLink?: string;
 }
 
 /** How a greeting leaves: as text (the gateway), or as an approved template (Zernio). */

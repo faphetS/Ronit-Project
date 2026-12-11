@@ -1,4 +1,5 @@
 import { env } from "../../config/env.js";
+import type { MediaKind } from "./message-media.js";
 
 /**
  * Zernio (zernio.com), WhatsApp's own API through one key: templates for Meta to review, and
@@ -33,6 +34,10 @@ export interface TemplateDraft {
   body: string;
   /** A sample value for each {{n}}, for Meta's reviewers. */
   examples: string[];
+  /** A picture, video or PDF above the text: its kind, and a public link Zernio fetches it from for Meta's reviewers. */
+  header?: { kind: MediaKind; sampleLink: string };
+  /** A line under the text: an advertisement's sender and how to stop. WhatsApp allows 60 characters. */
+  footer?: string;
 }
 
 export interface TemplateSend {
@@ -42,6 +47,8 @@ export interface TemplateSend {
   language: string;
   /** One value per {{n}}, in order. */
   params: string[];
+  /** The public link of the template's file, for a template that has one. */
+  headerLink?: string;
 }
 
 export interface ZernioClient {
@@ -93,13 +100,18 @@ export function createZernioClient(config: ZernioConfig): ZernioClient {
   }
 
   return {
-    async createTemplate({ name, language, body, examples }) {
+    async createTemplate({ name, language, body, examples, header, footer }) {
+      const components: Array<Record<string, unknown>> = [];
+      // Zernio downloads the sample from its link and uploads it to WhatsApp for the review.
+      if (header) components.push({ type: "header", format: header.kind, example: { header_handle: [header.sampleLink] } });
+      components.push({ type: "body", text: body, ...(examples.length > 0 ? { example: { body_text: [examples] } } : {}) });
+      if (footer) components.push({ type: "footer", text: footer });
       const { template } = await call<{ template: { status: string } }>("POST", "/whatsapp/templates", {
         accountId: config.accountId,
         name,
         category: "MARKETING",
         language,
-        components: [{ type: "body", text: body, ...(examples.length > 0 ? { example: { body_text: [examples] } } : {}) }],
+        components,
       });
       return { status: isTemplateStatus(template.status) ? template.status : "PENDING" };
     },
@@ -121,13 +133,14 @@ export function createZernioClient(config: ZernioConfig): ZernioClient {
       await call("DELETE", `/whatsapp/templates/${encodeURIComponent(name)}?accountId=${account}&language=${encodeURIComponent(language)}`);
     },
 
-    async sendTemplate({ to, name, language, params }) {
+    async sendTemplate({ to, name, language, params, headerLink }) {
       const { data } = await call<{ data: { messageId: string } }>("POST", "/inbox/conversations", {
         accountId: config.accountId,
         participantId: to,
         templateName: name,
         templateLanguage: language,
         templateParams: params,
+        ...(headerLink ? { headerMedia: { link: headerLink } } : {}),
       });
       return { messageId: data.messageId };
     },

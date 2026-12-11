@@ -33,6 +33,8 @@ export function zernioChannel(client: ZernioClient): WhatsAppChannel {
         const { messageId } = await client.sendTemplate({ to, ...template });
         return { ok: true, providerMessageId: messageId };
       } catch (err) {
+        // Too many requests: nothing went out, so it can go again later. Every other failure is final.
+        if (err instanceof ZernioError && err.status === 429) return { ok: false, error: "zernio:rate-limited", retry: true };
         return { ok: false, error: err instanceof ZernioError ? `zernio:${err.code}` : err instanceof Error ? err.message : String(err) };
       }
     },
