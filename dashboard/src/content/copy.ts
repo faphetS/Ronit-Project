@@ -28,6 +28,8 @@ import { greetingsCopy as greetingsEn } from "./greetings.en";
 import { usersCopy as usersEn } from "./users.en";
 import { importCopy as importEn } from "./import.en";
 import { uiCopy as uiEn } from "./ui.en";
+import { messagesCopy as messagesEn } from "./messages.en";
+import { messagesCopy as messagesHe } from "./messages.he";
 import type { Widen } from "./types";
 
 export type Locale = "he" | "en";
@@ -63,6 +65,7 @@ const he = {
   usersCopy: usersHe,
   importCopy: importHe,
   uiCopy: uiHe,
+  messagesCopy: messagesHe,
 };
 
 /** All interface copy in one language. Each *.en.ts file has the shape of its *.he.ts twin. */
@@ -86,6 +89,7 @@ const en: Copy = {
   usersCopy: usersEn,
   importCopy: importEn,
   uiCopy: uiEn,
+  messagesCopy: messagesEn,
 };
 
 export const COPY: Record<Locale, Copy> = { he, en };
