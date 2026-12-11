@@ -101,7 +101,7 @@ export async function markFailed(db: Queryable, id: string, failure: string): Pr
   ]);
 }
 
-/** Not sent on purpose: the number isn't on the allowlist, birthdays are off, or a dry run. */
+/** Not sent on purpose: the number isn't on the allowlist ('not-allowed'), birthdays are off, a dry run, a custom message on a channel without templates ('needs-zernio'), or its campaign was stopped ('stopped'). */
 export async function markSkipped(db: Queryable, id: string, reason: string): Promise<void> {
   await db.query(`UPDATE messages SET status = 'skipped', failure = $2, updated_at = now() WHERE id = $1`, [id, reason]);
 }
@@ -123,7 +123,7 @@ export async function failInterruptedSends(db: Queryable, now: Date, staleMinute
 }
 
 /**
- * Puts a message back in the queue for later: nothing went out (WhatsApp's API was busy). If the
+ * Puts a message back in the queue for later: nothing went out (WhatsApp's API was busy, or a quiet time started mid-run). If the
  * office stopped its campaign meanwhile, it is skipped instead, so it never goes out after the Stop.
  */
 export async function requeue(db: Queryable, id: string, sendAt: Date, reason: string): Promise<void> {

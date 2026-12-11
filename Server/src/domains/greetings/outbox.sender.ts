@@ -50,7 +50,7 @@ export interface SendRunResult {
   sent: number;
   failed: number;
   skipped: number;
-  /** Put back in the queue: WhatsApp's API was busy and nothing went out. */
+  /** Put back in the queue, nothing sent: WhatsApp's API was busy, or a quiet time started mid-run. */
   retried: number;
 }
 
@@ -108,6 +108,8 @@ export async function sendDueMessages(deps: SenderDeps): Promise<SendRunResult> 
     }
 
     if (sentBefore && deps.pacingMs > 0) await deps.sleep(deps.pacingMs);
+    // A message skipped or put back below costs no pause; the next real send waits after the last real one.
+    sentBefore = false;
 
     // Time passed since the claim: a Stop or a quiet time may have arrived. Re-check right before sending.
     if (message.kind === "custom" && (await campaignStopped(deps.db, message.id))) {

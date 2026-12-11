@@ -214,7 +214,7 @@ describe("sending custom messages", () => {
 describe("re-checking right before a send", () => {
   it("skips the rest of a batch when the office presses Stop mid-run", async () => {
     const { id: first } = await addCustomMessage();
-    const second = await addMessage({ kind: "custom", template: "message_1", to: "972502222222" });
+    const second = await addMessage({ kind: "custom", template: "message_1", to: "972502222222", sendAt: new Date(NOW.getTime() - 30_000) });
     const { rows } = await db.query<{ id: string }>(
       "INSERT INTO campaigns (kind, title, message, audience_kind, status, send_at) VALUES ('custom', 'x', 'x', 'mixed', 'sending', $1) RETURNING id",
       [NOW],
@@ -227,20 +227,19 @@ describe("re-checking right before a send", () => {
 
     expect(await sendDueMessages(deps({ channel: zernioLike }))).toEqual({ sent: 1, failed: 0, skipped: 1, retried: 0 });
     expect(sendTemplate).toHaveBeenCalledTimes(1);
+    expect(await statusOf(first)).toMatchObject({ status: "sent" });
     expect(await statusOf(second)).toMatchObject({ status: "skipped", failure: "stopped" });
   });
 
   it("puts the rest of a batch back when a quiet time starts mid-run", async () => {
     const first = await addMessage({ to: "972501111111" });
-    const second = await addMessage({ to: "972502222222" });
+    const second = await addMessage({ to: "972502222222", sendAt: new Date(NOW.getTime() - 30_000) });
     sendText.mockResolvedValue({ ok: true, providerMessageId: "wamid.q" });
 
     expect(await sendDueMessages(deps({ quiet: () => sendText.mock.calls.length > 0 }))).toEqual({ sent: 1, failed: 0, skipped: 0, retried: 1 });
     expect(sendText).toHaveBeenCalledTimes(1);
-    // Same due time: the claim's order between the two is by id.
-    const statuses = [await statusOf(first), await statusOf(second)];
-    expect(statuses.map((row) => row.status).sort()).toEqual(["queued", "sent"]);
-    expect(statuses.find((row) => row.status === "queued")).toMatchObject({ failure: "quiet-time" });
+    expect(await statusOf(first)).toMatchObject({ status: "sent" });
+    expect(await statusOf(second)).toMatchObject({ status: "queued", failure: "quiet-time", send_at: NOW });
   });
 });
 
