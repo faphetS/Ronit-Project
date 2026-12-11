@@ -154,3 +154,6 @@ export const MessagePatchSchema = z
   .strict();
 
 export const AudienceCountSchema = z.object({ audience: AudienceSchema, message: z.string().max(1000).default("") }).strict();
+
+/** A card's "Don't send messages" switch. */
+export const OptOutSchema = z.object({ optedOut: z.boolean() }).strict();

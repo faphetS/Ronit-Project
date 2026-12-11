@@ -676,3 +676,69 @@ describe("sending a custom message", () => {
     expect(zernio.templates.size).toBe(0);
   });
 });
+
+describe("cards, history and the security log", () => {
+  const later = () => {
+    clock = new Date(clock.getTime() + 1000);
+  };
+
+  it("turns messages off by number from a lead's or a customer's card, and on again", async () => {
+    // Sales have full access to leads: they can switch a lead off.
+    const off = (await post(moran, `/leads/${avi}/opt-out`, { optedOut: true }).expect(200)).body.data;
+    expect(off).toMatchObject({ id: avi, messagesOptOut: true });
+    // A customer card with the same number is the same number: off too.
+    const aviCard = await customer("אבי", "972505555555");
+    expect((await get(shira, `/customers/${aviCard}`).expect(200)).body.data.messagesOptOut).toBe(true);
+    const count = (await post(shira, "/messages/audience-count", { audience: { ...NOBODY, leadStatuses: ["new"] } }).expect(200)).body.data;
+    expect(count).toEqual({ recipients: 0, leftOut: { noPhone: 0, optedOut: 1, noFirstName: 0, duplicates: 0 } });
+
+    // Sales see customers but don't change them.
+    later();
+    expect((await post(moran, `/customers/${aviCard}/opt-out`, { optedOut: false }).expect(403)).body.code).toBe("NO_ACCESS");
+    const on = (await post(shira, `/customers/${aviCard}/opt-out`, { optedOut: false }).expect(200)).body.data;
+    expect(on).toMatchObject({ id: aviCard, messagesOptOut: false });
+    expect((await get(moran, `/leads/${avi}`).expect(200)).body.data.messagesOptOut).toBe(false);
+
+    // A card without a number keeps the office's wish all the same.
+    later();
+    const { rows } = await db.query<{ id: string }>("SELECT id FROM customers WHERE phone IS NULL");
+    const moshe = rows[0]!.id;
+    expect((await post(shira, `/customers/${moshe}/opt-out`, { optedOut: true }).expect(200)).body.data.messagesOptOut).toBe(true);
+
+    const log = (await get(ronit, "/users/audit").expect(200)).body.data.filter((entry: { action: string }) => entry.action === "message-opt-out");
+    expect(log).toEqual([
+      expect.objectContaining({ byUserId: shira.id, name: "משה כהן", optedOut: true, customerId: moshe, leadId: null }),
+      expect.objectContaining({ byUserId: shira.id, name: "אבי כהן", optedOut: false, customerId: aviCard, leadId: null }),
+      expect.objectContaining({ byUserId: moran.id, name: "אבי לוי", optedOut: true, customerId: null, leadId: avi }),
+    ]);
+  });
+
+  it("lists custom messages in a customer's history by title, and keeps them off the holiday screens", async () => {
+    const { id } = (await post(shira, "/messages", { title: "מבצע חנוכה" }).expect(201)).body.data;
+    expect((await get(shira, "/greetings/current").expect(200)).body.data).toBeNull();
+    expect((await get(shira, "/greetings/history").expect(200)).body.data).toEqual([]);
+    expect((await post(shira, `/greetings/${id}`, { message: "x" }).expect(404)).body.code).toBe("NOT_FOUND");
+    // A holiday greeting can be started beside it.
+    await post(shira, "/greetings").expect(201);
+
+    await db.query(
+      `INSERT INTO messages (kind, dedup_key, customer_id, campaign_id, to_phone, body, send_at, status, sent_at)
+       VALUES ('custom', 'custom:history', $1, $2, '972501111111', 'שלום', $3, 'read', $3)`,
+      [sara, id, clock],
+    );
+    const history = (await get(shira, `/customers/${sara}/messages`).expect(200)).body.data;
+    expect(history).toEqual([expect.objectContaining({ kind: "custom", title: "מבצע חנוכה", campaignId: id, status: "read", holiday: null })]);
+  });
+
+  it("names custom messages in the security log, deleted ones too", async () => {
+    const { id } = (await post(shira, "/messages", { title: "טיוטה למחיקה" }).expect(201)).body.data;
+    await post(shira, `/messages/${id}`, { message: "שלום" }).expect(200);
+    later();
+    await post(shira, `/messages/${id}/delete`).expect(200);
+    const log = (await get(ronit, "/users/audit").expect(200)).body.data.filter((entry: { action: string }) => entry.action.startsWith("message-"));
+    expect(log).toEqual([
+      expect.objectContaining({ action: "message-delete", byUserId: shira.id, campaignId: null, title: "טיוטה למחיקה" }),
+      expect.objectContaining({ action: "message-edit", byUserId: shira.id, campaignId: null, title: "טיוטה למחיקה" }),
+    ]);
+  });
+});

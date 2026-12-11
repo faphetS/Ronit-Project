@@ -108,7 +108,8 @@ const CAMPAIGN_SELECT = `
     (SELECT count(*)::int FROM messages m WHERE m.campaign_id = c.id AND m.status IN ('delivered', 'read')) AS delivered,
     (SELECT count(*)::int FROM messages m WHERE m.campaign_id = c.id AND m.status = 'read') AS read,
     (SELECT count(*)::int FROM messages m WHERE m.campaign_id = c.id AND m.status = 'failed') AS failed
-  FROM campaigns c LEFT JOIN whatsapp_templates t ON t.name = c.template_name`;
+  FROM campaigns c LEFT JOIN whatsapp_templates t ON t.name = c.template_name
+  WHERE c.kind = 'holiday'`;
 
 function toCampaign(row: CampaignRow, preview: CampaignDto["preview"] = null): CampaignDto {
   const rate = { messages: row.rate_messages, everyMinutes: row.rate_every_minutes };
@@ -155,7 +156,7 @@ async function previewFor(db: Queryable, row: CampaignRow): Promise<CampaignDto[
 }
 
 async function campaignRow(db: Queryable, id: string): Promise<CampaignRow> {
-  const { rows } = await db.query<CampaignRow>(`${CAMPAIGN_SELECT} WHERE c.id = $1`, [id]);
+  const { rows } = await db.query<CampaignRow>(`${CAMPAIGN_SELECT} AND c.id = $1`, [id]);
   if (!rows[0]) throw new NotFoundError("Campaign");
   return rows[0];
 }
@@ -168,7 +169,7 @@ async function campaignWithPreview(db: Queryable, id: string, showsCustomers: bo
 
 /** The next greeting that hasn't finished going out, or null. */
 export async function currentCampaign(db: Queryable, showsCustomers: boolean): Promise<CampaignDto | null> {
-  const { rows } = await db.query<CampaignRow>(`${CAMPAIGN_SELECT} WHERE c.status <> 'completed' ORDER BY c.send_at LIMIT 1`);
+  const { rows } = await db.query<CampaignRow>(`${CAMPAIGN_SELECT} AND c.status <> 'completed' ORDER BY c.send_at LIMIT 1`);
   if (!rows[0]) return null;
   return toCampaign(rows[0], showsCustomers ? await previewFor(db, rows[0]) : null);
 }
@@ -276,9 +277,9 @@ async function recordCampaignAudit(db: Queryable, at: Date, action: string, byUs
  */
 export async function createCampaign(deps: GreetingsDeps, viewer: SignedInDto): Promise<CampaignDto> {
   const now = deps.now();
-  const { rows: open } = await deps.db.query("SELECT 1 FROM campaigns WHERE status <> 'completed' LIMIT 1");
+  const { rows: open } = await deps.db.query("SELECT 1 FROM campaigns WHERE kind = 'holiday' AND status <> 'completed' LIMIT 1");
   if (open.length > 0) throw new AppError(409, "A greeting is already being prepared", "CAMPAIGN_IN_PROGRESS");
-  const { rows: existing } = await deps.db.query<{ holiday: string; hebrew_year: number }>("SELECT holiday, hebrew_year FROM campaigns");
+  const { rows: existing } = await deps.db.query<{ holiday: string; hebrew_year: number }>("SELECT holiday, hebrew_year FROM campaigns WHERE kind = 'holiday'");
   const taken = new Set(existing.map((row) => `${row.holiday}:${row.hebrew_year}`));
   const next = upcomingHolidays(israelDay(now)).find((holiday) => !taken.has(`${holiday.key}:${holiday.hebrewYear}`) && holidaySendAt(holiday.eve) > now);
   if (!next) throw new AppError(409, "No holiday ahead without a greeting", "NO_HOLIDAY_AHEAD");
@@ -304,7 +305,7 @@ export async function updateCampaign(deps: GreetingsDeps, viewer: SignedInDto, i
   const now = deps.now();
   const replaced = await deps.db.transaction(async (tx) => {
     const { rows } = await tx.query<{ status: CampaignStatus; message: string; audience_kind: "all" | "groups"; template_name: string | null }>(
-      "SELECT status, message, audience_kind, template_name FROM campaigns WHERE id = $1 FOR UPDATE",
+      "SELECT status, message, audience_kind, template_name FROM campaigns WHERE id = $1 AND kind = 'holiday' FOR UPDATE",
       [id],
     );
     const campaign = rows[0];

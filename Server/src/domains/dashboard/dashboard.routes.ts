@@ -49,6 +49,7 @@ import {
   NewGroupSchema,
   NewMessageSchema,
   NoteSchema,
+  OptOutSchema,
   OwnPasswordSchema,
   PassportViewSchema,
   PermissionChangeSchema,
@@ -89,6 +90,7 @@ import {
   type MessagesViewer,
 } from "./messages.service.js";
 import { approveMessage, resendFailed, sendMessageTest, stopMessage, submitMessage } from "./messages.steps.js";
+import { setCustomerOptOut, setLeadOptOut } from "./opt-out.service.js";
 import { overviewStats, recentActivity } from "./overview.service.js";
 import { rawFile, uploadedFile } from "./upload.js";
 import {
@@ -251,6 +253,12 @@ export function createDashboardRouter(resolveDeps: AuthDepsResolver, options: Da
     if (change === "changed" && mirror.enabled) await mirrorSoon(deps, id);
     sendData(res, await getLead(db(res), id));
   });
+  // "Don't send messages": by number, for every kind of message.
+  router.post("/leads/:id/opt-out", requireAccess("leads", "full"), validate({ body: OptOutSchema }), async (req, res) => {
+    const id = idParam(req.params.id, "Lead");
+    await setLeadOptOut(db(res), id, { optedOut: req.body.optedOut, byUserId: staffOf(req).user.id, at: now(res) });
+    sendData(res, await getLead(db(res), id));
+  });
   // Notes are kept in the CRM only. Only the author or an admin edits or deletes one. A note can tag staff (mentions).
   const editorOf = (req: Request) => ({ id: staffOf(req).user.id, role: staffOf(req).user.role });
   router.post("/leads/:id/notes", requireAccess("leads", "full"), validate({ body: LeadNoteSchema }), async (req, res) => {
@@ -306,6 +314,11 @@ export function createDashboardRouter(resolveDeps: AuthDepsResolver, options: Da
   });
   router.post("/customers/:id/notes", requireAccess("customers", "full"), validate({ body: NoteSchema }), async (req, res) => {
     sendData(res, await addCustomerNote(db(res), viewer(req), idParam(req.params.id, "Customer"), req.body.text, now(res)), 201);
+  });
+  router.post("/customers/:id/opt-out", requireAccess("customers", "full"), validate({ body: OptOutSchema }), async (req, res) => {
+    const id = idParam(req.params.id, "Customer");
+    await setCustomerOptOut(db(res), id, { optedOut: req.body.optedOut, byUserId: staffOf(req).user.id, at: now(res) });
+    sendData(res, await getCustomer(db(res), viewer(req), id));
   });
   router.post("/customers/:id/passport-views", requireAccess("passports", "view"), validate({ body: PassportViewSchema }), async (req, res) => {
     sendData(res, await revealPassport(db(res), viewer(req), idParam(req.params.id, "Passport"), req.body.part, now(res)));
