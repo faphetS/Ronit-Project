@@ -45,6 +45,11 @@ beforeEach(async () => {
 });
 
 describe("queueBirthdayGreetings", () => {
+  it("skips a landline card", async () => {
+    await customerBornOn("1990-11-02", { phone: "02-1234567" });
+    expect(await queueBirthdayGreetings(db, MONDAY_8AM)).toBe(0);
+  });
+
   it("skips numbers on the opt-out list, and writes the number as digits with the country code", async () => {
     await customerBornOn("1990-11-02", { phone: "050-111-1111" });
     await customerBornOn("1990-11-02", { phone: "972502222222" });

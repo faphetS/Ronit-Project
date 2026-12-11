@@ -1,5 +1,6 @@
 import { logger } from "../../config/logger.js";
 import type { Db } from "../../config/pg.js";
+import { optedOutNumbers } from "./opt-outs.js";
 import { campaignStopped, claimDueMessages, markFailed, markSent, markSkipped, requeue } from "./outbox.repository.js";
 
 /** `retry`: nothing went out (WhatsApp's API was busy), so the message can wait its turn again. */
@@ -71,10 +72,18 @@ export async function sendDueMessages(deps: SenderDeps): Promise<SendRunResult> 
   // Birthdays switched off after a greeting was queued: it doesn't go out.
   const birthdaysOn = claimed.some((message) => message.kind === "birthday") ? await birthdaysEnabled(deps.db) : true;
 
+  // Someone who opted out after their message was queued gets nothing, ads and greetings alike.
+  const optedOut = await optedOutNumbers(deps.db);
+
   let sentBefore = false;
   for (const message of claimed) {
     if (message.kind === "birthday" && !birthdaysOn) {
       await markSkipped(deps.db, message.id, "birthdays-off");
+      result.skipped += 1;
+      continue;
+    }
+    if (optedOut.has(message.to_phone)) {
+      await markSkipped(deps.db, message.id, "opted-out");
       result.skipped += 1;
       continue;
     }

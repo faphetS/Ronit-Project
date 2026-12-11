@@ -29,6 +29,8 @@ describe("numberOf and isMessageable", () => {
     expect(numberOf("")).toBeNull();
     expect(numberOf(null)).toBeNull();
     expect(numberOf("לא ידוע")).toBeNull();
+    // 0 and ten digits is a mistyped Israeli number, never a Philippine one.
+    expect(numberOf("050-1234-5678")).toBeNull();
   });
 
   it("takes Israeli mobiles and full numbers abroad only", () => {

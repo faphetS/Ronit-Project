@@ -285,4 +285,20 @@ describe("opt-outs and numbers in holiday greetings", () => {
     const { rows } = await db.query("SELECT to_phone FROM messages");
     expect(rows).toEqual([{ to_phone: "972501111111" }]);
   });
+
+  it("skips a landline card", async () => {
+    await addCustomer("אביגיל", "02-1234567");
+    await addCampaign({});
+    expect(await queueDueCampaigns(db, NOW)).toBe(0);
+  });
+
+  it("leaves an opted-out number out of a custom message", async () => {
+    await addCustomer("אביגיל", "972501111111");
+    await addCustomer("בתיה", "972502222222");
+    await db.query("INSERT INTO message_opt_outs (phone, reason) VALUES ('972502222222', 'replied-stop')");
+    await addCustomMessage({});
+    expect(await queueDueCampaigns(db, NOW)).toBe(1);
+    const { rows } = await db.query("SELECT to_phone FROM messages");
+    expect(rows).toEqual([{ to_phone: "972501111111" }]);
+  });
 });

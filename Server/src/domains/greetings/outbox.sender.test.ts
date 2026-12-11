@@ -6,6 +6,7 @@ vi.mock("../../config/logger.js", () => ({
 }));
 
 import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.js";
+import { optOut } from "./opt-outs.js";
 import { failInterruptedSends } from "./outbox.repository.js";
 import { RETRY_AFTER_MS, sendDueMessages, type SenderDeps, type WhatsAppChannel } from "./outbox.sender.js";
 
@@ -151,6 +152,18 @@ describe("sendDueMessages", () => {
     expect(sendText).not.toHaveBeenCalled();
     expect(await statusOf(holiday)).toMatchObject({ status: "skipped", failure: "dry-run" });
     expect(await statusOf(custom)).toMatchObject({ status: "skipped", failure: "dry-run" });
+  });
+
+  it("skips a message whose number opted out after it was queued, whatever its kind", async () => {
+    const holiday = await addMessage({ kind: "holiday", to: "972501111111" });
+    const { id: custom } = await addCustomMessage();
+    await optOut(db, "972501111111", "replied-stop", null, NOW);
+
+    expect(await sendDueMessages(deps())).toEqual({ sent: 0, failed: 0, skipped: 2, retried: 0 });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendTemplate).not.toHaveBeenCalled();
+    expect(await statusOf(holiday)).toMatchObject({ status: "skipped", failure: "opted-out" });
+    expect(await statusOf(custom)).toMatchObject({ status: "skipped", failure: "opted-out" });
   });
 
   it("skips birthday greetings once birthdays are switched off", async () => {

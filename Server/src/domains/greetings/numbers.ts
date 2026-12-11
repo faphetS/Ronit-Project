@@ -6,6 +6,10 @@ import { toMsisdn } from "../whatsapp/whatsapp.gateway.js";
  */
 export function numberOf(phone: string | null | undefined): string | null {
   if (!phone) return null;
+  // 0 and 10 more digits is a mistyped Israeli number here. toMsisdn would read it as a Philippine
+  // mobile (63...) and a stranger abroad would get the greeting, so it is never a number.
+  const digits = phone.replace(/\D/g, "");
+  if (/^0[1-9]\d{9}$/.test(digits)) return null;
   const msisdn = toMsisdn(phone);
   return /^\d{8,15}$/.test(msisdn) ? msisdn : null;
 }

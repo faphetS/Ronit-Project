@@ -101,7 +101,7 @@ export async function markFailed(db: Queryable, id: string, failure: string): Pr
   ]);
 }
 
-/** Not sent on purpose: the number isn't on the allowlist ('not-allowed'), birthdays are off, a dry run, a custom message on a channel without templates ('needs-zernio'), or its campaign was stopped ('stopped'). */
+/** Not sent on purpose: the number isn't on the allowlist ('not-allowed'), birthdays are off, the number opted out since it was queued ('opted-out'), a dry run, a custom message on a channel without templates ('needs-zernio'), or its campaign was stopped ('stopped'). */
 export async function markSkipped(db: Queryable, id: string, reason: string): Promise<void> {
   await db.query(`UPDATE messages SET status = 'skipped', failure = $2, updated_at = now() WHERE id = $1`, [id, reason]);
 }
