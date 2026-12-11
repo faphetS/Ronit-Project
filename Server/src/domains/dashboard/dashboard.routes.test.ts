@@ -1271,7 +1271,7 @@ describe("greetings on WhatsApp", () => {
     await post(ronit, `/greetings/${id}`, { message: "חג שמח {שם פרטי}!" }, server).expect(200);
     expect((await post(ronit, `/greetings/${id}/submit`, {}, server).expect(503)).body.code).toBe("WHATSAPP_NOT_CONNECTED");
     const status = (await request(server).get(`${API}/greetings/whatsapp`).set("Cookie", shira.cookie).expect(200)).body.data;
-    expect(status).toEqual({ connected: false, sending: true });
+    expect(status).toMatchObject({ connected: false, sending: true });
   });
 
   it("sends a new birthday text for review, and keeps the approved one meanwhile", async () => {

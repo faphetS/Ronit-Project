@@ -225,6 +225,10 @@ export interface WhatsAppStatusDto {
   connected: boolean;
   /** Approved greetings actually go out (GREETINGS_ENABLED on the Zernio channel). */
   sending: boolean;
+  /** Different numbers a day the sending number may start chats with (GREETINGS_DAILY_LIMIT). */
+  dailyLimit: number;
+  /** Files can be attached to custom messages (MEDIA_PUBLIC_URL is set). */
+  filesReady: boolean;
 }
 
 /** The placeholders a holiday greeting may hold: the trip's name only when it goes to one trip. */
