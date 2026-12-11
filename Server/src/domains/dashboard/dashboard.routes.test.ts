@@ -1179,10 +1179,10 @@ describe("greetings on WhatsApp", () => {
 
     // On the eve it goes out as the approved template, and the receipts come back.
     clock = new Date("2026-12-04T10:00:00Z");
-    await runGreetingsTick({ db, channel: zernioChannel(zernio), isAllowed: () => true, maxPerRun: 10, pacingMs: 0, now: () => clock, sleep: async () => {} });
+    await runGreetingsTick({ db, channel: zernioChannel(zernio), isAllowed: () => true, maxPerRun: 10, pacingMs: 0, now: () => clock, sleep: async () => {}, quiet: () => false, dailyLimit: 250, mediaLink: () => null });
     expect(zernio.sent.at(-1)).toEqual({ to: "972501112233", name: template.name, language: "he", params: ["שירה", "טיסה טו באב 26"] });
     await deliver({ event: "message.read", message: { platformMessageId: "wamid.2" } }).expect(200);
-    await runGreetingsTick({ db, channel: zernioChannel(zernio), isAllowed: () => true, maxPerRun: 10, pacingMs: 0, now: () => clock, sleep: async () => {} });
+    await runGreetingsTick({ db, channel: zernioChannel(zernio), isAllowed: () => true, maxPerRun: 10, pacingMs: 0, now: () => clock, sleep: async () => {}, quiet: () => false, dailyLimit: 250, mediaLink: () => null });
     // A month on, the morning's sessions are long over.
     const tal = await signedIn("tal", "office");
     const sent = (await get(tal, "/greetings/history").expect(200)).body.data[0];

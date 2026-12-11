@@ -6,22 +6,25 @@ import { isAllowed } from "../whatsapp/uman-welcome.service.js";
 import { queueBirthdayGreetings } from "./birthdays.service.js";
 import { greetingsChannelFromEnv } from "./greetings.channels.js";
 import { completeFinishedCampaigns, queueDueCampaigns } from "./holidays.service.js";
-import { failInterruptedSends } from "./outbox.repository.js";
+import { mediaLink } from "./message-media.js";
+import { dropLateHolidayGreetings, failInterruptedSends } from "./outbox.repository.js";
 import { needsTemplates, sendDueMessages, type SenderDeps } from "./outbox.sender.js";
+import { isQuietTime } from "./quiet-times.js";
 import { refreshWaitingTemplates } from "./whatsapp-templates.js";
 import { zernioFromEnv } from "./zernio.client.js";
 
 /**
- * One minute's work: queue holiday greetings whose time has come, fail sends a dead run
- * left behind, send what's due, and close campaigns with nothing left.
+ * One minute's work: queue campaigns whose time has come, fail sends a dead run left behind, drop
+ * holiday greetings whose day is over, send what's due, and close campaigns with nothing left.
  */
 export async function runGreetingsTick(deps: SenderDeps): Promise<void> {
   const queued = await queueDueCampaigns(deps.db, deps.now());
   const interrupted = await failInterruptedSends(deps.db, deps.now());
+  const late = await dropLateHolidayGreetings(deps.db, deps.now());
   const sends = await sendDueMessages(deps);
   const completed = await completeFinishedCampaigns(deps.db, deps.now());
-  if (queued || interrupted || sends.sent || sends.failed || sends.skipped || completed) {
-    logger.info({ queued, interrupted, ...sends, completed, channel: deps.channel.name }, "Greetings tick");
+  if (queued || interrupted || late || sends.sent || sends.failed || sends.skipped || sends.retried || completed) {
+    logger.info({ queued, interrupted, late, ...sends, completed, channel: deps.channel.name }, "Greetings tick");
   }
 }
 
@@ -39,6 +42,9 @@ export function startGreetingsCrons(db: Db): void {
     pacingMs: env.GREETINGS_PACING_MS,
     now: () => new Date(),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    quiet: isQuietTime,
+    dailyLimit: env.GREETINGS_DAILY_LIMIT,
+    mediaLink: (token) => mediaLink(env.MEDIA_PUBLIC_URL, token),
   };
 
   scheduleExclusive("* * * * *", "greetings tick", () => runGreetingsTick(deps));

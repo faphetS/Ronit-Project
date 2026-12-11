@@ -138,6 +138,15 @@ export async function requeue(db: Queryable, id: string, sendAt: Date, reason: s
   );
 }
 
+/** Whether the office stopped the campaign a message belongs to (false for a message with no campaign). */
+export async function campaignStopped(db: Queryable, messageId: string): Promise<boolean> {
+  const { rows } = await db.query<{ stopped: boolean }>(
+    "SELECT EXISTS (SELECT 1 FROM messages m JOIN campaigns c ON c.id = m.campaign_id WHERE m.id = $1 AND c.status = 'stopped') AS stopped",
+    [messageId],
+  );
+  return rows[0]?.stopped ?? false;
+}
+
 /**
  * Holiday greetings go out only on the day they're due: the eve, or the Friday before. Any still
  * queued once that day is over (a quiet time or the daily limit held them) are dropped as
