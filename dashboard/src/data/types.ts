@@ -676,6 +676,12 @@ export type AuditEntry = AuditBase &
     | { action: "greeting-edit" | "greeting-approve"; campaignId: string; holiday: HolidayKey }
     /** A test greeting, and the number it went to ("050…"). */
     | { action: "greeting-test"; campaignId: string; holiday: HolidayKey; to: string }
+    /** A custom message changed, approved, stopped, sent again to the ones that failed, or deleted (campaignId null then). */
+    | { action: "message-edit" | "message-approve" | "message-stop" | "message-resend" | "message-delete"; campaignId: string | null; title: string }
+    /** A test of a custom message, and the number it went to. */
+    | { action: "message-test"; campaignId: string | null; title: string; to: string }
+    /** A number stopped (`optedOut`) or started again getting messages, from a customer's or a lead's card. (A הסר reply isn't logged.) */
+    | { action: "message-opt-out"; name: string; optedOut: boolean; customerId: string | null; leadId: string | null }
     /** Someone set their WhatsApp number for tests; "" when they cleared it. */
     | { action: "staff-phone-changed"; userId: string; userName: string; phone: string }
     | { action: "security-change"; setting: SecuritySwitch; enabled: boolean }
