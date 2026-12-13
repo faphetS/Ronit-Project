@@ -7,7 +7,7 @@ import type { Db, Queryable } from "../../config/pg.js";
 import { crmDatabase } from "../../db/startup.js";
 import { kickPhotoWorker } from "../passports/photo-worker.js";
 import { storeIncomingPhotos, type IncomingMessageEvent, type PhotoIntakeSettings } from "../passports/whatsapp-photos.js";
-import { isStopWord, optOut } from "./opt-outs.js";
+import { asksToStop, optOut } from "./opt-outs.js";
 import { applyTemplateStatus } from "./whatsapp-templates.js";
 import { isTemplateStatus } from "./zernio.client.js";
 
@@ -85,14 +85,14 @@ export async function applyZernioEvent(db: Queryable, event: ZernioEvent, now: D
 }
 
 /**
- * A reply whose whole text is a stop word ("הסר", "stop") puts the sender's number on the opt-out
- * list: no more custom messages, holiday or birthday greetings. Returns whether it did.
+ * A reply asking to stop ("הסר", "תסירו אותי", "stop": asksToStop) puts the sender's number on the
+ * opt-out list: no more custom messages, holiday or birthday greetings. Returns whether it did.
  */
 export async function applyStopReply(db: Queryable, event: ZernioEvent, now: Date): Promise<boolean> {
   const message = event.message;
   // Only WhatsApp replies: other platforms' sender ids are not phone numbers.
   if (!message || message.platform !== "whatsapp" || message.direction !== "incoming") return false;
-  if (!isStopWord(message.text)) return false;
+  if (!asksToStop(message.text)) return false;
   const phone = message.sender?.phoneNumber ?? message.sender?.id;
   if (!phone) return false;
   await optOut(db, phone, "replied-stop", null, now);

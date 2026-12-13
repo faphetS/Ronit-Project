@@ -108,8 +108,8 @@ export async function markSkipped(db: Queryable, id: string, reason: string): Pr
 
 /**
  * Messages still 'sending' long after they were claimed belong to a run that died mid-send.
- * They are marked failed, never resent: the send may have gone out, and a missed greeting
- * can be resent by hand where a double one can't be undone.
+ * They are marked failed and never sent again, not even by Send again: the send may have gone
+ * out, and a double message can't be undone.
  */
 export async function failInterruptedSends(db: Queryable, now: Date, staleMinutes = 15): Promise<number> {
   const cutoff = new Date(now.getTime() - staleMinutes * 60_000);
@@ -158,6 +158,22 @@ export async function dropLateHolidayGreetings(db: Queryable, now: Date): Promis
      FROM campaigns c
      WHERE c.id = m.campaign_id AND m.kind = 'holiday' AND m.status = 'queued' AND c.send_at < $1
      RETURNING m.id`,
+    [israelMoment(israelDay(now), "00:00")],
+  );
+  return rows.length;
+}
+
+/**
+ * Birthday greetings too go out only on their day: the birthday, or the Friday before when a
+ * Shabbat birthday goes before Shabbat. Any still queued once that day is over (a quiet time held
+ * them) are dropped as 'too-late', never sent after the birthday. A greeting's send time stays on
+ * its day: it is queued that day, and a requeue moves it by minutes at most, within sending hours.
+ */
+export async function dropLateBirthdayGreetings(db: Queryable, now: Date): Promise<number> {
+  const { rows } = await db.query(
+    `UPDATE messages SET status = 'skipped', failure = 'too-late', updated_at = now()
+     WHERE kind = 'birthday' AND status = 'queued' AND send_at < $1
+     RETURNING id`,
     [israelMoment(israelDay(now), "00:00")],
   );
   return rows.length;

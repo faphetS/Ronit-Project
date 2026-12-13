@@ -6,7 +6,7 @@ vi.mock("../../config/logger.js", () => ({
 }));
 
 import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.js";
-import { claimDueMessages, dropLateHolidayGreetings, requeue } from "./outbox.repository.js";
+import { claimDueMessages, dropLateBirthdayGreetings, dropLateHolidayGreetings, requeue } from "./outbox.repository.js";
 
 // Tuesday 8 December 2026, 12:00 in Israel: not a quiet time.
 const NOW = new Date("2026-12-08T10:00:00Z");
@@ -215,5 +215,34 @@ describe("dropLateHolidayGreetings", () => {
     const id = await addMessage({ kind: "holiday", campaignId });
     expect(await dropLateHolidayGreetings(db, NOW)).toBe(0);
     expect((await statusOf(id)).status).toBe("queued");
+  });
+});
+
+describe("dropLateBirthdayGreetings", () => {
+  it("drops birthday greetings still queued after their day, and nothing else", async () => {
+    const late = await addMessage({ kind: "birthday", to: "972501111111", sendAt: new Date("2026-12-07T07:00:00Z") });
+    const today = await addMessage({ kind: "birthday", to: "972502222222", sendAt: new Date("2026-12-08T07:00:00Z") });
+    const custom = await addMessage({ kind: "custom", to: "972503333333", sendAt: new Date("2026-12-07T07:00:00Z") });
+
+    expect(await dropLateBirthdayGreetings(db, NOW)).toBe(1);
+    expect(await statusOf(late)).toMatchObject({ status: "skipped", failure: "too-late" });
+    expect((await statusOf(today)).status).toBe("queued");
+    expect((await statusOf(custom)).status).toBe("queued");
+  });
+
+  it("keeps to Israel's day: a greeting due at 00:30 Israel time on the 8th isn't late on the 8th", async () => {
+    const id = await addMessage({ kind: "birthday", sendAt: new Date("2026-12-07T22:30:00Z") });
+    expect(await dropLateBirthdayGreetings(db, NOW)).toBe(0);
+    expect((await statusOf(id)).status).toBe("queued");
+  });
+
+  it("drops one a quiet time put back in the queue, once its day is over", async () => {
+    // Due Friday 11 December at 09:00, claimed at 12:59 and put back as the quiet time began.
+    const id = await addMessage({ kind: "birthday", sendAt: new Date("2026-12-11T07:00:00Z") });
+    await requeue(db, id, new Date("2026-12-11T10:59:00Z"), "quiet-time");
+    expect(await dropLateBirthdayGreetings(db, new Date("2026-12-11T21:59:00Z"))).toBe(0);
+    // Saturday 21:00, as Shabbat ends: the birthday is over.
+    expect(await dropLateBirthdayGreetings(db, new Date("2026-12-12T19:00:00Z"))).toBe(1);
+    expect(await statusOf(id)).toMatchObject({ status: "skipped", failure: "too-late" });
   });
 });

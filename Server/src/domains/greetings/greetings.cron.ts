@@ -7,7 +7,7 @@ import { queueBirthdayGreetings } from "./birthdays.service.js";
 import { greetingsChannelFromEnv } from "./greetings.channels.js";
 import { completeFinishedCampaigns, queueDueCampaigns } from "./holidays.service.js";
 import { mediaLink } from "./message-media.js";
-import { dropLateHolidayGreetings, failInterruptedSends } from "./outbox.repository.js";
+import { dropLateBirthdayGreetings, dropLateHolidayGreetings, failInterruptedSends } from "./outbox.repository.js";
 import { needsTemplates, sendDueMessages, type SenderDeps } from "./outbox.sender.js";
 import { isQuietTime } from "./quiet-times.js";
 import { refreshWaitingTemplates } from "./whatsapp-templates.js";
@@ -15,12 +15,12 @@ import { zernioFromEnv } from "./zernio.client.js";
 
 /**
  * One minute's work: queue campaigns whose time has come, fail sends a dead run left behind, drop
- * holiday greetings whose day is over, send what's due, and close campaigns with nothing left.
+ * holiday and birthday greetings whose day is over, send what's due, and close campaigns with nothing left.
  */
 export async function runGreetingsTick(deps: SenderDeps): Promise<void> {
   const queued = await queueDueCampaigns(deps.db, deps.now());
   const interrupted = await failInterruptedSends(deps.db, deps.now());
-  const late = await dropLateHolidayGreetings(deps.db, deps.now());
+  const late = (await dropLateHolidayGreetings(deps.db, deps.now())) + (await dropLateBirthdayGreetings(deps.db, deps.now()));
   const sends = await sendDueMessages(deps);
   const completed = await completeFinishedCampaigns(deps.db, deps.now());
   if (queued || interrupted || late || sends.sent || sends.failed || sends.skipped || sends.retried || completed) {

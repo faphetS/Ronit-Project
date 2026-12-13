@@ -1127,12 +1127,12 @@ describe("greetings on WhatsApp", () => {
   it("writes the next holiday's greeting, has WhatsApp review it, tests it, and sends it on the eve", async () => {
     const server = wa();
     const draft = (await post(ronit, "/greetings", {}, server).expect(201)).body.data;
-    // Hanukkah 5787 starts on Friday 4 December: noon, before Shabbat.
+    // Hanukkah 5787 starts on Friday 4 December: 10:00, since messages stop at 13:00 before Shabbat.
     expect(draft).toMatchObject({
       holiday: "hanukkah",
       hebrewYear: 5787,
       eve: "2026-12-04",
-      sendAt: "2026-12-04T10:00:00.000Z",
+      sendAt: "2026-12-04T08:00:00.000Z",
       status: "draft",
       stage: "write",
       message: "",
@@ -1178,7 +1178,7 @@ describe("greetings on WhatsApp", () => {
     expect((await post(ronit, at("/approve"), {}, server).expect(200)).body.data).toMatchObject({ status: "scheduled", stage: "track", approvedByUserId: ronit.id });
 
     // On the eve it goes out as the approved template, and the receipts come back.
-    clock = new Date("2026-12-04T10:00:00Z");
+    clock = new Date("2026-12-04T08:00:00Z");
     await runGreetingsTick({ db, channel: zernioChannel(zernio), isAllowed: () => true, maxPerRun: 10, pacingMs: 0, now: () => clock, sleep: async () => {}, quiet: () => false, dailyLimit: 250, mediaLink: () => null });
     expect(zernio.sent.at(-1)).toEqual({ to: "972501112233", name: template.name, language: "he", params: ["שירה", "טיסה טו באב 26"] });
     await deliver({ event: "message.read", message: { platformMessageId: "wamid.2" } }).expect(200);

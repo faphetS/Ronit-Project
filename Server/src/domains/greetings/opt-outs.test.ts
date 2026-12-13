@@ -6,7 +6,7 @@ vi.mock("../../config/logger.js", () => ({
 
 import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.js";
 import { isMessageable, numberOf } from "./numbers.js";
-import { isOptedOut, isStopWord, optedOutNumbers, optIn, optOut } from "./opt-outs.js";
+import { asksToStop, isOptedOut, optedOutNumbers, optIn, optOut } from "./opt-outs.js";
 
 const NOW = new Date("2026-12-08T10:00:00Z");
 
@@ -44,13 +44,48 @@ describe("numberOf and isMessageable", () => {
   });
 });
 
-describe("isStopWord", () => {
+describe("asksToStop", () => {
   it("takes a reply that is only a stop word, in any case and with punctuation", () => {
-    for (const text of ["הסר", " הסרה ", "להסרה!", "STOP", "Unsubscribe.", "stop 🙏"]) expect(isStopWord(text)).toBe(true);
+    for (const text of ["הסר", " הסרה ", "להסרה!", "STOP", "Unsubscribe.", "stop 🙏"]) expect(asksToStop(text), text).toBe(true);
   });
 
-  it("leaves every other reply alone", () => {
-    for (const text of ["stop please", "תודה, הסר אותי בבקשה", "מתי הטיסה?", "", null]) expect(isStopWord(text)).toBe(false);
+  it("takes a request to stop in other words, with greetings, please and thanks around it", () => {
+    for (const text of [
+      "תודה, הסר אותי בבקשה",
+      "תסירו אותי",
+      "נא להסיר מהרשימה",
+      "אפשר להסיר אותי מרשימת התפוצה?",
+      "אשמח שתסירו אותי",
+      "רציתי להסיר את עצמי",
+      "אני רוצה להסיר את המספר שלי",
+      "תורידו אותי מהרשימה",
+      "אל תשלחו לי יותר הודעות",
+      "תפסיקו לשלוח לי",
+      "אני לא מעוניינת לקבל הודעות",
+      "stop please",
+      "Please unsubscribe me",
+      "remove me from your list",
+      "Don't message me again",
+      "opt-out",
+    ]) expect(asksToStop(text), text).toBe(true);
+  });
+
+  it("leaves every other reply alone, even one about removing something else", () => {
+    for (const text of [
+      "מתי הטיסה?",
+      "אל תסירו אותי",
+      "לא להסיר",
+      "תסירו אותי מהטיסה של ראשון ותוסיפו אותי לשני",
+      "רציתי להסיר את אמא שלי מההזמנה",
+      "אל תשלחו לי את הכרטיס במייל",
+      "לא תודה",
+      "לא מעוניין",
+      "is there a stop in Kyiv?",
+      "Don't stop sending these!",
+      "🙏",
+      "",
+      null,
+    ]) expect(asksToStop(text), String(text)).toBe(false);
   });
 });
 

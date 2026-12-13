@@ -82,10 +82,19 @@ export function upcomingHolidays(from: string, days = 400): UpcomingHoliday[] {
 export const HOLIDAY_SEND_TIME = "12:00";
 
 /**
- * When the greeting for a holiday goes out: noon on the eve, or noon on Friday when the eve is
- * Shabbat (the holiday then starts as Shabbat ends, so nothing goes out on Shabbat).
+ * On a Friday or the eve of a holiday when work stops, messages stop at 13:00
+ * (domains/greetings/quiet-times.ts), so the greeting starts at 10:00: three hours to go out, not one.
+ */
+export const SHORT_EVE_SEND_TIME = "10:00";
+
+/**
+ * When the greeting for a holiday goes out: on the eve, or on Friday when the eve is Shabbat (the
+ * holiday then starts as Shabbat ends, so nothing goes out on Shabbat). At 10:00 when the next day
+ * is Shabbat or a holiday when work stops, otherwise at noon.
  */
 export function holidaySendAt(eve: string): Date {
   const day = weekdayOf(eve) === 6 ? addDays(eve, -1) : eve;
-  return israelMoment(day, HOLIDAY_SEND_TIME);
+  const next = addDays(day, 1);
+  const goesQuietAt13 = weekdayOf(next) === 6 || isWorkFreeHoliday(next);
+  return israelMoment(day, goesQuietAt13 ? SHORT_EVE_SEND_TIME : HOLIDAY_SEND_TIME);
 }

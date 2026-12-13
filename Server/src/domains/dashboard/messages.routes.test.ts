@@ -649,6 +649,14 @@ describe("sending a custom message", () => {
     expect((await post(shira, `/messages/${id}/resend-failed`).expect(409)).body.code).toBe("NOTHING_TO_RESEND");
   });
 
+  it("does not send again a send that a restart cut off, which may have gone out", async () => {
+    const id = await approvedMessage({ ...NOBODY, customerIds: [sara] });
+    await tick();
+    await db.query("UPDATE messages SET status = 'failed', failure = 'interrupted' WHERE campaign_id = $1", [id]);
+    await tick();
+    expect((await post(shira, `/messages/${id}/resend-failed`).expect(409)).body.code).toBe("NOTHING_TO_RESEND");
+  });
+
   it("does not offer to send again after a Zernio 502, which may have gone out", async () => {
     const id = await approvedMessage({ ...NOBODY, customerIds: [sara] });
     const gatewayTimeout = {

@@ -226,12 +226,15 @@ export async function stopMessage(deps: MessagesDeps, viewer: MessagesViewer, id
   return getMessage(deps, viewer, id);
 }
 
-/** Failures that sending again can't fix, or could double-send: not on WhatsApp, blocked the sender, or Zernio may already have sent it. */
-const FINAL_FAILURES = ["invalid-number", "blocked", "zernio:NETWORK_UNCERTAIN"];
+/**
+ * Failures that sending again can't fix, or could double-send: not on WhatsApp, blocked the sender,
+ * or the message may already have gone out (Zernio's answer was uncertain, or a restart cut the send off).
+ */
+const FINAL_FAILURES = ["invalid-number", "blocked", "zernio:NETWORK_UNCERTAIN", "interrupted"];
 
 /**
  * Puts failed messages back in the queue at the message's pace, except to numbers that aren't on
- * WhatsApp, that blocked the sender, that Zernio may already have sent to, or that have opted out since.
+ * WhatsApp, that blocked the sender, that may already have the message, or that have opted out since.
  */
 export async function resendFailed(deps: MessagesDeps, viewer: MessagesViewer, id: string): Promise<MessageDto> {
   const now = deps.now();

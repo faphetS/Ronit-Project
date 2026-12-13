@@ -89,8 +89,12 @@ new `message_opt_outs` list, or belongs to a customer whose old `greetings_opt_o
 honoured). Numbers get on the list three ways:
 - WhatsApp's error 131050 (the person stopped marketing messages from the number), for any message. Today
   this marks only customers.
-- A reply to the sending number whose whole text, trimmed and without punctuation, is a stop word: הסר,
-  הסרה, להסרה, stop or unsubscribe (any case). Zernio passes every reply to the CRM as `message.received`.
+- A reply to the sending number that asks to stop and says nothing else, with greetings, "please" and
+  "thanks" aside (`asksToStop`): a stop word such as הסר, הסרה, להסרה, stop or unsubscribe (any case), or a
+  request in other words such as "תסירו אותי מהרשימה", "אל תשלחו לי יותר הודעות" or "לא מעוניינת לקבל
+  הודעות". A reply with anything else in it ("תסירו אותי מהטיסה", "אל תסירו אותי", or "לא מעוניין" alone,
+  which may be about one trip) is left to a person. Zernio passes every reply to the CRM as
+  `message.received`.
 - The **"Don't send messages"** switch on a lead or customer card. Turning it off takes the number off the
   list, whatever the reason it was put on. The security log records both.
 
@@ -118,9 +122,14 @@ Anything over the limit stays queued until the window has room. The editor estim
 number of recipients divided by the daily limit, rounded up.
 
 **Holiday greetings** go out only on the day they're due: the eve, or the Friday before when the eve is
-Shabbat (`holidaySendAt`). Any still queued when that day ends are dropped as `too-late`, not sent during
-or after the holiday. The Holidays screen warns before approval when a greeting's recipients outnumber the
-daily limit.
+Shabbat (`holidaySendAt`). They start at 12:00, or at 10:00 when that day goes quiet at 13:00 (a Friday, or
+the eve of a holiday when work stops), which leaves three hours to send. Any still queued when that day
+ends are dropped as `too-late`, not sent during or after the holiday, and approving is refused once no
+sending time is left on that day. The Holidays screen warns before approval when a greeting's recipients
+outnumber the daily limit.
+
+**Birthday greetings** likewise go out only on their day: the birthday, or the Friday before when a
+Shabbat birthday goes before Shabbat. Any still queued when that day ends are dropped as `too-late`.
 
 **Pace:** 50 every 10 minutes, as for holidays (the campaign's `rate_messages` and `rate_every_minutes`).
 
@@ -131,8 +140,8 @@ daily limit.
   work stops, on Israel's calendar: 1 and 2 Tishrei, 10 Tishrei, 15 Tishrei, 22 Tishrei, 15 Nisan,
   21 Nisan and 6 Sivan. A holiday next to Shabbat makes one quiet time.
 
-Messages due in a quiet time wait until it ends. For example, a birthday that falls on a holiday is
-greeted at 21:00 when the holiday ends. Times are Israel's, through `lib/israel-time.ts`. Hebrew dates come
+Messages due in a quiet time wait until it ends. For example, a birthday that falls on a one-day holiday
+is greeted at 21:00 when the holiday ends; a holiday or birthday greeting whose day ends first is dropped. Times are Israel's, through `lib/israel-time.ts`. Hebrew dates come
 from the same ICU calendar as `lib/hebrew-holidays.ts`.
 
 **Files:** at most one per message.
@@ -167,8 +176,11 @@ from the same ICU calendar as `lib/hebrew-holidays.ts`.
 - Zernio answers "too many requests" (HTTP 429): nothing went out, so the message goes back in the queue
   10 minutes later. No other failure is retried by itself, as now: a double message can't be undone.
 - Any other failure is final and shows its reason. **Send again to the ones that failed** re-queues them,
-  except numbers that aren't on WhatsApp, that blocked the sender, or that have opted out since.
-- A send cut off by a server restart is marked `interrupted` (as now) and can be sent again by hand.
+  except numbers that aren't on WhatsApp, that blocked the sender, that have opted out since, or that may
+  already have the message because Zernio's answer was uncertain (a timeout, a dropped connection, a 5xx
+  or a 408).
+- A send cut off by a server restart is marked `interrupted` (as now). It may have gone out, so Send again
+  skips it too.
 - WhatsApp pauses or disables a text while it's sending, for example when many people block it: the sender
   only takes messages whose template is approved, so the rest wait. The message page says WhatsApp paused
   it, and it can be stopped. If WhatsApp approves the text again, sending carries on.
@@ -235,8 +247,8 @@ Changed:
   `headerMedia` field on sends into an open conversation, but show no file field on the call that opens a
   conversation, which `sendTemplate` uses today. The exact request shapes are confirmed against Zernio's
   docs while building, and then with one real review and one test send when the number is connected.
-- `zernio.webhook.ts`: 131050 adds the number to the opt-out list. `message.received` with a stop word
-  does too. Photos sent to the second number are still ignored, because Zernio's passport path stays off
+- `zernio.webhook.ts`: 131050 adds the number to the opt-out list. `message.received` asking to stop
+  (`asksToStop`) does too. Photos sent to the second number are still ignored, because Zernio's passport path stays off
   (`photoIntake: () => null`).
 - `env.ts`: `GREETINGS_DAILY_LIMIT` (default 250), `MESSAGE_MEDIA_DIR`, `MEDIA_PUBLIC_URL` (optional) and
   `MESSAGES_SENDER_NAME`.
