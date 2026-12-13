@@ -14,7 +14,10 @@ import { Ltr } from "../../ui/Ltr";
 import { Skeleton } from "../../ui/states";
 import type { SurfaceVariant } from "../../ui/Surface";
 import { initialOf, telHref, whatsappHref } from "./leads-model";
-import { useCan } from "../../data/queries";
+import { useCan, useMaySee, useSetLeadOptOut } from "../../data/queries";
+import { useToast } from "../../ui/toast-context";
+import { errorText } from "../greetings/messages-model";
+import { OptOutSwitch } from "../shared/OptOutSwitch";
 import { GroupLinks, NoteComposer, NoteList } from "./LeadNotes";
 import { LeadStatusControl } from "./LeadStatusControl";
 
@@ -113,6 +116,34 @@ export function LeadFacts({ lead, surface }: { lead: Lead; surface: SurfaceVaria
     { key: "calls", label: copy.detail.calls, value: copy.detail.callsLine(lead.calls, lastCall) },
   ];
   return <KeyValue items={items} surface={surface} />;
+}
+
+/** "Don't send messages" for the lead's number, once the lead's own card has it. Full Leads access changes it. */
+export function LeadOptOut({ lead, surface }: { lead: Lead; surface: SurfaceVariant }) {
+  const { messagesCopy } = useCopy();
+  const copy = messagesCopy.optOut;
+  const toast = useToast();
+  const setOptOut = useSetLeadOptOut();
+  const canChange = useCan("leads", "full");
+  const maySee = useMaySee("leads", "full");
+  const change = (optedOut: boolean) =>
+    setOptOut.mutate(
+      { id: lead.id, optedOut },
+      {
+        onSuccess: () => toast.show({ message: optedOut ? copy.turnedOn(lead.name) : copy.turnedOff(lead.name) }),
+        // NO_NUMBER: a number WhatsApp can't take gets no messages anyway.
+        onError: (error) => toast.show({ message: errorText({ "no-number": copy.noNumber }, error, copy.failed), tone: "warning" }),
+      },
+    );
+  return (
+    <OptOutSwitch
+      optedOut={lead.messagesOptOut}
+      onChange={change}
+      disabled={!canChange || setOptOut.isPending}
+      lockLine={maySee ? null : copy.lockedLeads}
+      surface={surface}
+    />
+  );
 }
 
 /** The lead's next step and last Instagram message, when there are any. The CRM is the one place to work: no outside links. */

@@ -225,6 +225,8 @@ export const customersCopy = {
     allHistory: "לכל ההיסטוריה",
     holiday: (holiday: string) => `ברכת ${holiday}`,
     birthday: "ברכת יום הולדת",
+    /** A custom message without a title. */
+    custom: "הודעה",
     dueOnEve: "מתוזמנת לערב החג",
     dueAt: (date: string, time: string) => `מתוזמנת ל-${date} · ${time}`,
     paused: "האוטומציה כבויה",
