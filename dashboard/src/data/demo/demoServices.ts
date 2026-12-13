@@ -42,6 +42,7 @@ import type {
   UserDirectory,
   UserInvite,
 } from "../types";
+import { createDemoMessages, createOptOuts, type DemoOptOuts } from "./demoMessages";
 
 /** Everything but the session, which stays on the API. */
 export type DataServices = Omit<Services, "session">;
@@ -138,7 +139,7 @@ function buildLeads(): Lead[] {
 const tagsOf = (ids: readonly string[] = []) => [...new Set(ids)].slice(0, 20);
 const copyNote = (note: LeadEvent): LeadEvent => ({ ...note, mentions: [...note.mentions] });
 
-function createLeads(leads: Lead[], me: StaffUser): DataServices["leads"] {
+function createLeads(leads: Lead[], me: StaffUser, optOuts: DemoOptOuts, log: (entry: AuditEntry) => void): DataServices["leads"] {
   // The notes written in the CRM, newest first, per lead.
   const crmNotes = new Map<string, LeadEvent[]>();
   const notesOf = (id: string) => crmNotes.get(id) ?? [];
@@ -213,7 +214,7 @@ function createLeads(leads: Lead[], me: StaffUser): DataServices["leads"] {
     const monday = mondayNote.get(id) ?? { text: lead.lastNote, at: lead.updatedAt };
     const latest = { id: `${id}-note`, at: monday.at, text: monday.text, byUserId: null, author: OFFICE_NOTES, mondayBoard: lead.mondayBoard, source: "monday" as const, editedAt: null, mentions: [], category: "note" as const };
     const fromMonday = lead.status === "new" ? [latest] : [latest, first];
-    return { ...lead, tagged: taggedOf(id), history: [...notesOf(id).map(copyNote), ...fromMonday] };
+    return { ...lead, tagged: taggedOf(id), messagesOptOut: optOuts.has(lead.phone), history: [...notesOf(id).map(copyNote), ...fromMonday] };
   };
   return {
     list: async (filters: LeadFilters = {}) => {
@@ -249,6 +250,12 @@ function createLeads(leads: Lead[], me: StaffUser): DataServices["leads"] {
       const index = leads.findIndex((entry) => entry.id === id);
       if (index < 0) throw new NotFoundError("Lead", id);
       leads[index] = { ...leads[index], status, mondayPending: false };
+      return get(id);
+    },
+    setOptOut: async (id, optedOut) => {
+      const lead = findLead(id);
+      optOuts.set(lead.phone, optedOut);
+      log({ id: nextId("a"), at: iso(now()), byUserId: me.id, action: "message-opt-out", name: lead.name, optedOut, customerId: null, leadId: lead.id });
       return get(id);
     },
     addNote: async (id, text, mentions, category = "note") => {
@@ -825,6 +832,17 @@ export function createDemoServices(me: StaffUser): DataServices {
     return campaign;
   };
   const meAccount = () => directory.users.find((user) => user.id === me.id) as UserAccount;
+  // Opt-outs are by number, shared by the lead and customer cards and the messages.
+  const optOuts = createOptOuts();
+  const demoMessages = createDemoMessages({
+    me,
+    customers,
+    leads,
+    groups: () => trips.groups,
+    optOuts,
+    log,
+    testPhone: () => meAccount().whatsappPhone || DEMO_PHONE,
+  });
   const nameOf = (userId: string) =>
     directory.users.find((user) => user.id === userId)?.name ?? directory.invites.find((invite) => invite.id === userId)?.email ?? "";
   const snapshot = (): UserDirectory => ({ users: directory.users.map((user) => ({ ...user })), invites: directory.invites.map((invite) => ({ ...invite })) });
@@ -870,7 +888,7 @@ export function createDemoServices(me: StaffUser): DataServices {
   ];
 
   return {
-    leads: createLeads(leads, me),
+    leads: createLeads(leads, me, optOuts, log),
 
     customers: {
       list: async (query = {}) => {
@@ -889,7 +907,10 @@ export function createDemoServices(me: StaffUser): DataServices {
         const pageSize = query.pageSize ?? 25;
         return { items: items.slice((page - 1) * pageSize, page * pageSize).map((customer) => ({ ...customer })), total: items.length, page, pageSize };
       },
-      get: async (id) => ({ ...findCustomer(id) }),
+      get: async (id) => {
+        const customer = findCustomer(id);
+        return { ...customer, messagesOptOut: optOuts.has(customer.phone) };
+      },
       intakes: async () => intakes,
       counts: async () => counts(),
       messages: async (id) => {
@@ -900,6 +921,7 @@ export function createDemoServices(me: StaffUser): DataServices {
           kind: "holiday",
           holiday: campaign.holiday,
           hebrewYear: campaign.hebrewYear,
+          title: null,
           campaignId: campaign.id,
           at: campaign.sendAt,
           status:
@@ -914,7 +936,7 @@ export function createDemoServices(me: StaffUser): DataServices {
                 : "awaiting-approval",
           failure: campaign.status === "completed" && !customer.whatsappConnected ? "blocked" : null,
         }));
-        return lines.sort((a, b) => b.at.localeCompare(a.at));
+        return [...lines, ...demoMessages.historyFor(customer)].sort((a, b) => b.at.localeCompare(a.at));
       },
       accessLog: async (id) => [...(accessLogs.get(id) ?? [])],
       addNote: async (id, text) => {
@@ -922,6 +944,12 @@ export function createDemoServices(me: StaffUser): DataServices {
         customer.notes = [{ id: nextId("n"), at: iso(now()), text, byUserId: me.id }, ...customer.notes];
         customer.updatedAt = iso(now());
         return { ...customer };
+      },
+      setOptOut: async (id, optedOut) => {
+        const customer = findCustomer(id);
+        optOuts.set(customer.phone, optedOut);
+        log({ id: nextId("a"), at: iso(now()), byUserId: me.id, action: "message-opt-out", name: customerName(customer), optedOut, customerId: customer.id, leadId: null });
+        return { ...customer, messagesOptOut: optOuts.has(customer.phone) };
       },
       logPassportView: async (id, part) => {
         const customer = findCustomer(id);
@@ -1120,7 +1148,7 @@ export function createDemoServices(me: StaffUser): DataServices {
         log({ id: nextId("a"), at: iso(now()), byUserId: me.id, action: "greeting-edit", campaignId: campaign.id, holiday: campaign.holiday });
         return touch(campaign);
       },
-      whatsapp: async () => ({ connected: true, sending: true }),
+      whatsapp: async () => ({ connected: true, sending: true, dailyLimit: 250, filesReady: true }),
       history: async () => campaigns.map((campaign) => ({ ...campaign })),
       audiences: async () => audiences(),
       update: async (id, patch) => {
@@ -1266,6 +1294,8 @@ export function createDemoServices(me: StaffUser): DataServices {
         log({ id: nextId("a"), at: iso(now()), byUserId: me.id, action: "staff-removed", userId, userName });
       },
     },
+
+    messages: demoMessages.service,
 
     imports: {
       latest: async () => ({ ...copy, boards: copy.boards.map((board) => ({ ...board })) }),

@@ -63,6 +63,19 @@ describe("createServices", () => {
     ]);
   });
 
+  it("sends the opt-out switches and reads the custom messages", async () => {
+    const fetch = stubFetch({ status: "ok", data: {} });
+    const services = createServices({ apiUrl: "", fetch });
+    await services.leads.setOptOut("l-1", true);
+    await services.customers.setOptOut("c-1", false);
+    await services.messages.list();
+    expect(fetch.mock.calls.map(([url, init]) => [url, init?.method, init?.body])).toEqual([
+      ["/api/dashboard/leads/l-1/opt-out", "POST", JSON.stringify({ optedOut: true })],
+      ["/api/dashboard/customers/c-1/opt-out", "POST", JSON.stringify({ optedOut: false })],
+      ["/api/dashboard/messages", "GET", undefined],
+    ]);
+  });
+
   it("runs on sample data while a demo account is signed in, and on the API again after it signs out", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>();
     const services = createServices({ apiUrl: "https://api.example.com", fetch });

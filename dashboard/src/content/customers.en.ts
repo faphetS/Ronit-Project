@@ -213,6 +213,7 @@ export const customersCopy: Widen<typeof he> = {
     allHistory: "Full history",
     holiday: (holiday) => `${holiday} greeting`,
     birthday: "Birthday greeting",
+    custom: "Message",
     dueOnEve: "Scheduled for the holiday eve",
     dueAt: (date, time) => `Scheduled for ${date} · ${time}`,
     paused: "Automation is off",

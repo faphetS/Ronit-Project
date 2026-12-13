@@ -8,6 +8,7 @@ export const greetingsCopy = {
     label: "סוג ברכה",
     holidays: "חגים",
     birthdays: "ימי הולדת",
+    messages: "הודעות",
   },
 
   /** A holiday greeting's status, as a tag. */
@@ -72,6 +73,7 @@ export const greetingsCopy = {
         "ends-with-placeholder": "WhatsApp לא מאשר ברכה שמסתיימת בשדה. כדאי לסיים במילה או בסימן, למשל \"!\".",
         "placeholder-not-allowed": "שדה שלא מתאים לברכה הזאת: את שם הקבוצה אפשר לשים רק בברכה לקבוצה אחת.",
         "holiday-passed": "החג כבר עבר.",
+        "holiday-day-over": "מאוחר מדי לשלוח את הברכה: עד סוף היום שלה לא יוצאות יותר הודעות, ולכן היא לא תגיע לאף אחד.",
       } as Record<string, string>,
     },
 
@@ -153,6 +155,9 @@ export const greetingsCopy = {
       testNotAllowed: "המספר שלך עוד לא פתוח לשליחות בוואטסאפ במערכת.",
       testTooSoon: "בדיקה יצאה הרגע. אפשר לשלוח עוד אחת בעוד חצי דקה.",
       testLimit: "היום כבר יצאו 10 בדיקות. אפשר לשלוח עוד מחר.",
+      /** The greeting goes to more numbers than WhatsApp lets this number reach in a day. */
+      overDailyLimit: (limit: string) =>
+        `WhatsApp מאפשר לפנות ל-${limit} מספרים ביום, והברכה הולכת ליותר אנשים. מי שלא יקבל אותה עד סוף היום שבו היא יוצאת, לא יקבל אותה אחר כך.`,
     },
 
     last: {

@@ -5,7 +5,7 @@ import { Button } from "../../ui/Button";
 import { ScreenFrame } from "../../ui/ScreenFrame";
 import { EmptyState, ErrorState } from "../../ui/states";
 import { Surface } from "../../ui/Surface";
-import { LeadBodySkeleton, LeadContactLinks, LeadExtras, LeadFacts, LeadHeader, LeadHeaderSkeleton, LeadGroups, LeadHistory } from "./LeadDetailParts";
+import { LeadBodySkeleton, LeadContactLinks, LeadExtras, LeadFacts, LeadHeader, LeadHeaderSkeleton, LeadGroups, LeadHistory, LeadOptOut } from "./LeadDetailParts";
 import { useLeadDetail } from "./leads-data";
 
 /**
@@ -25,6 +25,7 @@ export function LeadPhoneDetail({ leadId }: { leadId: string }) {
           <LeadHeader lead={lead} level={1} />
           <LeadContactLinks phone={lead.phone} />
           <LeadFacts lead={lead} surface="glass" />
+          <LeadOptOut lead={lead} surface="glass" />
         </Surface>
         {/* Without a next step or a last message there's nothing to put on this card, and an empty card would show. */}
         {lead.nextStep || lead.lastMessage ? (

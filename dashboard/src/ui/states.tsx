@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { useCopy } from "../content/locale";
 import { cx } from "../lib/cx";
 import { Button } from "./Button";
+import { Icon } from "./Icon";
 import { IconCircle, type IconCircleTone } from "./IconCircle";
 import type { SurfaceVariant } from "./Surface";
 import { MUTE_TEXT, STRONG_TEXT } from "./surface-tones";
@@ -22,6 +23,16 @@ export function LockedState({ message, surface = "card", className }: { message:
         <p className={cx("max-w-[42ch] text-small", MUTE_TEXT[surface])}>{message}</p>
       </div>
     </div>
+  );
+}
+
+/** One short line with a lock, in place of a control the person's role doesn't give them. */
+export function LockNote({ children, className }: { children: ReactNode; className?: string }) {
+  return (
+    <p className={cx("flex items-center gap-1.5 text-caption text-mute", className)}>
+      <Icon name="lock" size={14} className="shrink-0" />
+      {children}
+    </p>
   );
 }
 

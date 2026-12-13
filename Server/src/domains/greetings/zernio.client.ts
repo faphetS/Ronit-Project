@@ -1,4 +1,5 @@
 import { env } from "../../config/env.js";
+import type { MediaKind } from "./message-media.js";
 
 /**
  * Zernio (zernio.com), WhatsApp's own API through one key: templates for Meta to review, and
@@ -33,6 +34,10 @@ export interface TemplateDraft {
   body: string;
   /** A sample value for each {{n}}, for Meta's reviewers. */
   examples: string[];
+  /** A picture, video or PDF above the text: its kind, and a public link Zernio fetches it from for Meta's reviewers. */
+  header?: { kind: MediaKind; sampleLink: string };
+  /** A line under the text: an advertisement's sender and how to stop. WhatsApp allows 60 characters. */
+  footer?: string;
 }
 
 export interface TemplateSend {
@@ -42,6 +47,8 @@ export interface TemplateSend {
   language: string;
   /** One value per {{n}}, in order. */
   params: string[];
+  /** The public link of the template's file, for a template that has one. */
+  headerLink?: string;
 }
 
 export interface ZernioClient {
@@ -63,6 +70,33 @@ export interface ZernioConfig {
   timeoutMs?: number;
 }
 
+/** Failures that happen before a request can leave: nothing reached Zernio, so sending again is safe. */
+const NEVER_LEFT = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+]);
+
+/**
+ * Only a known early failure counts as "never left". Our own timeout, a reset and anything unknown may
+ * have happened after Zernio got the request, so they are NETWORK_UNCERTAIN and never sent again.
+ */
+function requestNeverLeft(err: unknown): boolean {
+  const cause = err instanceof Error ? (err as { cause?: unknown }).cause : undefined;
+  const code = (cause as { code?: unknown } | undefined)?.code;
+  return typeof code === "string" && NEVER_LEFT.has(code);
+}
+
 export function createZernioClient(config: ZernioConfig): ZernioClient {
   const base = config.baseUrl.replace(/\/+$/, "");
   const send: typeof fetch = config.fetch ?? ((input, init) => fetch(input, init));
@@ -82,7 +116,7 @@ export function createZernioClient(config: ZernioConfig): ZernioClient {
         signal: AbortSignal.timeout(config.timeoutMs ?? 20_000),
       });
     } catch (err) {
-      throw new ZernioError(0, "NETWORK_ERROR", err instanceof Error ? err.message : String(err));
+      throw new ZernioError(0, requestNeverLeft(err) ? "NETWORK_ERROR" : "NETWORK_UNCERTAIN", err instanceof Error ? err.message : String(err));
     }
     const data: unknown = await response.json().catch(() => null);
     if (!response.ok) {
@@ -93,13 +127,18 @@ export function createZernioClient(config: ZernioConfig): ZernioClient {
   }
 
   return {
-    async createTemplate({ name, language, body, examples }) {
+    async createTemplate({ name, language, body, examples, header, footer }) {
+      const components: Array<Record<string, unknown>> = [];
+      // Zernio downloads the sample from its link and uploads it to WhatsApp for the review.
+      if (header) components.push({ type: "header", format: header.kind, example: { header_handle: [header.sampleLink] } });
+      components.push({ type: "body", text: body, ...(examples.length > 0 ? { example: { body_text: [examples] } } : {}) });
+      if (footer) components.push({ type: "footer", text: footer });
       const { template } = await call<{ template: { status: string } }>("POST", "/whatsapp/templates", {
         accountId: config.accountId,
         name,
         category: "MARKETING",
         language,
-        components: [{ type: "body", text: body, ...(examples.length > 0 ? { example: { body_text: [examples] } } : {}) }],
+        components,
       });
       return { status: isTemplateStatus(template.status) ? template.status : "PENDING" };
     },
@@ -121,15 +160,21 @@ export function createZernioClient(config: ZernioConfig): ZernioClient {
       await call("DELETE", `/whatsapp/templates/${encodeURIComponent(name)}?accountId=${account}&language=${encodeURIComponent(language)}`);
     },
 
-    async sendTemplate({ to, name, language, params }) {
-      const { data } = await call<{ data: { messageId: string } }>("POST", "/inbox/conversations", {
+    async sendTemplate({ to, name, language, params, headerLink }) {
+      const answer = await call<{ data?: { messageId?: string } | null } | null>("POST", "/inbox/conversations", {
         accountId: config.accountId,
         participantId: to,
         templateName: name,
         templateLanguage: language,
         templateParams: params,
+        ...(headerLink ? { headerMedia: { link: headerLink } } : {}),
       });
-      return { messageId: data.messageId };
+      // Zernio answered 2xx, so the message went out; without its id it can't be tracked, and it must not be sent again.
+      const messageId = answer?.data?.messageId;
+      if (typeof messageId !== "string" || !messageId) {
+        throw new ZernioError(0, "NETWORK_UNCERTAIN", "Zernio took the message but its answer had no message id");
+      }
+      return { messageId };
     },
   };
 }

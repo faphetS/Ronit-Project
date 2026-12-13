@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Zernio stand-in</title>
+    <link rel="stylesheet" href="chat.css" />
+  </head>
+  <body>
+    <div class="app">
+      <aside class="side">
+        <header class="side-head">
+          <div class="brand"><span class="brand-dot"></span><span data-t="title"></span></div>
+          <button class="lang" id="lang" type="button"></button>
+        </header>
+        <section class="block">
+          <h2 data-t="cases"></h2>
+          <label class="toggle"><input type="checkbox" id="t-reject" /> <span data-t="rejectNextTemplate"></span></label>
+          <label class="toggle"><input type="checkbox" id="t-poll" /> <span data-t="verdictsByPollOnly"></span></label>
+          <label class="toggle"><input type="checkbox" id="t-busy" /> <span data-t="busyNextSend"></span></label>
+          <label class="toggle"><input type="checkbox" id="t-block" /> <span data-t="blockNextSend"></span></label>
+        </section>
+        <section class="block">
+          <h2 data-t="quiet"></h2>
+          <label class="toggle"><input type="checkbox" id="t-quiet" /> <span data-t="keepQuietTimes"></span></label>
+          <p class="note" id="quiet-now"></p>
+        </section>
+        <section class="block">
+          <h2 data-t="outbox"></h2>
+          <ul class="facts" id="outbox"></ul>
+          <h2 data-t="optOuts"></h2>
+          <ul class="facts" id="opt-outs"></ul>
+        </section>
+        <section class="block foot">
+          <a class="ghost" id="dashboard" target="_blank" rel="noopener" data-t="openMessages"></a>
+          <a class="ghost" href="/" data-t="openChat"></a>
+        </section>
+      </aside>
+      <main class="feed">
+        <div class="banner alarm" id="alarm" role="alert" hidden></div>
+        <section>
+          <h2 class="feed-title" data-t="sends"></h2>
+          <div class="cards" id="sends"></div>
+        </section>
+        <section>
+          <h2 class="feed-title" data-t="templates"></h2>
+          <div class="cards" id="templates"></div>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="zernio.js"></script>
+  </body>
+</html>

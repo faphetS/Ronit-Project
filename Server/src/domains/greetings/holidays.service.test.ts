@@ -5,6 +5,8 @@ vi.mock("../../config/logger.js", () => ({
 }));
 
 import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.js";
+import { EMPTY_AUDIENCE, type Audience } from "./audience.js";
+import { customTemplateText } from "./custom-text.js";
 import { completeFinishedCampaigns, queueDueCampaigns } from "./holidays.service.js";
 import { toTemplate } from "./whatsapp-templates.js";
 
@@ -58,6 +60,51 @@ async function addCampaign(options: {
     await db.query("UPDATE campaigns SET template_name = $2 WHERE id = $1", [id, `t_${id.replace(/-/g, "")}`]);
   }
   return id;
+}
+
+/** A scheduled custom message, its text approved on WhatsApp (with its file, unless told otherwise). */
+async function addCustomMessage(
+  options: { message?: string; isAd?: boolean; audience?: Partial<Audience>; mediaId?: string; templateMediaId?: string | null } = {},
+): Promise<string> {
+  const message = options.message ?? "שלום {שם פרטי}, נפתחה טיסה חדשה";
+  const isAd = options.isAd ?? true;
+  const audience: Audience = { ...EMPTY_AUDIENCE, allCustomers: true, ...options.audience };
+  const { rows } = await db.query<{ id: string }>(
+    `INSERT INTO campaigns (kind, title, message, is_ad, media_id, audience_kind, audience_all_customers, audience_group_ids,
+       audience_lead_statuses, audience_customer_ids, audience_lead_ids, send_at, status)
+     VALUES ('custom', 'טיסה חדשה', $1, $2, $3, 'mixed', $4, $5::uuid[], $6::text[], $7::uuid[], $8::uuid[], $9, 'scheduled') RETURNING id`,
+    [
+      message,
+      isAd,
+      options.mediaId ?? null,
+      audience.allCustomers,
+      audience.groupIds,
+      audience.leadStatuses,
+      audience.customerIds,
+      audience.leadIds,
+      new Date(NOW.getTime() - 60_000),
+    ],
+  );
+  const id = rows[0]!.id;
+  const source = customTemplateText(message, isAd);
+  const { body, tokens } = toTemplate(source);
+  const name = `m_${id.replace(/-/g, "")}`;
+  await db.query(
+    "INSERT INTO whatsapp_templates (name, language, purpose, source_text, body, tokens, status, header_media_id) VALUES ($1, 'he', 'custom', $2, $3, $4, 'APPROVED', $5)",
+    [name, source, body, tokens, options.templateMediaId === undefined ? (options.mediaId ?? null) : options.templateMediaId],
+  );
+  await db.query("UPDATE campaigns SET template_name = $2 WHERE id = $1", [id, name]);
+  return id;
+}
+
+let mediaCount = 0;
+async function addMedia(): Promise<string> {
+  mediaCount += 1;
+  const { rows } = await db.query<{ id: string }>(
+    "INSERT INTO message_media (token, kind, mime_type, file_name, size_bytes) VALUES ($1, 'image', 'image/png', 'x.png', 10) RETURNING id",
+    [`token-${mediaCount}`],
+  );
+  return rows[0]!.id;
 }
 
 async function messages() {
@@ -164,5 +211,94 @@ describe("completeFinishedCampaigns", () => {
     expect(await completeFinishedCampaigns(db, NOW)).toBe(1);
     const { rows } = await db.query("SELECT status FROM campaigns WHERE id = $1", [campaignId]);
     expect(rows).toEqual([{ status: "completed" }]);
+  });
+});
+
+describe("queueing a custom message", () => {
+  it("queues one message per number, as the approved template with its file", async () => {
+    await addCustomer("אביגיל", "0501111111");
+    // The same number written another way, on a newer card: one message, by the older card's name.
+    const newer = await addCustomer("בתיה", "972501111111");
+    await db.query("UPDATE customers SET created_at = created_at + interval '1 minute' WHERE id = $1", [newer]);
+    await addCustomer("גילה", "972503333333");
+    const mediaId = await addMedia();
+    const id = await addCustomMessage({ mediaId });
+
+    expect(await queueDueCampaigns(db, NOW)).toBe(2);
+    const { rows } = await db.query(
+      "SELECT kind, dedup_key, to_phone, body, template_params, media_id, status FROM messages ORDER BY send_at, to_phone",
+    );
+    expect(rows).toEqual([
+      {
+        kind: "custom",
+        dedup_key: `custom:${id}:972501111111`,
+        to_phone: "972501111111",
+        body: "פרסומת\nשלום אביגיל, נפתחה טיסה חדשה",
+        template_params: ["אביגיל"],
+        media_id: mediaId,
+        status: "queued",
+      },
+      {
+        kind: "custom",
+        dedup_key: `custom:${id}:972503333333`,
+        to_phone: "972503333333",
+        body: "פרסומת\nשלום גילה, נפתחה טיסה חדשה",
+        template_params: ["גילה"],
+        media_id: mediaId,
+        status: "queued",
+      },
+    ]);
+    expect(await queueDueCampaigns(db, new Date(NOW.getTime() + 60_000))).toBe(0);
+  });
+
+  it("fills the trip's name for a message to one trip", async () => {
+    const member = await addCustomer("אביגיל", "972501111111");
+    await addCustomer("בתיה", "972502222222");
+    const { rows } = await db.query<{ id: string }>("INSERT INTO groups (name, kind) VALUES ('אומן ראש השנה', 'flight') RETURNING id");
+    await db.query("INSERT INTO group_members (group_id, customer_id) VALUES ($1, $2)", [rows[0]!.id, member]);
+    await addCustomMessage({ message: "שלום {שם פרטי}, מחכים לך ב{שם הקבוצה}!", isAd: false, audience: { allCustomers: false, groupIds: [rows[0]!.id] } });
+
+    await queueDueCampaigns(db, NOW);
+    expect((await messages()).map((message) => message.body)).toEqual(["שלום אביגיל, מחכים לך באומן ראש השנה!"]);
+  });
+
+  it("sends back to writing a message whose file or advertisement switch no longer matches the reviewed template", async () => {
+    await addCustomer("אביגיל", "972501111111");
+    const otherFile = await addCustomMessage({ mediaId: await addMedia(), templateMediaId: null });
+    const adSwitched = await addCustomMessage({});
+    await db.query("UPDATE campaigns SET is_ad = false WHERE id = $1", [adSwitched]);
+
+    expect(await queueDueCampaigns(db, NOW)).toBe(0);
+    const { rows } = await db.query<{ status: string }>("SELECT status FROM campaigns WHERE id = ANY($1::uuid[])", [[otherFile, adSwitched]]);
+    expect(rows.map((row) => row.status)).toEqual(["draft", "draft"]);
+  });
+});
+
+describe("opt-outs and numbers in holiday greetings", () => {
+  it("skips numbers on the opt-out list, and writes every number as digits with the country code", async () => {
+    await addCustomer("אביגיל", "050-111-1111");
+    await addCustomer("בתיה", "972502222222");
+    await db.query("INSERT INTO message_opt_outs (phone, reason) VALUES ('972502222222', 'replied-stop')");
+    await addCampaign({});
+
+    expect(await queueDueCampaigns(db, NOW)).toBe(1);
+    const { rows } = await db.query("SELECT to_phone FROM messages");
+    expect(rows).toEqual([{ to_phone: "972501111111" }]);
+  });
+
+  it("skips a landline card", async () => {
+    await addCustomer("אביגיל", "02-1234567");
+    await addCampaign({});
+    expect(await queueDueCampaigns(db, NOW)).toBe(0);
+  });
+
+  it("leaves an opted-out number out of a custom message", async () => {
+    await addCustomer("אביגיל", "972501111111");
+    await addCustomer("בתיה", "972502222222");
+    await db.query("INSERT INTO message_opt_outs (phone, reason) VALUES ('972502222222', 'replied-stop')");
+    await addCustomMessage({});
+    expect(await queueDueCampaigns(db, NOW)).toBe(1);
+    const { rows } = await db.query("SELECT to_phone FROM messages");
+    expect(rows).toEqual([{ to_phone: "972501111111" }]);
   });
 });

@@ -1,11 +1,14 @@
 import type {
   AccessLevel,
   Activity,
+  AudienceCount,
   AudienceOption,
   AuditEntry,
   BirthdaySettings,
   BirthdaysOverview,
   CopyRun,
+  CustomMessage,
+  CustomMessageSummary,
   Customer,
   CustomerMessage,
   GroupParticipant,
@@ -19,6 +22,7 @@ import type {
   LeadSource,
   LeadStatus,
   MentionFeed,
+  MessageAudience,
   MondayCopy,
   NoteCategory,
   OverviewStats,
@@ -94,6 +98,24 @@ export interface CampaignPatch {
   audienceId?: string;
 }
 
+/** A new custom message: its title, and people already picked (the leads board's "Send a message"). */
+export interface NewMessageInput {
+  title: string;
+  customerIds?: string[];
+  leadIds?: string[];
+}
+
+/** What a save sends: only what changed. `sendAt: null` is "as soon as it's approved"; `removeMedia` takes the file off. */
+export interface MessagePatch {
+  title?: string;
+  message?: string;
+  isAd?: boolean;
+  /** Always normalizeAudience(…): the server's schema is strict, and has no `groups`. */
+  audience?: MessageAudience;
+  sendAt?: string | null;
+  removeMedia?: true;
+}
+
 export type BirthdaySettingsPatch = Partial<Pick<BirthdaySettings, "enabled" | "sendTime" | "shabbatRule" | "template">>;
 
 /** Where "Continue with Google" leads: Google itself, through the API. Test services may go straight to the code. */
@@ -157,6 +179,8 @@ export interface LeadsService {
   get(id: string): Promise<Lead>;
   /** Gives the lead a new status. Resolves with the lead as saved; mondayPending until Monday has the label. */
   setStatus(id: string, status: SettableLeadStatus): Promise<Lead>;
+  /** Stops (`optedOut`) or restarts messages to the lead's number; resolves with the lead as saved. Refused with NO_NUMBER when it has no number messages can go to. */
+  setOptOut(id: string, optedOut: boolean): Promise<Lead>;
   /** Adds a CRM note to the lead; resolves with the note as saved. `mentions`: the staff it tags, by user id; `category`: its kind (a plain note by default). */
   addNote(id: string, text: string, mentions?: string[], category?: NoteCategory): Promise<LeadEvent>;
   /** Changes a note's text. With `mentions`, they replace the note's tags, and with `category` its kind; without, they stay as they were. */
@@ -180,6 +204,8 @@ export interface CustomersService {
   accessLog(id: string): Promise<PassportAccessEntry[]>;
   /** Adds an internal note by the signed-in user. */
   addNote(id: string, text: string): Promise<Customer>;
+  /** Stops (`optedOut`) or restarts messages to the customer's number: custom messages, holiday and birthday greetings. */
+  setOptOut(id: string, optedOut: boolean): Promise<Customer>;
   /** Records that the signed-in user opened the passport, and returns the full number for "details". */
   logPassportView(id: string, part: PassportPart): Promise<PassportReveal>;
 }
@@ -230,6 +256,33 @@ export interface GreetingsService {
   approve(id: string): Promise<HolidayCampaign>;
   /** Sends the greeting to the signed-in user's WhatsApp. */
   sendTest(id: string): Promise<HolidayCampaign>;
+}
+
+export interface MessagesService {
+  /** Every custom message, newest first. */
+  list(): Promise<CustomMessageSummary[]>;
+  get(id: string): Promise<CustomMessage>;
+  /** Opens a new draft. */
+  create(input: NewMessageInput): Promise<CustomMessage>;
+  /** Saves changes. A new text, advertisement switch or file sends it back to writing; a new audience or time sends an approved one back to approval. */
+  update(id: string, patch: MessagePatch): Promise<CustomMessage>;
+  /** Attaches the message's one file, in place of any before it. */
+  attach(id: string, file: File): Promise<CustomMessage>;
+  /** Where the browser reads the attached file. `version` is the file's id, so a new file is never read from the cache. */
+  mediaUrl(id: string, version: string): string;
+  /** Deletes a message that isn't approved yet, with its file. */
+  remove(id: string): Promise<void>;
+  /** Who would get a message with this audience and text now, and why the others won't. */
+  count(audience: MessageAudience, message: string): Promise<AudienceCount>;
+  /** Sends the text to WhatsApp for review. */
+  submit(id: string): Promise<CustomMessage>;
+  /** Sends the message to the signed-in person's WhatsApp. */
+  sendTest(id: string): Promise<CustomMessage>;
+  approve(id: string): Promise<CustomMessage>;
+  /** Stops sending: the ones still waiting don't get it. */
+  stop(id: string): Promise<CustomMessage>;
+  /** Puts the ones that failed, and can be tried again, back in the queue. */
+  resendFailed(id: string): Promise<CustomMessage>;
 }
 
 export interface BirthdaysService {
@@ -315,6 +368,7 @@ export interface Services {
   groups: GroupsService;
   overview: OverviewService;
   greetings: GreetingsService;
+  messages: MessagesService;
   birthdays: BirthdaysService;
   users: UsersService;
   imports: ImportsService;

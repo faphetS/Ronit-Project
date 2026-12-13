@@ -1,6 +1,8 @@
 import type { Db } from "../../config/pg.js";
 import { addDays, birthdayIn, birthdaySlot, israelDay, type ShabbatRule } from "../../lib/israel-time.js";
 import { fillMessage, type MessageToken } from "./greetings.tokens.js";
+import { isMessageable, numberOf } from "./numbers.js";
+import { optedOutNumbers } from "./opt-outs.js";
 import { templateParams } from "./whatsapp-templates.js";
 
 interface BirthdaySettingsRow {
@@ -62,8 +64,13 @@ export async function queueBirthdayGreetings(db: Db, now: Date, options: Birthda
      WHERE p.birth_date IS NOT NULL AND c.phone IS NOT NULL AND NOT c.greetings_opt_out`,
   );
 
+  const optedOut = await optedOutNumbers(db);
+
   let queued = 0;
   for (const customer of customers) {
+    // Every number written one way, and never one that opted out or can't get a message.
+    const phone = numberOf(customer.phone);
+    if (!phone || !isMessageable(phone) || optedOut.has(phone)) continue;
     for (const day of days) {
       const year = Number(day.slice(0, 4));
       if (birthdayIn(year, customer.birth_date) !== day) continue;
@@ -85,7 +92,7 @@ export async function queueBirthdayGreetings(db: Db, now: Date, options: Birthda
         [
           `birthday:${customer.id}:${year}`,
           customer.id,
-          customer.phone,
+          phone,
           body,
           sendAt,
           template,

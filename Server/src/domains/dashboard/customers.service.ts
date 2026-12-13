@@ -1,6 +1,7 @@
 import type { Queryable } from "../../config/pg.js";
 import { NotFoundError, ValidationError } from "../../lib/errors.js";
 import { addDays, israelDay } from "../../lib/israel-time.js";
+import { isOptedOut } from "../greetings/opt-outs.js";
 import type { LeadSource, MondayPassport } from "../monday-copy/monday-copy.mapping.js";
 import { isValidMsisdn } from "../whatsapp/whatsapp.gateway.js";
 import { localPhone, phoneSearchDigits } from "./dashboard.format.js";
@@ -52,6 +53,8 @@ export interface CustomerDto {
   leadId: string | null;
   /** The Monday board of her newest row. */
   mondayBoard: string | null;
+  /** No messages or greetings go to this card: its switch, or its number on the opt-out list. Only getCustomer fills it. */
+  messagesOptOut?: boolean;
 }
 
 export type CustomerFilter = "all" | "whatsapp-today" | "expiring" | "missing-passport";
@@ -240,6 +243,8 @@ export async function getCustomer(db: Queryable, viewer: Viewer, id: string): Pr
     [id],
   );
   customer.notes = notes.rows.map((note) => ({ id: note.id, at: note.at.toISOString(), text: note.text, byUserId: note.by_user_id ?? "" }));
+  const { rows: card } = await db.query<{ greetings_opt_out: boolean }>("SELECT greetings_opt_out FROM customers WHERE id = $1", [id]);
+  customer.messagesOptOut = card[0]?.greetings_opt_out === true || (await isOptedOut(db, rows[0].phone));
   return customer;
 }
 
@@ -375,9 +380,11 @@ export type DeliveryStatus = "awaiting-approval" | "scheduled" | "paused" | "sen
 export interface CustomerMessageDto {
   id: string;
   customerId: string;
-  kind: "holiday" | "birthday";
+  kind: "holiday" | "birthday" | "custom";
   holiday: string | null;
   hebrewYear: number | null;
+  /** A custom message's title. */
+  title: string | null;
   campaignId: string | null;
   at: string;
   status: DeliveryStatus;
@@ -394,22 +401,23 @@ const DELIVERY: Record<string, DeliveryStatus> = {
   skipped: "failed",
 };
 
-/** Greetings sent to the customer and the ones queued, newest first. */
+/** Greetings and custom messages sent to the customer and the ones queued, newest first. */
 export async function customerMessages(db: Queryable, id: string): Promise<CustomerMessageDto[]> {
   const exists = await db.query("SELECT 1 FROM customers WHERE id = $1", [id]);
   if (exists.rows.length === 0) throw new NotFoundError("Customer");
   const { rows } = await db.query<{
     id: string;
-    kind: "holiday" | "birthday";
+    kind: "holiday" | "birthday" | "custom";
     campaign_id: string | null;
     holiday: string | null;
     hebrew_year: number | null;
+    title: string | null;
     send_at: Date;
     sent_at: Date | null;
     status: string;
     failure: string | null;
   }>(
-    `SELECT m.id, m.kind, m.campaign_id, c.holiday, c.hebrew_year, m.send_at, m.sent_at, m.status, m.failure
+    `SELECT m.id, m.kind, m.campaign_id, c.holiday, c.hebrew_year, c.title, m.send_at, m.sent_at, m.status, m.failure
      FROM messages m LEFT JOIN campaigns c ON c.id = m.campaign_id
      WHERE m.customer_id = $1 ORDER BY COALESCE(m.sent_at, m.send_at) DESC LIMIT 100`,
     [id],
@@ -420,6 +428,7 @@ export async function customerMessages(db: Queryable, id: string): Promise<Custo
     kind: row.kind,
     holiday: row.holiday,
     hebrewYear: row.hebrew_year,
+    title: row.title,
     campaignId: row.campaign_id,
     at: (row.sent_at ?? row.send_at).toISOString(),
     status: DELIVERY[row.status] ?? "failed",

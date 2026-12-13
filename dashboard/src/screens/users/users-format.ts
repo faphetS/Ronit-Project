@@ -59,6 +59,20 @@ export function auditTitle(entry: AuditEntry, usersCopy: UsersCopy, holidayNames
       return copy.greetingApprove(holidayNames[entry.holiday]);
     case "greeting-test":
       return copy.greetingTest(holidayNames[entry.holiday], entry.to);
+    case "message-edit":
+      return copy.messageEdit(entry.title);
+    case "message-approve":
+      return copy.messageApprove(entry.title);
+    case "message-test":
+      return copy.messageTest(entry.title, entry.to);
+    case "message-stop":
+      return copy.messageStop(entry.title);
+    case "message-resend":
+      return copy.messageResend(entry.title);
+    case "message-delete":
+      return copy.messageDelete(entry.title);
+    case "message-opt-out":
+      return copy.messageOptOut(entry.name, entry.optedOut);
     case "staff-phone-changed":
       return copy.staffPhoneChanged(entry.userName, entry.phone);
     case "new-device-sign-in":

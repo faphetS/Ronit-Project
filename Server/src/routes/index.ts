@@ -7,6 +7,7 @@ import callRoutes from "../domains/calls/calls.routes.js";
 import whatsappRoutes from "../domains/whatsapp/whatsapp.routes.js";
 import websiteRoutes from "../domains/website/website.routes.js";
 import zernioRoutes from "../domains/greetings/zernio.webhook.js";
+import mediaRoutes from "../domains/greetings/message-media.js";
 
 const router = express.Router();
 
@@ -18,5 +19,6 @@ router.use("/website", websiteRoutes);
 router.use("/auth", authRoutes);
 router.use("/dashboard", dashboardRoutes);
 router.use("/zernio", zernioRoutes);
+router.use("/media", mediaRoutes);
 
 export default router;

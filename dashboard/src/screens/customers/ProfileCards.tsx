@@ -1,6 +1,6 @@
 import { useId, useState, type FormEvent } from "react";
 import { useCopy, useLocale } from "../../content/locale";
-import { useAddCustomerNote, useCustomerMessages, usePassportAccessLog } from "../../data/queries";
+import { useAddCustomerNote, useCan, useCustomerMessages, useMaySee, usePassportAccessLog, useSetCustomerOptOut } from "../../data/queries";
 import type { Customer, CustomerMessage, DeliveryStatus, PassportAccessEntry } from "../../data/types";
 import { now } from "../../lib/clock";
 import { cx } from "../../lib/cx";
@@ -19,6 +19,8 @@ import { TextArea } from "../../ui/TextArea";
 import { TextLink } from "../../ui/TextLink";
 import { Timeline } from "../../ui/Timeline";
 import { useToast } from "../../ui/toast-context";
+import { OptOutSwitch } from "../shared/OptOutSwitch";
+import { fullName } from "./customer-helpers";
 import { RowsSkeleton } from "./Skeletons";
 import { useStaffLookup } from "./useStaffLookup";
 import { momentLabel } from "./when";
@@ -77,17 +79,21 @@ const STATUS_TONE: Record<DeliveryStatus, StatusTone> = {
 const PHONE_LIMIT = 3;
 
 /** The greetings that went to the customer, and the one waiting, newest first. */
-export function MessagesCard({ customerId, compact = false, className }: { customerId: string; compact?: boolean; className?: string }) {
+export function MessagesCard({ customer, compact = false, className }: { customer: Customer; compact?: boolean; className?: string }) {
   const { customersCopy: copy, holidayNames } = useCopy();
   const { locale } = useLocale();
   const headingId = useId();
-  const messages = useCustomerMessages(customerId);
+  const messages = useCustomerMessages(customer.id);
   const [expanded, setExpanded] = useState(false);
   const all = messages.data ?? [];
   const shown = compact && !expanded ? all.slice(0, PHONE_LIMIT) : all;
 
   const name = (message: CustomerMessage) =>
-    message.kind === "holiday" && message.holiday ? copy.messages.holiday(holidayNames[message.holiday]) : copy.messages.birthday;
+    message.kind === "custom"
+      ? message.title || copy.messages.custom
+      : message.kind === "holiday" && message.holiday
+        ? copy.messages.holiday(holidayNames[message.holiday])
+        : copy.messages.birthday;
 
   const describe = (message: CustomerMessage) => {
     const at = new Date(message.at);
@@ -109,6 +115,7 @@ export function MessagesCard({ customerId, compact = false, className }: { custo
         className={compact ? "mb-1" : undefined}
         trailing={compact ? undefined : <TextLink to="/greetings/holidays#history">{copy.messages.allHistory}</TextLink>}
       />
+      <CustomerOptOut customer={customer} className={compact ? "pb-3" : "mb-4"} />
       {messages.isPending ? <RowsSkeleton avatar={false} /> : null}
       {messages.isError && !messages.data ? <ErrorState onRetry={() => void messages.refetch()} /> : null}
       {messages.data && all.length === 0 ? <EmptyState message={copy.messages.empty} /> : null}
@@ -132,6 +139,35 @@ export function MessagesCard({ customerId, compact = false, className }: { custo
         </div>
       ) : null}
     </Surface>
+  );
+}
+
+/** "Don't send messages" for her number, once her own card has it. Full Customers access changes it. */
+function CustomerOptOut({ customer, className }: { customer: Customer; className?: string }) {
+  const { messagesCopy } = useCopy();
+  const copy = messagesCopy.optOut;
+  const toast = useToast();
+  const setOptOut = useSetCustomerOptOut();
+  const canChange = useCan("customers", "full");
+  const maySee = useMaySee("customers", "full");
+  const name = fullName(customer).trim();
+  const change = (optedOut: boolean) =>
+    setOptOut.mutate(
+      { id: customer.id, optedOut },
+      {
+        onSuccess: () => toast.show({ message: optedOut ? copy.turnedOn(name) : copy.turnedOff(name) }),
+        onError: () => toast.show({ message: copy.failed, tone: "warning" }),
+      },
+    );
+  return (
+    <OptOutSwitch
+      optedOut={customer.messagesOptOut}
+      onChange={change}
+      disabled={!canChange || setOptOut.isPending}
+      lockLine={maySee ? null : copy.lockedCustomers}
+      surface="glass"
+      className={className}
+    />
   );
 }
 

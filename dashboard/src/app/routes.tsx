@@ -3,6 +3,8 @@ import { CustomerProfileScreen } from "../screens/customers/CustomerProfileScree
 import { CustomersScreen } from "../screens/customers/CustomersScreen";
 import { BirthdaysScreen } from "../screens/greetings/BirthdaysScreen";
 import { HolidaysScreen } from "../screens/greetings/HolidaysScreen";
+import { MessageEditorScreen } from "../screens/greetings/MessageEditor";
+import { MessagesScreen } from "../screens/greetings/MessagesScreen";
 import { GroupsScreen } from "../screens/groups/GroupsScreen";
 import { ImportScreen } from "../screens/import/ImportScreen";
 import { LeadDetailScreen } from "../screens/leads/LeadDetailScreen";
@@ -22,6 +24,7 @@ const customers = <RequireAccess area="customers"><CustomersScreen /></RequireAc
 const groups = <RequireAccess area="customers"><GroupsScreen /></RequireAccess>;
 const holidays = <RequireAccess area="greetings"><HolidaysScreen /></RequireAccess>;
 const birthdays = <RequireAccess area="greetings"><BirthdaysScreen /></RequireAccess>;
+const messages = <RequireAccess area="greetings"><MessagesScreen /></RequireAccess>;
 const users = <UsersScreen />;
 
 /** The sections' main pages in the rail's order (app/sections.ts): what the desktop reel shows as it spins past. */
@@ -32,6 +35,7 @@ export const SECTION_PAGES: readonly ReelSection[] = [
   { path: "/groups", element: groups },
   { path: "/greetings/holidays", element: holidays },
   { path: "/greetings/birthdays", element: birthdays },
+  { path: "/greetings/messages", element: messages },
   { path: "/users", element: users },
 ];
 
@@ -55,6 +59,8 @@ export const routes: RouteObject[] = [
       { path: "greetings", element: <Navigate to="/greetings/holidays" replace /> },
       { path: "greetings/holidays", element: holidays },
       { path: "greetings/birthdays", element: birthdays },
+      { path: "greetings/messages", element: messages },
+      { path: "greetings/messages/:messageId", element: <RequireAccess area="greetings"><MessageEditorScreen /></RequireAccess> },
       { path: "users", element: users },
       { path: "import", element: <ImportScreen /> },
       { path: "*", element: <Navigate to="/" replace /> },

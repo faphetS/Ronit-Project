@@ -4,7 +4,7 @@ import { cx } from "../../lib/cx";
 import { Button } from "../../ui/Button";
 import { SidePanel } from "../../ui/SidePanel";
 import { EmptyState, ErrorState } from "../../ui/states";
-import { LeadBodySkeleton, LeadContactLinks, LeadExtras, LeadFacts, LeadHeader, LeadHeaderSkeleton, LeadGroups, LeadHistory } from "./LeadDetailParts";
+import { LeadBodySkeleton, LeadContactLinks, LeadExtras, LeadFacts, LeadHeader, LeadHeaderSkeleton, LeadGroups, LeadHistory, LeadOptOut } from "./LeadDetailParts";
 import { useLeadDetail } from "./leads-data";
 
 interface LeadSidePanelProps {
@@ -33,6 +33,7 @@ export function LeadSidePanel({ leadId, onClose, surface = "glass", className }:
         <LeadExtras lead={lead} />
         <LeadHistory lead={lead} level={3} surface={surface} />
         <LeadFacts lead={lead} surface={surface} />
+        <LeadOptOut lead={lead} surface={surface} />
         <LeadGroups lead={lead} level={3} />
       </>
     );

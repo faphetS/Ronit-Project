@@ -2,6 +2,7 @@ import { z } from "zod";
 import { ACCESS_LEVELS, PERMISSION_AREAS, ROLES } from "./dashboard.access.js";
 import { SECURITY_SWITCHES } from "./users.service.js";
 import { SETTABLE_STATUSES } from "./lead-status-mirror.js";
+import { LEAD_STATUSES as AUDIENCE_LEAD_STATUSES } from "../greetings/audience.js";
 
 // Query strings are parsed in the handlers: Express 5 makes req.query read-only.
 
@@ -122,3 +123,37 @@ export const OwnPasswordSchema = z.object({ current: PASSWORD_INPUT.min(1), next
 export const AccessSchema = z.object({ role: z.enum(ROLES), passportAccess: z.boolean() }).strict();
 
 export const PermissionChangeSchema = z.object({ role: z.enum(ROLES), area: z.enum(PERMISSION_AREAS), access: z.enum(ACCESS_LEVELS) }).strict();
+
+const Ids = (max: number) => z.array(z.string().uuid()).max(max);
+const MessageTitle = z.string().trim().min(1).max(80);
+
+/** Who a custom message goes to: any mix of all customers, groups, leads by status and people picked by hand. */
+export const AudienceSchema = z
+  .object({
+    allCustomers: z.boolean(),
+    groupIds: Ids(50),
+    leadStatuses: z.array(z.enum(AUDIENCE_LEAD_STATUSES)).max(AUDIENCE_LEAD_STATUSES.length),
+    customerIds: Ids(2000),
+    leadIds: Ids(2000),
+  })
+  .strict();
+
+/** A new custom message: its title, and people already picked (the leads board's "Send a message"). */
+export const NewMessageSchema = z.object({ title: MessageTitle, customerIds: Ids(2000).optional(), leadIds: Ids(2000).optional() }).strict();
+
+/** The editor's save. The text is at most 1,000 characters, so it stays within WhatsApp's 1,024 with the advertisement line. */
+export const MessagePatchSchema = z
+  .object({
+    title: MessageTitle.optional(),
+    message: z.string().max(1000).optional(),
+    isAd: z.boolean().optional(),
+    audience: AudienceSchema.optional(),
+    sendAt: z.string().datetime({ offset: true }).nullable().optional(),
+    removeMedia: z.literal(true).optional(),
+  })
+  .strict();
+
+export const AudienceCountSchema = z.object({ audience: AudienceSchema, message: z.string().max(1000).default("") }).strict();
+
+/** A card's "Don't send messages" switch. */
+export const OptOutSchema = z.object({ optedOut: z.boolean() }).strict();

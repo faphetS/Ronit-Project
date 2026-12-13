@@ -11,6 +11,7 @@ import { changeOwnPassword } from "../auth/staff-accounts.service.js";
 import { needsTemplates } from "../greetings/outbox.sender.js";
 import { greetingsChannelFromEnv } from "../greetings/greetings.channels.js";
 import { zernioFromEnv, type ZernioClient } from "../greetings/zernio.client.js";
+import { sendMediaFile } from "../greetings/message-media.js";
 import { copyDepsFromEnv } from "../monday-copy/monday-copy.cron.js";
 import { isAllowed } from "../whatsapp/uman-welcome.service.js";
 import { startManualCopy, type CopyDeps } from "../monday-copy/monday-copy.service.js";
@@ -33,6 +34,7 @@ import { addLeadNote, deleteLeadNote, editLeadNote } from "./lead-notes.service.
 import { setLeadStatus } from "./lead-status.service.js";
 import {
   AccessSchema,
+  AudienceCountSchema,
   BirthdaySettingsSchema,
   CampaignPatchSchema,
   CustomerListQuerySchema,
@@ -43,8 +45,11 @@ import {
   JoinGroupSchema,
   LeadStatusSchema,
   MentionsSeenSchema,
+  MessagePatchSchema,
   NewGroupSchema,
+  NewMessageSchema,
   NoteSchema,
+  OptOutSchema,
   OwnPasswordSchema,
   PassportViewSchema,
   PermissionChangeSchema,
@@ -72,7 +77,22 @@ import { getGroup, groupParticipants, listGroups } from "./groups.service.js";
 import { mondayCopyStatus } from "./imports.service.js";
 import { getLead, leadCounts, leadDays, listLeads } from "./leads.service.js";
 import { listMentions, markMentionsSeen } from "./mentions.service.js";
+import {
+  attachMedia,
+  audienceCount,
+  createMessage,
+  deleteMessage,
+  getMessage,
+  listMessages,
+  messageMedia,
+  updateMessage,
+  type MessagesDeps,
+  type MessagesViewer,
+} from "./messages.service.js";
+import { approveMessage, resendFailed, sendMessageTest, stopMessage, submitMessage } from "./messages.steps.js";
+import { setCustomerOptOut, setLeadOptOut } from "./opt-out.service.js";
 import { overviewStats, recentActivity } from "./overview.service.js";
+import { rawFile, uploadedFile } from "./upload.js";
 import {
   auditLog,
   changeAccess,
@@ -149,6 +169,8 @@ export interface DashboardOptions {
   requestsPerMinute?: number;
   /** WhatsApp for greetings: Zernio (null while it isn't connected), and whether greetings go out. Tests pass a fake. */
   whatsapp?: { zernio: () => ZernioClient | null; sending: () => boolean; isAllowed: (msisdn: string) => boolean; language: string };
+  /** Custom messages: the daily limit, where files are kept and served from, and the advertisement's sender. Tests pass their own. */
+  messages?: { dailyLimit: number; mediaDir: string; mediaPublicUrl: string | undefined; senderName: string };
 }
 
 const whatsappFromEnv: NonNullable<DashboardOptions["whatsapp"]> = {
@@ -156,6 +178,13 @@ const whatsappFromEnv: NonNullable<DashboardOptions["whatsapp"]> = {
   sending: () => env.GREETINGS_ENABLED && env.GREETINGS_CHANNEL === "zernio" && needsTemplates(greetingsChannelFromEnv()),
   isAllowed,
   language: env.ZERNIO_TEMPLATE_LANGUAGE,
+};
+
+const messagesFromEnv: NonNullable<DashboardOptions["messages"]> = {
+  dailyLimit: env.GREETINGS_DAILY_LIMIT,
+  mediaDir: env.MESSAGE_MEDIA_DIR,
+  mediaPublicUrl: env.MEDIA_PUBLIC_URL,
+  senderName: env.MESSAGES_SENDER_NAME,
 };
 
 /**
@@ -166,6 +195,7 @@ export function createDashboardRouter(resolveDeps: AuthDepsResolver, options: Da
   const copy = options.copy ?? { enabled: env.MONDAY_COPY_ENABLED, deps: copyDepsFromEnv };
   const whatsapp = options.whatsapp ?? whatsappFromEnv;
   const mirror = options.mirror ?? { enabled: env.MONDAY_COPY_ENABLED, deps: mirrorDepsFromEnv };
+  const messages = options.messages ?? messagesFromEnv;
   const router = express.Router();
   router.use(
     noStore,
@@ -188,6 +218,19 @@ export function createDashboardRouter(resolveDeps: AuthDepsResolver, options: Da
     showsCustomers: can(req, "customers", "view"),
     now: () => now(res),
   });
+  const messagesDeps = (res: Response): MessagesDeps => ({
+    db: db(res),
+    zernio: whatsapp.zernio(),
+    language: whatsapp.language,
+    isAllowed: whatsapp.isAllowed,
+    now: () => now(res),
+    ...messages,
+  });
+  const messagesViewer = (req: Request): MessagesViewer => ({
+    userId: staffOf(req).user.id,
+    showsCustomers: can(req, "customers", "view"),
+    showsLeads: can(req, "leads", "view"),
+  });
 
   // ---- Leads (copied from Monday; the status can change here too, and Monday's label follows) ----
   router.get("/leads", requireAccess("leads", "view"), async (req, res) => {
@@ -208,6 +251,12 @@ export function createDashboardRouter(resolveDeps: AuthDepsResolver, options: Da
     const deps = mirror.deps(db(res));
     const change = await setLeadStatus(db(res), deps.crmBoardId, { leadId: id, status: req.body.status, byUserId: staffOf(req).user.id }, now(res));
     if (change === "changed" && mirror.enabled) await mirrorSoon(deps, id);
+    sendData(res, await getLead(db(res), id));
+  });
+  // "Don't send messages": by number, for every kind of message.
+  router.post("/leads/:id/opt-out", requireAccess("leads", "full"), validate({ body: OptOutSchema }), async (req, res) => {
+    const id = idParam(req.params.id, "Lead");
+    await setLeadOptOut(db(res), id, { optedOut: req.body.optedOut, byUserId: staffOf(req).user.id, at: now(res) });
     sendData(res, await getLead(db(res), id));
   });
   // Notes are kept in the CRM only. Only the author or an admin edits or deletes one. A note can tag staff (mentions).
@@ -265,6 +314,11 @@ export function createDashboardRouter(resolveDeps: AuthDepsResolver, options: Da
   });
   router.post("/customers/:id/notes", requireAccess("customers", "full"), validate({ body: NoteSchema }), async (req, res) => {
     sendData(res, await addCustomerNote(db(res), viewer(req), idParam(req.params.id, "Customer"), req.body.text, now(res)), 201);
+  });
+  router.post("/customers/:id/opt-out", requireAccess("customers", "full"), validate({ body: OptOutSchema }), async (req, res) => {
+    const id = idParam(req.params.id, "Customer");
+    await setCustomerOptOut(db(res), id, { optedOut: req.body.optedOut, byUserId: staffOf(req).user.id, at: now(res) });
+    sendData(res, await getCustomer(db(res), viewer(req), id));
   });
   router.post("/customers/:id/passport-views", requireAccess("passports", "view"), validate({ body: PassportViewSchema }), async (req, res) => {
     sendData(res, await revealPassport(db(res), viewer(req), idParam(req.params.id, "Passport"), req.body.part, now(res)));
@@ -325,7 +379,12 @@ export function createDashboardRouter(resolveDeps: AuthDepsResolver, options: Da
     sendData(res, await audiences(db(res), now(res)));
   });
   router.get("/greetings/whatsapp", requireAccess("greetings", "view"), (_req, res) => {
-    const status: WhatsAppStatusDto = { connected: whatsapp.zernio() !== null, sending: whatsapp.sending() };
+    const status: WhatsAppStatusDto = {
+      connected: whatsapp.zernio() !== null,
+      sending: whatsapp.sending(),
+      dailyLimit: messages.dailyLimit,
+      filesReady: Boolean(messages.mediaPublicUrl),
+    };
     sendData(res, status);
   });
   // A greeting for the next holiday, then its text and audience, WhatsApp's review, Ronit's approval and a test.
@@ -353,6 +412,44 @@ export function createDashboardRouter(resolveDeps: AuthDepsResolver, options: Da
   router.get("/birthdays/overview", requireAccess("greetings", "view"), async (req, res) => {
     sendData(res, await birthdaysOverview(db(res), now(res), can(req, "customers", "view")));
   });
+
+  // ---- Custom messages: the office's own text, to people it picks ----
+  router.get("/messages", requireAccess("greetings", "view"), async (_req, res) => {
+    sendData(res, await listMessages(db(res)));
+  });
+  // Before /messages/:id: "audience-count" is no message.
+  router.post("/messages/audience-count", requireAccess("greetings", "view"), validate({ body: AudienceCountSchema }), async (req, res) => {
+    sendData(res, await audienceCount(db(res), req.body.audience, req.body.message));
+  });
+  router.post("/messages", requireAccess("greetings", "full"), validate({ body: NewMessageSchema }), async (req, res) => {
+    sendData(res, await createMessage(messagesDeps(res), messagesViewer(req), req.body), 201);
+  });
+  router.get("/messages/:id", requireAccess("greetings", "view"), async (req, res) => {
+    sendData(res, await getMessage(messagesDeps(res), messagesViewer(req), idParam(req.params.id, "Message")));
+  });
+  router.get("/messages/:id/media", requireAccess("greetings", "view"), async (req, res) => {
+    sendMediaFile(res, messages.mediaDir, await messageMedia(db(res), idParam(req.params.id, "Message")), "private, no-store");
+  });
+  router.post("/messages/:id", requireAccess("greetings", "full"), validate({ body: MessagePatchSchema }), async (req, res) => {
+    sendData(res, await updateMessage(messagesDeps(res), messagesViewer(req), idParam(req.params.id, "Message"), req.body));
+  });
+  router.post("/messages/:id/media", requireAccess("greetings", "full"), rawFile, async (req, res) => {
+    sendData(res, await attachMedia(messagesDeps(res), messagesViewer(req), idParam(req.params.id, "Message"), uploadedFile(req)));
+  });
+  router.post("/messages/:id/delete", requireAccess("greetings", "full"), async (req, res) => {
+    await deleteMessage(messagesDeps(res), messagesViewer(req), idParam(req.params.id, "Message"));
+    sendData(res, { deleted: true });
+  });
+  // WhatsApp's review, a test to your own WhatsApp, the approval; then stopping, or sending the failed ones again.
+  const messageStep = (path: string, step: typeof submitMessage) =>
+    router.post(`/messages/:id/${path}`, requireAccess("greetings", "full"), async (req, res) => {
+      sendData(res, await step(messagesDeps(res), messagesViewer(req), idParam(req.params.id, "Message")));
+    });
+  messageStep("submit", submitMessage);
+  messageStep("test", sendMessageTest);
+  messageStep("approve", approveMessage);
+  messageStep("stop", stopMessage);
+  messageStep("resend-failed", resendFailed);
 
   // ---- Users and access ----
   // Everyone reads the team (for "who did it" lines), the permission table and the switches.

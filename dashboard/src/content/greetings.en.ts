@@ -10,6 +10,7 @@ export const greetingsCopy: Widen<typeof he> = {
     label: "Greeting type",
     holidays: "Holidays",
     birthdays: "Birthdays",
+    messages: "Messages",
   },
 
   campaignStatus: {
@@ -68,6 +69,7 @@ export const greetingsCopy: Widen<typeof he> = {
         "ends-with-placeholder": "WhatsApp doesn't approve a greeting that ends with a field. End with a word or a sign, like \"!\".",
         "placeholder-not-allowed": "A field that doesn't fit this greeting: the trip's name only goes in a greeting to one trip.",
         "holiday-passed": "The holiday has passed.",
+        "holiday-day-over": "It's too late to send this greeting: no more messages go out before its day ends, so it wouldn't reach anyone.",
       },
     },
 
@@ -147,6 +149,8 @@ export const greetingsCopy: Widen<typeof he> = {
       testNotAllowed: "Your number isn't open for WhatsApp sends on the system yet.",
       testTooSoon: "A test just went out. You can send another in half a minute.",
       testLimit: "Ten tests went out today. You can send more tomorrow.",
+      overDailyLimit: (limit) =>
+        `WhatsApp lets this number reach ${limit} numbers a day, and this greeting goes to more people. Anyone it hasn't reached by the end of its day won't get it later.`,
     },
 
     last: {

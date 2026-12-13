@@ -1,6 +1,7 @@
 import { env } from "../../config/env.js";
 import type { Queryable } from "../../config/pg.js";
 import { NotFoundError } from "../../lib/errors.js";
+import { isOptedOut } from "../greetings/opt-outs.js";
 import type { LeadSource, LeadStatus, Service } from "../monday-copy/monday-copy.mapping.js";
 import { localPhone, phoneSearchDigits } from "./dashboard.format.js";
 import type { NoteCategory } from "./lead-notes.service.js";
@@ -56,6 +57,8 @@ export interface LeadDto {
   tagged: string[];
   /** The active groups this lead's customer is in. Only getLead fills it; lists leave it out. */
   groups?: Array<{ id: string; name: string; type: string }>;
+  /** The number is on the opt-out list: no messages or greetings go to it. Only getLead fills it. */
+  messagesOptOut?: boolean;
   /** Newest first. Empty in lists; filled by getLead. */
   history: LeadEventDto[];
 }
@@ -281,5 +284,6 @@ export async function getLead(db: Queryable, id: string): Promise<LeadDto> {
       )
     : { rows: [] };
   lead.groups = groups.rows;
+  lead.messagesOptOut = await isOptedOut(db, rows[0].phone);
   return lead;
 }

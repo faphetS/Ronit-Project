@@ -17,6 +17,10 @@ interface ChatPreviewProps {
   time?: string;
   /** The business name and logo above the bubble. Off on phones. */
   showSender?: boolean;
+  /** Inside the bubble, above the text: a message's picture, video or file. */
+  header?: ReactNode;
+  /** Small and muted under the text: an advertisement's sender and how to opt out. */
+  footer?: string;
   className?: string;
 }
 
@@ -51,7 +55,7 @@ function fillTokens(text: string, values: Record<string, string>, highlightValue
 }
 
 /** A WhatsApp-style preview: the message in a white bubble on the chat background, tokens filled in for one person. */
-export function ChatPreview({ text, values = {}, highlightValues = false, time, showSender = true, className }: ChatPreviewProps) {
+export function ChatPreview({ text, values = {}, highlightValues = false, time, showSender = true, header, footer, className }: ChatPreviewProps) {
   const { common, uiCopy } = useCopy();
   return (
     <div className={cx("flex flex-col gap-2.5 rounded-inner bg-line p-4", className)}>
@@ -66,10 +70,20 @@ export function ChatPreview({ text, values = {}, highlightValues = false, time, 
           </div>
         </div>
       ) : null}
-      <p className="max-w-[92%] self-start rounded-[18px] rounded-ss-[6px] bg-paper px-3.5 pt-3 pb-2 text-[14.5px] leading-[1.6] whitespace-pre-line text-ink shadow-button">
-        {fillTokens(text, values, highlightValues)}
-        {time ? <span className="mt-0.5 block text-end text-[11.5px] text-mute">{time}</span> : null}
-      </p>
+      <div
+        className={cx(
+          "max-w-[92%] self-start overflow-hidden rounded-[18px] rounded-ss-[6px] bg-paper text-ink shadow-button",
+          // A bubble with a file is as wide as WhatsApp draws it.
+          header ? "w-[92%]" : undefined,
+        )}
+      >
+        {header ? <div className="p-1 pb-0">{header}</div> : null}
+        <p className="px-3.5 pt-3 pb-2 text-[14.5px] leading-[1.6] whitespace-pre-line">
+          {fillTokens(text, values, highlightValues)}
+          {footer ? <span className="mt-1 block text-[12.5px] text-mute">{footer}</span> : null}
+          {time ? <span className="mt-0.5 block text-end text-[11.5px] text-mute">{time}</span> : null}
+        </p>
+      </div>
     </div>
   );
 }

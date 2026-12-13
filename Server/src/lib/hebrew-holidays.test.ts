@@ -26,14 +26,19 @@ describe("upcomingHolidays", () => {
 
 describe("holidaySendAt", () => {
   it("sends at noon on the eve, Israel time", () => {
-    // Friday 2026-12-04, winter (UTC+2).
-    expect(holidaySendAt("2026-12-04").toISOString()).toBe("2026-12-04T10:00:00.000Z");
-    // Thursday 2027-06-10, summer (UTC+3).
-    expect(holidaySendAt("2027-06-10").toISOString()).toBe("2027-06-10T09:00:00.000Z");
+    // Monday 2027-03-22, Purim's eve, winter (UTC+2).
+    expect(holidaySendAt("2027-03-22").toISOString()).toBe("2027-03-22T10:00:00.000Z");
+  });
+
+  it("sends at 10:00 on a day that goes quiet at 13:00: a Friday, or the eve of a holiday when work stops", () => {
+    // Friday 2026-12-04, Hanukkah's eve, winter (UTC+2).
+    expect(holidaySendAt("2026-12-04").toISOString()).toBe("2026-12-04T08:00:00.000Z");
+    // Thursday 2027-06-10, Shavuot's eve, summer (UTC+3).
+    expect(holidaySendAt("2027-06-10").toISOString()).toBe("2027-06-10T07:00:00.000Z");
   });
 
   it("sends on Friday when the eve is Shabbat", () => {
     // Saturday 2027-10-16.
-    expect(holidaySendAt("2027-10-16").toISOString()).toBe("2027-10-15T09:00:00.000Z");
+    expect(holidaySendAt("2027-10-16").toISOString()).toBe("2027-10-15T07:00:00.000Z");
   });
 });

@@ -1,7 +1,8 @@
 import { keepPreviousData, useMutation, useQueries, useQuery, useQueryClient, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import { now } from "../lib/clock";
 import { settleEach } from "../lib/settle";
-import { accessFor, atLeast, estimateSendMinutes } from "./rules";
+import { MESSAGE_TOKENS } from "./messages";
+import { accessFor, atLeast, estimateSendMinutes, normalizeAudience } from "./rules";
 import type {
   AccessInput,
   BirthdaySettingsPatch,
@@ -10,6 +11,8 @@ import type {
   GroupInput,
   InviteInput,
   LeadFilters,
+  MessagePatch,
+  NewMessageInput,
   PassportPart,
   PermissionChange,
   ProfilePatch,
@@ -20,11 +23,14 @@ import { useServices } from "./services-context";
 import type {
   AudienceOption,
   BirthdaySettings,
+  CustomMessageSummary,
   Customer,
   HolidayCampaign,
   Lead,
   LeadStatus,
   MentionFeed,
+  MessageAudience,
+  MessageStatus,
   MondayCopy,
   NoteCategory,
   PermissionArea,
@@ -59,6 +65,10 @@ export const queryKeys = {
   whatsapp: ["greetings", "whatsapp"] as const,
   campaignHistory: ["greetings", "history"] as const,
   audiences: ["greetings", "audiences"] as const,
+  messages: ["messages", "list"] as const,
+  message: (id: string) => ["messages", "detail", id] as const,
+  /** Who a message would go to: by the audience as the server keeps it, and whether the text greets by first name. */
+  audienceCount: (audience: MessageAudience, needsFirstName: boolean) => ["messages", "count", audience, needsFirstName] as const,
   birthdaySettings: ["birthdays", "settings"] as const,
   birthdays: ["birthdays", "overview"] as const,
   users: ["users", "list"] as const,
@@ -464,9 +474,10 @@ export function useLogPassportView() {
 
 // ---- Groups ----
 
-export function useGroups() {
+/** The trips and groups. `enabled: false` for a role that can't list them: the API would refuse it. */
+export function useGroups({ enabled = true }: { enabled?: boolean } = {}) {
   const { groups } = useServices();
-  return useQuery({ queryKey: queryKeys.groups, queryFn: () => groups.list() });
+  return useQuery({ queryKey: queryKeys.groups, queryFn: () => groups.list(), enabled });
 }
 
 export function useGroup(id: string) {
@@ -671,6 +682,155 @@ export function useSendCampaignTest() {
     mutationFn: (id: string) => greetings.sendTest(id),
     onSettled: async () => {
       await client.invalidateQueries({ queryKey: ["greetings"] });
+    },
+  });
+}
+
+// ---- Custom messages ----
+
+/** While a message is in review, scheduled or going out, it changes on the server: ask again every 10 seconds. */
+const MESSAGE_POLL_MS = 10_000;
+const MOVING: ReadonlySet<MessageStatus> = new Set<MessageStatus>(["in-review", "scheduled", "sending"]);
+
+/** Every custom message, newest first. Only for people who may see greetings; followed while any of them moves. */
+export function useMessages() {
+  const { messages } = useServices();
+  const enabled = useCan("greetings", "view");
+  return useQuery({
+    queryKey: queryKeys.messages,
+    queryFn: () => messages.list(),
+    enabled,
+    refetchInterval: (query) => (query.state.data?.some((message) => MOVING.has(message.status)) ? MESSAGE_POLL_MS : false),
+  });
+}
+
+/** One message, as its editor opens it; followed while it moves. Its route already needs Greetings access. */
+export function useMessage(id: string) {
+  const { messages } = useServices();
+  return useQuery({
+    queryKey: queryKeys.message(id),
+    queryFn: () => messages.get(id),
+    refetchInterval: (query) => (query.state.data && MOVING.has(query.state.data.status) ? MESSAGE_POLL_MS : false),
+  });
+}
+
+/**
+ * Who a message with this audience would go to now, and why the others won't. Of the text, only whether it greets by
+ * first name changes the count, so that is all the key holds. The last count stays on screen while the next loads.
+ */
+export function useAudienceCount(audience: MessageAudience, needsFirstName: boolean, enabled: boolean) {
+  const { messages } = useServices();
+  const allowed = useCan("greetings", "view");
+  const normalized = normalizeAudience(audience);
+  return useQuery({
+    queryKey: queryKeys.audienceCount(normalized, needsFirstName),
+    queryFn: () => messages.count(normalized, needsFirstName ? MESSAGE_TOKENS.firstName : ""),
+    enabled: enabled && allowed,
+    placeholderData: keepPreviousData,
+  });
+}
+
+/** After a message changed: the list, the customers' histories and the security log follow. */
+const messageQueries = async (client: QueryClient) => {
+  await client.invalidateQueries({ queryKey: queryKeys.messages });
+  await client.invalidateQueries({ queryKey: ["customers", "messages"] });
+  await client.invalidateQueries({ queryKey: queryKeys.audit });
+};
+
+/** Opens a new draft; the screen then goes to its editor, which finds it in the cache. */
+export function useCreateMessage() {
+  const { messages } = useServices();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: NewMessageInput) => messages.create(input),
+    onSuccess: (message) => client.setQueryData(queryKeys.message(message.id), message),
+    onSettled: () => messageQueries(client),
+  });
+}
+
+/** Saves the editor's changes; the editor shows the message as the server saved it. */
+export function useUpdateMessage() {
+  const { messages } = useServices();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, patch }: { id: string; patch: MessagePatch }) => messages.update(id, patch),
+    onSuccess: (message) => client.setQueryData(queryKeys.message(message.id), message),
+    onSettled: () => messageQueries(client),
+  });
+}
+
+/** Attaches the message's one file, in place of any before it. */
+export function useAttachMessageFile() {
+  const { messages } = useServices();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, file }: { id: string; file: File }) => messages.attach(id, file),
+    onSuccess: (message) => client.setQueryData(queryKeys.message(message.id), message),
+    onSettled: () => messageQueries(client),
+  });
+}
+
+/**
+ * Deletes a message that isn't approved: it leaves the list at once and comes back if the call fails. Its own query
+ * stays: the editor that deleted it moves to the list on success, and a refetch before that would only find it gone.
+ */
+export function useDeleteMessage() {
+  const { messages } = useServices();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => messages.remove(id),
+    onMutate: (id) => changeCached<CustomMessageSummary[]>(client, queryKeys.messages, (list) => list.filter((message) => message.id !== id)),
+    onError: (_error, _id, snapshot) => rollBack(client, snapshot),
+    onSettled: () => messageQueries(client),
+  });
+}
+
+/** The send card's steps, named as the service names them. */
+export type MessageAction = "submit" | "sendTest" | "approve" | "stop" | "resendFailed";
+
+/** One of the send card's steps; the editor shows the message as it came back. */
+export function useMessageAction(action: MessageAction) {
+  const { messages } = useServices();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => messages[action](id),
+    onSuccess: (message) => client.setQueryData(queryKeys.message(message.id), message),
+    onSettled: () => messageQueries(client),
+  });
+}
+
+/** Turns messages to a lead's number off or on. The switch moves at once and moves back if the call fails. */
+export function useSetLeadOptOut() {
+  const { leads } = useServices();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, optedOut }: { id: string; optedOut: boolean }) => leads.setOptOut(id, optedOut),
+    onMutate: ({ id, optedOut }) => changeCached<Lead>(client, queryKeys.lead(id), (lead) => ({ ...lead, messagesOptOut: optedOut })),
+    onError: (_error, _variables, snapshot) => rollBack(client, snapshot),
+    onSuccess: (lead) => client.setQueryData(queryKeys.lead(lead.id), lead),
+    onSettled: async () => {
+      // The opt-out belongs to the number: a customer card with the same number, and every count, follow.
+      await client.invalidateQueries({ queryKey: queryKeys.audit });
+      await client.invalidateQueries({ queryKey: ["messages", "count"] });
+      await client.invalidateQueries({ queryKey: ["customers", "detail"] });
+    },
+  });
+}
+
+/** Turns messages to a customer's number off or on, the same way. Her greetings due follow it in her history. */
+export function useSetCustomerOptOut() {
+  const { customers } = useServices();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, optedOut }: { id: string; optedOut: boolean }) => customers.setOptOut(id, optedOut),
+    onMutate: ({ id, optedOut }) => changeCached<Customer>(client, queryKeys.customer(id), (customer) => ({ ...customer, messagesOptOut: optedOut })),
+    onError: (_error, _variables, snapshot) => rollBack(client, snapshot),
+    onSuccess: (customer) => client.setQueryData(queryKeys.customer(customer.id), customer),
+    onSettled: async (_data, _error, { id }) => {
+      await client.invalidateQueries({ queryKey: queryKeys.customerMessages(id) });
+      await client.invalidateQueries({ queryKey: queryKeys.audit });
+      await client.invalidateQueries({ queryKey: ["messages", "count"] });
+      await client.invalidateQueries({ queryKey: ["leads", "detail"] });
     },
   });
 }

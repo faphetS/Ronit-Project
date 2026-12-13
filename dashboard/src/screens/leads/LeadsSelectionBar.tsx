@@ -1,8 +1,9 @@
 import { motion } from "motion/react";
 import { useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { useNavigate } from "react-router";
 import { useCopy } from "../../content/locale";
-import { useAddNoteToLeads, useUsers } from "../../data/queries";
+import { useAddNoteToLeads, useCan, useCreateMessage, useUsers } from "../../data/queries";
 import type { Lead, NoteCategory } from "../../data/types";
 import { cx } from "../../lib/cx";
 import { PRESS_SCALE, springs } from "../../motion/springs";
@@ -11,6 +12,7 @@ import { Icon } from "../../ui/Icon";
 import type { IconName } from "../../ui/icons";
 import { Sheet } from "../../ui/Sheet";
 import { useToast } from "../../ui/toast-context";
+import { errorText } from "../greetings/messages-model";
 import { NoteKindPicker } from "./LeadNotes";
 import { STATUS_CHOICES, type DropTarget } from "./leads-model";
 import { MentionTextArea } from "./MentionTextArea";
@@ -32,12 +34,17 @@ const ON_DARK =
 
 /**
  * While picking cards on the board: a dark bar low on the screen with how many are picked, a menu that moves them all
- * to one column, a button that writes one note tagging someone on all of them, and "סיום". It's drawn on the page's
+ * to one column, a button that writes one note tagging someone on all of them, one that opens a message to them all,
+ * and "סיום". It's drawn on the page's
  * body, like the dragged card, so the screens' transforms don't carry it off.
  */
 export function LeadsSelectionBar({ leads, onKeep, onDone }: LeadsSelectionBarProps) {
-  const { leadsCopy: copy } = useCopy();
+  const { leadsCopy: copy, messagesCopy } = useCopy();
   const moveLeads = useMoveLeads();
+  const navigate = useNavigate();
+  const toast = useToast();
+  const canMessage = useCan("greetings", "full");
+  const create = useCreateMessage();
   const [moving, setMoving] = useState(false);
   const [tagging, setTagging] = useState(false);
   const count = leads.length;
@@ -50,6 +57,18 @@ export function LeadsSelectionBar({ leads, onKeep, onDone }: LeadsSelectionBarPr
       setMoving(false);
     }
   };
+  // A new message to the picked leads: picking stops and the editor opens on it.
+  const startMessage = () =>
+    create.mutate(
+      { title: messagesCopy.leadsTitle(count), leadIds: leads.map((lead) => lead.id) },
+      {
+        onSuccess: (made) => {
+          onDone();
+          void navigate(`/greetings/messages/${encodeURIComponent(made.id)}`);
+        },
+        onError: (error) => toast.show({ message: errorText(messagesCopy.errors, error, messagesCopy.createFailed), tone: "warning" }),
+      },
+    );
   return createPortal(
     <motion.section
       aria-label={copy.select.bar}
@@ -66,6 +85,11 @@ export function LeadsSelectionBar({ leads, onKeep, onDone }: LeadsSelectionBarPr
       <BarButton icon="at" disabled={count === 0} onClick={() => setTagging(true)}>
         {copy.select.tag}
       </BarButton>
+      {canMessage ? (
+        <BarButton icon="chat" disabled={count === 0 || create.isPending} onClick={startMessage}>
+          {copy.select.message}
+        </BarButton>
+      ) : null}
       <BarButton onClick={onDone} quiet>
         {copy.select.done}
       </BarButton>

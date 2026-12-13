@@ -43,6 +43,8 @@ export const ICONS = {
   alert: [{ cx: 12, cy: 12, r: 8.5 }, "M12 7.5v5.5M12 16.2v.3"],
   user: [{ cx: 12, cy: 8, r: 3.75 }, "M4.5 20a7.5 7.5 0 0 1 15 0"],
   globe: [{ cx: 12, cy: 12, r: 8.5 }, "M3.5 12h17M12 3.5c2.3 2.4 3.5 5.2 3.5 8.5s-1.2 6.1-3.5 8.5c-2.3-2.4-3.5-5.2-3.5-8.5s1.2-6.1 3.5-8.5z"],
+  attach: ["M20.5 11.5l-8.2 8.2a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8"],
+  trash: ["M4 7h16", "M9.5 7V4.5h5V7", "M6 7l1 13h10l1-13", "M10 11v6M14 11v6"],
 } as const satisfies Record<string, readonly IconShape[]>;
 
 export type IconName = keyof typeof ICONS;

@@ -230,6 +230,12 @@ export type AuditEntryDto = AuditBase &
     | { action: "greeting-edit" | "greeting-approve"; campaignId: string; holiday: string }
     /** A test greeting, and the number it went to. */
     | { action: "greeting-test"; campaignId: string; holiday: string; to: string }
+    /** A custom message, by its title: also once it's deleted, when campaignId is null. */
+    | { action: "message-edit" | "message-approve" | "message-stop" | "message-resend" | "message-delete"; campaignId: string | null; title: string }
+    /** A test of a custom message, and the number it went to. */
+    | { action: "message-test"; campaignId: string | null; title: string; to: string }
+    /** A card's "Don't send messages" switch, turned on (optedOut) or off. */
+    | { action: "message-opt-out"; name: string; optedOut: boolean; customerId: string | null; leadId: string | null }
     /** Someone set their WhatsApp number for tests ("" when they cleared it). */
     | { action: "staff-phone-changed"; userId: string; userName: string; phone: string }
     | { action: "security-change"; setting: SecuritySwitch; enabled: boolean }
@@ -252,6 +258,13 @@ const LOGGED = [
   "greeting-edit",
   "greeting-approve",
   "greeting-test",
+  "message-edit",
+  "message-approve",
+  "message-test",
+  "message-stop",
+  "message-resend",
+  "message-delete",
+  "message-opt-out",
   "staff-phone-changed",
   "security-change",
   "new-device-sign-in",
@@ -280,10 +293,11 @@ export async function auditLog(db: Queryable): Promise<AuditEntryDto[]> {
     details: Record<string, unknown>;
     customer_name: string | null;
     holiday: string | null;
+    title: string | null;
     target_name: string | null;
   }>(
     `SELECT a.id, a.at, a.by_user_id, a.action, a.customer_id, a.campaign_id, a.details,
-       c.first_name || ' ' || c.last_name AS customer_name, camp.holiday, target.name AS target_name
+       c.first_name || ' ' || c.last_name AS customer_name, camp.holiday, camp.title, target.name AS target_name
      FROM audit_log a
      LEFT JOIN customers c ON c.id = a.customer_id
      LEFT JOIN campaigns camp ON camp.id = a.campaign_id
@@ -308,6 +322,22 @@ export async function auditLog(db: Queryable): Promise<AuditEntryDto[]> {
         return row.campaign_id
           ? [{ ...base, action: "greeting-test", campaignId: row.campaign_id, holiday: row.holiday ?? "", to: String(detail("to") ?? "") }]
           : [];
+      case "message-edit":
+      case "message-approve":
+      case "message-stop":
+      case "message-resend":
+      case "message-delete":
+        return [{ ...base, action: row.action, campaignId: row.campaign_id, title: row.title ?? String(detail("title") ?? "") }];
+      case "message-test":
+        return [
+          { ...base, action: "message-test", campaignId: row.campaign_id, title: row.title ?? String(detail("title") ?? ""), to: String(detail("to") ?? "") },
+        ];
+      case "message-opt-out": {
+        const id = (key: string) => (typeof detail(key) === "string" ? String(detail(key)) : null);
+        return [
+          { ...base, action: "message-opt-out", name: String(detail("name") ?? ""), optedOut: detail("optedOut") === true, customerId: id("customerId"), leadId: id("leadId") },
+        ];
+      }
       case "staff-phone-changed":
         return [{ ...base, action: "staff-phone-changed", userId: String(detail("userId") ?? ""), userName: row.target_name ?? "", phone: String(detail("phone") ?? "") }];
       case "security-change":

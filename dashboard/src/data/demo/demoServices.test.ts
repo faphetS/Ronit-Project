@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { EMPTY_AUDIENCE } from "../rules";
+import type { MessageAudience } from "../types";
 import { createDemoServices } from "./demoServices";
 
 const ME = { id: "demo-user", name: "חשבון הדגמה", initial: "ח", role: "admin" as const, passportAccess: true, demo: true };
@@ -143,7 +145,7 @@ describe("the demo's sample data", () => {
     const current = await demo.greetings.current();
     expect(current).toMatchObject({ status: "draft", stage: "write" });
     if (!current) return;
-    expect(await demo.greetings.whatsapp()).toEqual({ connected: true, sending: true });
+    expect(await demo.greetings.whatsapp()).toEqual({ connected: true, sending: true, dailyLimit: 250, filesReady: true });
     const audiences = await demo.greetings.audiences();
     await demo.greetings.update(current.id, { message: "חג שמח {שם פרטי}!", audienceId: audiences[1].id });
     expect(await demo.greetings.submit(current.id)).toMatchObject({ status: "awaiting-approval", stage: "approve", template: { status: "APPROVED" } });
@@ -189,6 +191,31 @@ describe("the demo's sample data", () => {
     for (const action of ["passport-view", "staff-access-changed", "username-changed", "password-set", "staff-invited", "staff-removed", "permission-change", "security-change", "staff-phone-changed"]) {
       expect(actions).toContain(action);
     }
+  });
+
+  it("keeps a number's opt-out on its cards, leaves it out of messages, and logs each change", async () => {
+    const demo = createDemoServices(ME);
+    const [lead] = await demo.leads.list();
+    const toLead: MessageAudience = { ...EMPTY_AUDIENCE, leadIds: [lead.id] };
+    expect((await demo.messages.count(toLead, "שלום")).recipients).toBe(1);
+    expect(await demo.leads.setOptOut(lead.id, true)).toMatchObject({ id: lead.id, messagesOptOut: true });
+    expect(await demo.messages.count(toLead, "שלום")).toMatchObject({ recipients: 0, leftOut: { optedOut: 1 } });
+    expect((await demo.leads.get(lead.id)).messagesOptOut).toBe(true);
+
+    const [customer] = (await demo.customers.list()).items;
+    expect(await demo.customers.setOptOut(customer.id, true)).toMatchObject({ id: customer.id, messagesOptOut: true });
+    expect((await demo.customers.get(customer.id)).messagesOptOut).toBe(true);
+    expect((await demo.customers.setOptOut(customer.id, false)).messagesOptOut).toBe(false);
+    const changes = (await demo.users.audit()).flatMap((entry) => (entry.action === "message-opt-out" ? [entry.optedOut] : []));
+    expect(changes).toEqual([false, true, true]);
+  });
+
+  it("gives the Messages tab its samples, and lists a sent one in a customer's history", async () => {
+    const demo = createDemoServices(ME);
+    expect((await demo.messages.list()).map((message) => message.status)).toEqual(["draft", "awaiting-approval", "sending", "completed"]);
+    const [customer] = (await demo.customers.list()).items;
+    const custom = (await demo.customers.messages(customer.id)).filter((message) => message.kind === "custom");
+    expect(custom.map((message) => message.title)).toContain("מקומות אחרונים לאומן בחנוכה");
   });
 
   it("runs a copy from Monday", async () => {

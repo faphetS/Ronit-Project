@@ -111,9 +111,10 @@ app.use(
     message: { status: "error", code: "RATE_LIMITED", message: "Too many requests" },
     // The dashboard API reaches us through Vercel, so every user shares Vercel's address; it limits
     // per signed-in session instead (domains/dashboard/dashboard.routes.ts). Zernio's webhook sends
-    // a receipt per greeting, in bursts while a holiday greeting goes out; it has its own, higher
-    // limit (domains/greetings/zernio.webhook.ts).
-    skip: (req) => req.path.startsWith("/dashboard/") || req.path === "/zernio/webhook",
+    // a receipt per greeting, in bursts while a holiday greeting goes out, and WhatsApp fetches a
+    // custom message's file for each send; both have their own, higher limits
+    // (domains/greetings/zernio.webhook.ts, domains/greetings/message-media.ts).
+    skip: (req) => req.path.startsWith("/dashboard/") || req.path === "/zernio/webhook" || req.path.startsWith("/media/"),
   }),
 );
 

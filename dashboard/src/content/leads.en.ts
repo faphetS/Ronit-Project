@@ -118,6 +118,7 @@ export const leadsCopy: Widen<typeof he> = {
     count: (count) => (count === 0 ? "Pick leads on the board" : count === 1 ? "1 lead selected" : `${count} leads selected`),
     move: "Move to column",
     tag: "Tag a teammate",
+    message: "Send a message",
     done: "Done",
     moved: (count, column) => (count === 1 ? `Moved 1 lead to ${column}` : `Moved ${count} leads to ${column}`),
     movedSome: (done, total) => `Moved ${done} of ${total} leads. Try the rest again`,

@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { logger } from "../../config/logger.js";
 import type { Queryable } from "../../config/pg.js";
 import { MESSAGE_TOKENS, type MessageToken } from "./greetings.tokens.js";
+import type { MediaKind } from "./message-media.js";
 import { isTemplateStatus, type TemplateStatus, type ZernioClient } from "./zernio.client.js";
 
 /**
@@ -13,7 +14,7 @@ import { isTemplateStatus, type TemplateStatus, type ZernioClient } from "./zern
 /** Meta's limit for a template's body. */
 export const TEMPLATE_BODY_LIMIT = 1024;
 
-export type TemplatePurpose = "holiday" | "birthday";
+export type TemplatePurpose = "holiday" | "birthday" | "custom";
 
 const TOKEN_KEYS = Object.keys(MESSAGE_TOKENS) as MessageToken[];
 const TOKEN_PATTERN = new RegExp(TOKEN_KEYS.map((key) => MESSAGE_TOKENS[key].replace(/[{}]/g, "\\$&")).join("|"), "g");
@@ -72,9 +73,13 @@ export interface TemplateRow {
   tokens: MessageToken[];
   status: TemplateStatus;
   reason: string | null;
+  /** A custom message's file above the text, and an advertisement's footer. */
+  header_kind: MediaKind | null;
+  header_media_id: string | null;
+  footer: string | null;
 }
 
-export const TEMPLATE_COLUMNS = "name, language, purpose, source_text, body, tokens, status, reason";
+export const TEMPLATE_COLUMNS = "name, language, purpose, source_text, body, tokens, status, reason, header_kind, header_media_id, footer";
 
 export interface TemplateDeps {
   db: Queryable;
@@ -84,22 +89,50 @@ export interface TemplateDeps {
 }
 
 /**
- * Sends a greeting's text to Meta for review and records it. `nameBase` starts the name
- * ("hanukkah_5787"); a random ending keeps every version apart, since Meta never reuses a name.
+ * Sends a text to Meta for review and records it. `nameBase` starts the name ("hanukkah_5787");
+ * a random ending keeps every version apart, since Meta never reuses a name. A custom message can
+ * carry its file (`header`, with a public link for Meta's reviewers) and an advertisement's footer.
  */
 export async function submitTemplate(
   deps: TemplateDeps,
-  input: { purpose: TemplatePurpose; sourceText: string; nameBase: string; createdBy: string | null },
+  input: {
+    purpose: TemplatePurpose;
+    sourceText: string;
+    nameBase: string;
+    createdBy: string | null;
+    header?: { kind: MediaKind; mediaId: string; sampleLink: string };
+    footer?: string;
+  },
 ): Promise<TemplateRow> {
   const { body, tokens } = toTemplate(input.sourceText);
   const name = `${input.nameBase.toLowerCase().replace(/[^a-z0-9_]/g, "_")}_${randomBytes(3).toString("hex")}`;
-  const { status } = await deps.zernio.createTemplate({ name, language: deps.language, body, examples: tokens.map((token) => TEMPLATE_EXAMPLES[token]) });
+  const { status } = await deps.zernio.createTemplate({
+    name,
+    language: deps.language,
+    body,
+    examples: tokens.map((token) => TEMPLATE_EXAMPLES[token]),
+    ...(input.header ? { header: { kind: input.header.kind, sampleLink: input.header.sampleLink } } : {}),
+    ...(input.footer ? { footer: input.footer } : {}),
+  });
   const now = deps.now();
   const { rows } = await deps.db.query<TemplateRow>(
-    `INSERT INTO whatsapp_templates (name, language, purpose, source_text, body, tokens, status, created_by, created_at, status_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
+    `INSERT INTO whatsapp_templates (name, language, purpose, source_text, body, tokens, status, header_kind, header_media_id, footer, created_by, created_at, status_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)
      RETURNING ${TEMPLATE_COLUMNS}`,
-    [name, deps.language, input.purpose, input.sourceText.trim(), body, tokens, status, input.createdBy, now],
+    [
+      name,
+      deps.language,
+      input.purpose,
+      input.sourceText.trim(),
+      body,
+      tokens,
+      status,
+      input.header?.kind ?? null,
+      input.header?.mediaId ?? null,
+      input.footer ?? null,
+      input.createdBy,
+      now,
+    ],
   );
   return rows[0];
 }

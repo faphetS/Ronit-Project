@@ -45,6 +45,20 @@ beforeEach(async () => {
 });
 
 describe("queueBirthdayGreetings", () => {
+  it("skips a landline card", async () => {
+    await customerBornOn("1990-11-02", { phone: "02-1234567" });
+    expect(await queueBirthdayGreetings(db, MONDAY_8AM)).toBe(0);
+  });
+
+  it("skips numbers on the opt-out list, and writes the number as digits with the country code", async () => {
+    await customerBornOn("1990-11-02", { phone: "050-111-1111" });
+    await customerBornOn("1990-11-02", { phone: "972502222222" });
+    await db.query("INSERT INTO message_opt_outs (phone, reason) VALUES ('972502222222', 'replied-stop')");
+
+    expect(await queueBirthdayGreetings(db, MONDAY_8AM)).toBe(1);
+    expect((await queuedMessages())[0]!.to_phone).toBe("972501111111");
+  });
+
   it("queues today's birthday at the send time, with the name and the age", async () => {
     const id = await customerBornOn("1990-11-02");
 

@@ -458,6 +458,16 @@ const envSchema = z.object({
   // Sends per minute at most, and the pause between them (anti-ban pacing).
   GREETINGS_MAX_PER_RUN: z.coerce.number().int().min(1).default(10),
   GREETINGS_PACING_MS: z.coerce.number().int().min(0).default(3000),
+  // Meta's limit on how many different numbers the sending number starts chats with in any 24 hours,
+  // shared by every kind of message. Raise it when Meta raises the number's limit.
+  GREETINGS_DAILY_LIMIT: z.coerce.number().int().min(1).default(250),
+  // Custom messages' files (pictures, videos, PDFs), one per message, apart from the sealed passport files.
+  MESSAGE_MEDIA_DIR: z.string().default("/data/message-media"),
+  // Where WhatsApp fetches those files: this server's /api/media as the internet reaches it
+  // (https://srv2142532.hstgr.cloud/api/media). Unset: files can't be attached.
+  MEDIA_PUBLIC_URL: z.preprocess((v) => (v === "" ? undefined : v), z.string().url().optional()),
+  // The sender's name in an advertisement's footer: "<name>. להסרה השיבו הסר" (WhatsApp allows 60 characters).
+  MESSAGES_SENDER_NAME: z.string().trim().min(1).max(40).default("רונית ברש"),
 
   // --- Zernio (zernio.com): WhatsApp's own API, for holiday and birthday greetings ---
   // The API key (Zernio dashboard → API keys) and the id of the connected WhatsApp account

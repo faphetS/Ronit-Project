@@ -10,6 +10,7 @@ export const nav = {
     groups: "קבוצות וטיסות",
     holidays: "ברכות לחגים",
     birthdays: "ימי הולדת",
+    messages: "הודעות",
   } satisfies Record<DesktopNavKey, string>,
   tabs: {
     home: "בית",

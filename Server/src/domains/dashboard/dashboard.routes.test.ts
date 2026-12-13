@@ -1127,12 +1127,12 @@ describe("greetings on WhatsApp", () => {
   it("writes the next holiday's greeting, has WhatsApp review it, tests it, and sends it on the eve", async () => {
     const server = wa();
     const draft = (await post(ronit, "/greetings", {}, server).expect(201)).body.data;
-    // Hanukkah 5787 starts on Friday 4 December: noon, before Shabbat.
+    // Hanukkah 5787 starts on Friday 4 December: 10:00, since messages stop at 13:00 before Shabbat.
     expect(draft).toMatchObject({
       holiday: "hanukkah",
       hebrewYear: 5787,
       eve: "2026-12-04",
-      sendAt: "2026-12-04T10:00:00.000Z",
+      sendAt: "2026-12-04T08:00:00.000Z",
       status: "draft",
       stage: "write",
       message: "",
@@ -1178,11 +1178,11 @@ describe("greetings on WhatsApp", () => {
     expect((await post(ronit, at("/approve"), {}, server).expect(200)).body.data).toMatchObject({ status: "scheduled", stage: "track", approvedByUserId: ronit.id });
 
     // On the eve it goes out as the approved template, and the receipts come back.
-    clock = new Date("2026-12-04T10:00:00Z");
-    await runGreetingsTick({ db, channel: zernioChannel(zernio), isAllowed: () => true, maxPerRun: 10, pacingMs: 0, now: () => clock, sleep: async () => {} });
+    clock = new Date("2026-12-04T08:00:00Z");
+    await runGreetingsTick({ db, channel: zernioChannel(zernio), isAllowed: () => true, maxPerRun: 10, pacingMs: 0, now: () => clock, sleep: async () => {}, quiet: () => false, dailyLimit: 250, mediaLink: () => null });
     expect(zernio.sent.at(-1)).toEqual({ to: "972501112233", name: template.name, language: "he", params: ["שירה", "טיסה טו באב 26"] });
     await deliver({ event: "message.read", message: { platformMessageId: "wamid.2" } }).expect(200);
-    await runGreetingsTick({ db, channel: zernioChannel(zernio), isAllowed: () => true, maxPerRun: 10, pacingMs: 0, now: () => clock, sleep: async () => {} });
+    await runGreetingsTick({ db, channel: zernioChannel(zernio), isAllowed: () => true, maxPerRun: 10, pacingMs: 0, now: () => clock, sleep: async () => {}, quiet: () => false, dailyLimit: 250, mediaLink: () => null });
     // A month on, the morning's sessions are long over.
     const tal = await signedIn("tal", "office");
     const sent = (await get(tal, "/greetings/history").expect(200)).body.data[0];
@@ -1202,6 +1202,43 @@ describe("greetings on WhatsApp", () => {
     expect((await post(ronit, `/greetings/${id}/submit`, {}, server).expect(409)).body.code).toBe("CHANGED_MEANWHILE");
     expect((await get(shira, "/greetings/current").expect(200)).body.data).toMatchObject({ status: "draft", template: null });
     expect(zernio.templates.size).toBe(0);
+  });
+
+  describe("approving late on the greeting's day", () => {
+    /** A greeting for the holiday whose eve is `eve`, in review and approved by WhatsApp, then approved by Ronit at `approveAt`. */
+    const approveAt = async (eve: string, createdAt: string, approvedAt: string) => {
+      const server = wa();
+      clock = new Date(createdAt);
+      const writer = await signedIn("writer", "admin");
+      const draft = (await post(writer, "/greetings", {}, server).expect(201)).body.data;
+      expect(draft.eve).toBe(eve);
+      await post(writer, `/greetings/${draft.id}`, { message: "חג שמח {שם פרטי}!" }, server).expect(200);
+      await post(writer, `/greetings/${draft.id}/submit`, {}, server).expect(200);
+      await approveAll();
+      clock = new Date(approvedAt);
+      const approver = await signedIn("approver", "admin");
+      return post(approver, `/greetings/${draft.id}/approve`, {}, server);
+    };
+
+    it("lets Pesach's greeting go before the day goes quiet at 13:00, and refuses it after", async () => {
+      // The eve of Pesach is Wednesday 21 April 2027; Israel is on UTC+3.
+      expect((await approveAt("2027-04-21", "2027-04-21T06:00:00Z", "2027-04-21T09:30:00Z")).status).toBe(200);
+    });
+
+    it("refuses Pesach's greeting at 13:30 on its eve: nothing goes out for the rest of its day", async () => {
+      const res = await approveAt("2027-04-21", "2027-04-21T06:00:00Z", "2027-04-21T10:30:00Z");
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe("HOLIDAY_DAY_OVER");
+    });
+
+    it("on an ordinary eve, refuses after 22:00 and allows 21:00", async () => {
+      // Purim's eve is Monday 22 March 2027; Israel is still on UTC+2.
+      expect((await approveAt("2027-03-22", "2027-03-22T06:00:00Z", "2027-03-22T19:00:00Z")).status).toBe(200);
+      await db.reset();
+      const late = await approveAt("2027-03-22", "2027-03-22T06:00:00Z", "2027-03-22T20:30:00Z");
+      expect(late.status).toBe(409);
+      expect(late.body.code).toBe("HOLIDAY_DAY_OVER");
+    });
   });
 
   it("caps test sends at ten a day per person", async () => {
@@ -1271,7 +1308,7 @@ describe("greetings on WhatsApp", () => {
     await post(ronit, `/greetings/${id}`, { message: "חג שמח {שם פרטי}!" }, server).expect(200);
     expect((await post(ronit, `/greetings/${id}/submit`, {}, server).expect(503)).body.code).toBe("WHATSAPP_NOT_CONNECTED");
     const status = (await request(server).get(`${API}/greetings/whatsapp`).set("Cookie", shira.cookie).expect(200)).body.data;
-    expect(status).toEqual({ connected: false, sending: true });
+    expect(status).toMatchObject({ connected: false, sending: true });
   });
 
   it("sends a new birthday text for review, and keeps the approved one meanwhile", async () => {

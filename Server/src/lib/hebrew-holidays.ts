@@ -37,6 +37,25 @@ function hebrewDate(day: string): { day: number; month: string; year: number } {
   return { day: Number(parts.day), month: String(parts.month), year: Number(parts.year) };
 }
 
+// The days work stops on Israel's calendar, when no message goes out: Rosh Hashana's two days,
+// Yom Kippur, Sukkot's first day, Shemini Atzeret, Pesach's first and seventh days, and Shavuot.
+const WORK_FREE: ReadonlyArray<{ months: readonly string[]; day: number }> = [
+  { months: ["תשרי"], day: 1 },
+  { months: ["תשרי"], day: 2 },
+  { months: ["תשרי"], day: 10 },
+  { months: ["תשרי"], day: 15 },
+  { months: ["תשרי"], day: 22 },
+  { months: ["ניסן"], day: 15 },
+  { months: ["ניסן"], day: 21 },
+  { months: ["סיוון"], day: 6 },
+];
+
+/** Whether a day (YYYY-MM-DD in Israel) is a holiday when work stops. */
+export function isWorkFreeHoliday(day: string): boolean {
+  const date = hebrewDate(day);
+  return WORK_FREE.some((rule) => rule.day === date.day && rule.months.some((month) => normalizeMonth(month) === normalizeMonth(date.month)));
+}
+
 export interface UpcomingHoliday {
   key: HolidayKey;
   /** The Hebrew year of the holiday itself: 5787 for Hanukkah in December 2026. */
@@ -63,10 +82,19 @@ export function upcomingHolidays(from: string, days = 400): UpcomingHoliday[] {
 export const HOLIDAY_SEND_TIME = "12:00";
 
 /**
- * When the greeting for a holiday goes out: noon on the eve, or noon on Friday when the eve is
- * Shabbat (the holiday then starts as Shabbat ends, so nothing goes out on Shabbat).
+ * On a Friday or the eve of a holiday when work stops, messages stop at 13:00
+ * (domains/greetings/quiet-times.ts), so the greeting starts at 10:00: three hours to go out, not one.
+ */
+export const SHORT_EVE_SEND_TIME = "10:00";
+
+/**
+ * When the greeting for a holiday goes out: on the eve, or on Friday when the eve is Shabbat (the
+ * holiday then starts as Shabbat ends, so nothing goes out on Shabbat). At 10:00 when the next day
+ * is Shabbat or a holiday when work stops, otherwise at noon.
  */
 export function holidaySendAt(eve: string): Date {
   const day = weekdayOf(eve) === 6 ? addDays(eve, -1) : eve;
-  return israelMoment(day, HOLIDAY_SEND_TIME);
+  const next = addDays(day, 1);
+  const goesQuietAt13 = weekdayOf(next) === 6 || isWorkFreeHoliday(next);
+  return israelMoment(day, goesQuietAt13 ? SHORT_EVE_SEND_TIME : HOLIDAY_SEND_TIME);
 }

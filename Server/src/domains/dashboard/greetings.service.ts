@@ -5,6 +5,7 @@ import { holidaySendAt, upcomingHolidays, type HolidayKey } from "../../lib/hebr
 import { addDays, birthdayIn, birthdaySlot, israelDay, weekdayOf, type ShabbatRule } from "../../lib/israel-time.js";
 import type { SignedInDto } from "../auth/auth.service.js";
 import { MESSAGE_TOKENS, type MessageToken } from "../greetings/greetings.tokens.js";
+import { quietEndsAt } from "../greetings/quiet-times.js";
 import { discardTemplate, submitTemplate, TEMPLATE_EXAMPLES, templateParams, templateProblem } from "../greetings/whatsapp-templates.js";
 import { ZernioError, type TemplateStatus, type ZernioClient } from "../greetings/zernio.client.js";
 import type { DeliveryStatus } from "./customers.service.js";
@@ -108,7 +109,8 @@ const CAMPAIGN_SELECT = `
     (SELECT count(*)::int FROM messages m WHERE m.campaign_id = c.id AND m.status IN ('delivered', 'read')) AS delivered,
     (SELECT count(*)::int FROM messages m WHERE m.campaign_id = c.id AND m.status = 'read') AS read,
     (SELECT count(*)::int FROM messages m WHERE m.campaign_id = c.id AND m.status = 'failed') AS failed
-  FROM campaigns c LEFT JOIN whatsapp_templates t ON t.name = c.template_name`;
+  FROM campaigns c LEFT JOIN whatsapp_templates t ON t.name = c.template_name
+  WHERE c.kind = 'holiday'`;
 
 function toCampaign(row: CampaignRow, preview: CampaignDto["preview"] = null): CampaignDto {
   const rate = { messages: row.rate_messages, everyMinutes: row.rate_every_minutes };
@@ -155,7 +157,7 @@ async function previewFor(db: Queryable, row: CampaignRow): Promise<CampaignDto[
 }
 
 async function campaignRow(db: Queryable, id: string): Promise<CampaignRow> {
-  const { rows } = await db.query<CampaignRow>(`${CAMPAIGN_SELECT} WHERE c.id = $1`, [id]);
+  const { rows } = await db.query<CampaignRow>(`${CAMPAIGN_SELECT} AND c.id = $1`, [id]);
   if (!rows[0]) throw new NotFoundError("Campaign");
   return rows[0];
 }
@@ -168,7 +170,7 @@ async function campaignWithPreview(db: Queryable, id: string, showsCustomers: bo
 
 /** The next greeting that hasn't finished going out, or null. */
 export async function currentCampaign(db: Queryable, showsCustomers: boolean): Promise<CampaignDto | null> {
-  const { rows } = await db.query<CampaignRow>(`${CAMPAIGN_SELECT} WHERE c.status <> 'completed' ORDER BY c.send_at LIMIT 1`);
+  const { rows } = await db.query<CampaignRow>(`${CAMPAIGN_SELECT} AND c.status <> 'completed' ORDER BY c.send_at LIMIT 1`);
   if (!rows[0]) return null;
   return toCampaign(rows[0], showsCustomers ? await previewFor(db, rows[0]) : null);
 }
@@ -225,6 +227,10 @@ export interface WhatsAppStatusDto {
   connected: boolean;
   /** Approved greetings actually go out (GREETINGS_ENABLED on the Zernio channel). */
   sending: boolean;
+  /** Different numbers a day the sending number may start chats with (GREETINGS_DAILY_LIMIT). */
+  dailyLimit: number;
+  /** Files can be attached to custom messages (MEDIA_PUBLIC_URL is set). */
+  filesReady: boolean;
 }
 
 /** The placeholders a holiday greeting may hold: the trip's name only when it goes to one trip. */
@@ -234,27 +240,27 @@ function holidayTokens(audienceKind: "all" | "groups"): MessageToken[] {
 
 const BIRTHDAY_TOKENS: MessageToken[] = ["firstName", "age"];
 
-function problemError(problem: string): AppError {
-  return new AppError(400, `The greeting can't go to WhatsApp as it is: ${problem}`, problem.toUpperCase().replace(/-/g, "_"));
+export function problemError(problem: string): AppError {
+  return new AppError(400, `The text can't go to WhatsApp as it is: ${problem}`, problem.toUpperCase().replace(/-/g, "_"));
 }
 
-function whatsappOff(): AppError {
+export function whatsappOff(): AppError {
   return new AppError(503, "WhatsApp isn't connected on this server yet", "WHATSAPP_NOT_CONNECTED");
 }
 
 /** Zernio's answer stays in the server's log; the screen gets its code only. */
-function whatsappFailed(err: unknown): AppError {
+export function whatsappFailed(err: unknown): AppError {
   logger.warn({ err }, "Zernio refused a greeting call");
   const code = err instanceof ZernioError ? err.code : "UNKNOWN";
   return new AppError(502, `WhatsApp didn't take it (${code})`, "WHATSAPP_ERROR");
 }
 
 /**
- * Each test is a real WhatsApp message from Ronit's number, and Meta charges for it: one per greeting
- * every 30 seconds, and ten a day per person.
+ * Each test is a real WhatsApp message, and Meta charges for it: one per greeting or message every
+ * 30 seconds, and ten a day per person, holiday greetings and custom messages together.
  */
-const TEST_COOLDOWN_MS = 30_000;
-const TESTS_PER_DAY = 10;
+export const TEST_COOLDOWN_MS = 30_000;
+export const TESTS_PER_DAY = 10;
 
 async function recordCampaignAudit(db: Queryable, at: Date, action: string, byUserId: string, campaignId: string, details: Record<string, unknown> = {}) {
   await db.query("INSERT INTO audit_log (at, by_user_id, action, campaign_id, details) VALUES ($1, $2, $3, $4, $5::text::jsonb)", [
@@ -272,9 +278,9 @@ async function recordCampaignAudit(db: Queryable, at: Date, action: string, byUs
  */
 export async function createCampaign(deps: GreetingsDeps, viewer: SignedInDto): Promise<CampaignDto> {
   const now = deps.now();
-  const { rows: open } = await deps.db.query("SELECT 1 FROM campaigns WHERE status <> 'completed' LIMIT 1");
+  const { rows: open } = await deps.db.query("SELECT 1 FROM campaigns WHERE kind = 'holiday' AND status <> 'completed' LIMIT 1");
   if (open.length > 0) throw new AppError(409, "A greeting is already being prepared", "CAMPAIGN_IN_PROGRESS");
-  const { rows: existing } = await deps.db.query<{ holiday: string; hebrew_year: number }>("SELECT holiday, hebrew_year FROM campaigns");
+  const { rows: existing } = await deps.db.query<{ holiday: string; hebrew_year: number }>("SELECT holiday, hebrew_year FROM campaigns WHERE kind = 'holiday'");
   const taken = new Set(existing.map((row) => `${row.holiday}:${row.hebrew_year}`));
   const next = upcomingHolidays(israelDay(now)).find((holiday) => !taken.has(`${holiday.key}:${holiday.hebrewYear}`) && holidaySendAt(holiday.eve) > now);
   if (!next) throw new AppError(409, "No holiday ahead without a greeting", "NO_HOLIDAY_AHEAD");
@@ -300,7 +306,7 @@ export async function updateCampaign(deps: GreetingsDeps, viewer: SignedInDto, i
   const now = deps.now();
   const replaced = await deps.db.transaction(async (tx) => {
     const { rows } = await tx.query<{ status: CampaignStatus; message: string; audience_kind: "all" | "groups"; template_name: string | null }>(
-      "SELECT status, message, audience_kind, template_name FROM campaigns WHERE id = $1 FOR UPDATE",
+      "SELECT status, message, audience_kind, template_name FROM campaigns WHERE id = $1 AND kind = 'holiday' FOR UPDATE",
       [id],
     );
     const campaign = rows[0];
@@ -390,6 +396,10 @@ export async function approveCampaign(deps: GreetingsDeps, viewer: SignedInDto, 
     throw new AppError(409, "WhatsApp hasn't approved this text yet", "NOT_REVIEWED");
   }
   if (row.eve < israelDay(now)) throw new AppError(409, "This holiday has passed", "HOLIDAY_PASSED");
+  // A greeting only goes out on its own day. With no sending moment left on it (it goes quiet at 13:00
+  // on the eve of a rest day, at 22:00 otherwise), everyone would be skipped and it would look finished.
+  const opens = quietEndsAt(now > row.send_at ? now : row.send_at);
+  if (israelDay(opens) !== israelDay(row.send_at)) throw new AppError(409, "Too late to send this greeting on its day", "HOLIDAY_DAY_OVER");
   // Only the text WhatsApp approved, checked in the same statement that schedules it: an edit
   // landing in between can't leave an unreviewed text scheduled.
   const { rows } = await deps.db.query(
@@ -406,8 +416,8 @@ export async function approveCampaign(deps: GreetingsDeps, viewer: SignedInDto, 
 }
 
 /** The signed-in person's WhatsApp number for tests, or an error saying what's missing. */
-async function testNumber(deps: GreetingsDeps, viewer: SignedInDto): Promise<string> {
-  const { rows } = await deps.db.query<{ whatsapp_phone: string | null }>("SELECT whatsapp_phone FROM staff_users WHERE id = $1", [viewer.user.id]);
+export async function testNumber(deps: { db: Queryable; isAllowed: (msisdn: string) => boolean }, userId: string): Promise<string> {
+  const { rows } = await deps.db.query<{ whatsapp_phone: string | null }>("SELECT whatsapp_phone FROM staff_users WHERE id = $1", [userId]);
   const phone = rows[0]?.whatsapp_phone;
   if (!phone) throw new AppError(400, "Add your WhatsApp number to your details first", "NO_TEST_NUMBER");
   if (!deps.isAllowed(phone)) throw new AppError(400, "Your number isn't open for WhatsApp sends on this server", "NUMBER_NOT_ALLOWED");
@@ -426,10 +436,10 @@ export async function sendCampaignTest(deps: GreetingsDeps, viewer: SignedInDto,
     throw new AppError(409, "Tests go out while a greeting waits to be sent", "WRONG_STAGE");
   }
   if (row.template_status !== "APPROVED" || !row.template_name) throw new AppError(409, "WhatsApp hasn't approved this text yet", "NOT_REVIEWED");
-  const phone = await testNumber(deps, viewer);
+  const phone = await testNumber(deps, viewer.user.id);
   const now = deps.now();
   const { rows: sentToday } = await deps.db.query<{ n: number }>(
-    "SELECT count(*)::int AS n FROM audit_log WHERE action = 'greeting-test' AND by_user_id = $1 AND at > $2",
+    "SELECT count(*)::int AS n FROM audit_log WHERE action IN ('greeting-test', 'message-test') AND by_user_id = $1 AND at > $2",
     [viewer.user.id, new Date(now.getTime() - 86_400_000)],
   );
   if (sentToday[0].n >= TESTS_PER_DAY) throw new AppError(429, "That's today's tests", "TEST_LIMIT");

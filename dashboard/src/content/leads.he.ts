@@ -133,6 +133,7 @@ export const leadsCopy = {
     count: (count: number) => (count === 0 ? "בחרו לידים בלוח" : count === 1 ? "ליד אחד נבחר" : `${count} לידים נבחרו`),
     move: "העברה לעמודה",
     tag: "תיוג איש צוות",
+    message: "שליחת הודעה",
     done: "סיום",
     moved: (count: number, column: string) => (count === 1 ? `ליד אחד הועבר לעמודה ${column}` : `${count} לידים הועברו לעמודה ${column}`),
     movedSome: (done: number, total: number) => `${done} מתוך ${total} לידים הועברו. את השאר כדאי לנסות שוב`,
