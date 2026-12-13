@@ -1,3 +1,4 @@
+import { logger } from "../../config/logger.js";
 import { env } from "../../config/env.js";
 import { sendGatewayMessage } from "../whatsapp/whatsapp.gateway.js";
 import type { WhatsAppChannel } from "./outbox.sender.js";
@@ -35,6 +36,12 @@ export function zernioChannel(client: ZernioClient): WhatsAppChannel {
       } catch (err) {
         // Too many requests: nothing went out, so it can go again later. Every other failure is final.
         if (err instanceof ZernioError && err.status === 429) return { ok: false, error: "zernio:rate-limited", retry: true };
+        // A server error or a timeout can come back after Zernio already handed the message to WhatsApp.
+        // Marked uncertain, so Send again never sends a second copy.
+        if (err instanceof ZernioError && (err.status >= 500 || err.status === 408)) {
+          logger.warn({ status: err.status, code: err.code }, "Zernio send ended in an uncertain answer; not sending again");
+          return { ok: false, error: "zernio:NETWORK_UNCERTAIN" };
+        }
         return { ok: false, error: err instanceof ZernioError ? `zernio:${err.code}` : err instanceof Error ? err.message : String(err) };
       }
     },

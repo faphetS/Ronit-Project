@@ -16,7 +16,7 @@ import { globalErrorHandler } from "../../lib/errors.js";
 import { hashToken, newToken } from "../../lib/tokens.js";
 import { SESSION_COOKIE } from "../auth/auth.cookies.js";
 import type { AuthDeps, Role } from "../auth/auth.service.js";
-import type { TemplateDraft, TemplateSend, TemplateStatus, ZernioClient } from "../greetings/zernio.client.js";
+import { ZernioError, type TemplateDraft, type TemplateSend, type TemplateStatus, type ZernioClient } from "../greetings/zernio.client.js";
 import { zernioChannel } from "../greetings/greetings.channels.js";
 import { runGreetingsTick } from "../greetings/greetings.cron.js";
 import { optIn, optOut } from "../greetings/opt-outs.js";
@@ -646,6 +646,20 @@ describe("sending a custom message", () => {
     expect((await post(shira, `/messages/${id}/resend-failed`).expect(200)).body.data).toMatchObject({ stats: { waiting: 1, failed: 1 } });
     await tick();
     await fail("972501111111", "blocked");
+    expect((await post(shira, `/messages/${id}/resend-failed`).expect(409)).body.code).toBe("NOTHING_TO_RESEND");
+  });
+
+  it("does not offer to send again after a Zernio 502, which may have gone out", async () => {
+    const id = await approvedMessage({ ...NOBODY, customerIds: [sara] });
+    const gatewayTimeout = {
+      ...zernio,
+      sendTemplate: async () => {
+        throw new ZernioError(502, "BAD_GATEWAY", "Bad gateway");
+      },
+    };
+    await tick({ channel: zernioChannel(gatewayTimeout) });
+    const { rows } = await db.query<{ failure: string }>("SELECT failure FROM messages WHERE campaign_id = $1 AND status = 'failed'", [id]);
+    expect(rows.map((r) => r.failure)).toContain("zernio:NETWORK_UNCERTAIN");
     expect((await post(shira, `/messages/${id}/resend-failed`).expect(409)).body.code).toBe("NOTHING_TO_RESEND");
   });
 

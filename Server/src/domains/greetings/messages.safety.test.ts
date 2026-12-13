@@ -17,7 +17,7 @@ vi.mock("../whatsapp/whatsapp.gateway.js", async (importOriginal) => ({
 import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.js";
 import { dryRunChannel, gatewayChannel, zernioChannel } from "./greetings.channels.js";
 import { sendDueMessages, type SenderDeps, type WhatsAppChannel } from "./outbox.sender.js";
-import type { ZernioClient } from "./zernio.client.js";
+import { ZernioError, type ZernioClient } from "./zernio.client.js";
 
 // A Tuesday, noon in Israel.
 const NOW = new Date("2026-12-08T10:00:00Z");
@@ -101,6 +101,34 @@ describe("a custom message", () => {
     expect(await sendDueMessages(deps(zernioChannel(client)))).toEqual({ sent: 1, failed: 0, skipped: 0, retried: 0 });
     expect(sendTemplate).toHaveBeenCalledWith({ to: "972501111111", name: "message_1", language: "he", params: ["שרה"] });
     expect(sendGatewayMessage).not.toHaveBeenCalled();
+  });
+
+  /** A client whose send answers with this status. */
+  const failingWith = (status: number, code: string): ZernioClient => ({
+    createTemplate: notUsed,
+    templateStatus: notUsed,
+    deleteTemplate: notUsed,
+    sendTemplate: async () => {
+      throw new ZernioError(status, code, "boom");
+    },
+  });
+
+  it.each([502, 500, 504, 408])("a Zernio %i on a send counts as maybe sent, so nothing sends it twice", async (status) => {
+    const id = await customMessage();
+    expect(await sendDueMessages(deps(zernioChannel(failingWith(status, "HTTP_ERROR"))))).toEqual({ sent: 0, failed: 1, skipped: 0, retried: 0 });
+    expect(await statusOf(id)).toEqual({ status: "failed", failure: "zernio:NETWORK_UNCERTAIN" });
+  });
+
+  it("a Zernio 429 still goes back to the queue", async () => {
+    const id = await customMessage();
+    expect(await sendDueMessages(deps(zernioChannel(failingWith(429, "RATE_LIMITED"))))).toMatchObject({ sent: 0, failed: 0, retried: 1 });
+    expect((await statusOf(id)).status).toBe("queued");
+  });
+
+  it("a Zernio 400 stays an ordinary final failure", async () => {
+    const id = await customMessage();
+    await sendDueMessages(deps(zernioChannel(failingWith(400, "BAD_PARAM"))));
+    expect(await statusOf(id)).toEqual({ status: "failed", failure: "zernio:BAD_PARAM" });
   });
 });
 
