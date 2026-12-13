@@ -156,7 +156,7 @@ export const greetingsCopy = {
       testLimit: "היום כבר יצאו 10 בדיקות. אפשר לשלוח עוד מחר.",
       /** The greeting goes to more numbers than WhatsApp lets this number reach in a day. */
       overDailyLimit: (limit: string) =>
-        `WhatsApp מאפשר לפנות ל-${limit} מספרים ביום, והברכה הולכת ליותר אנשים. מי שלא יקבלו אותה עד סוף היום שבו היא יוצאת לא יקבלו אותה.`,
+        `WhatsApp מאפשר לפנות ל-${limit} מספרים ביום, והברכה הולכת ליותר אנשים. מי שלא יקבל אותה עד סוף היום שבו היא יוצאת, לא יקבל אותה אחר כך.`,
     },
 
     last: {
