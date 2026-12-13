@@ -1,6 +1,6 @@
 import type { IconName } from "../ui/icons";
 
-export type DesktopNavKey = "overview" | "leads" | "customers" | "groups" | "holidays" | "birthdays";
+export type DesktopNavKey = "overview" | "leads" | "customers" | "groups" | "holidays" | "birthdays" | "messages";
 
 export const DESKTOP_NAV: Array<{ key: DesktopNavKey; to: string; end?: boolean; icon: IconName }> = [
   { key: "overview", to: "/", end: true, icon: "home" },
@@ -9,6 +9,7 @@ export const DESKTOP_NAV: Array<{ key: DesktopNavKey; to: string; end?: boolean;
   { key: "groups", to: "/groups", icon: "groups" },
   { key: "holidays", to: "/greetings/holidays", icon: "greetings" },
   { key: "birthdays", to: "/greetings/birthdays", icon: "cake" },
+  { key: "messages", to: "/greetings/messages", icon: "chat" },
 ];
 
 export type RailKey = DesktopNavKey | "settings";
@@ -39,15 +40,16 @@ export const PHONE_TABS: Array<{ key: PhoneTabKey; to: string; icon: IconName }>
   { key: "greetings", to: "/greetings/holidays", icon: "greetings" },
 ];
 
-/** Phone screens that slide over the one below: details, the account screen and the import. */
+/** Phone screens that slide over the one below: details (a message's editor too), the account screen and the import. */
 export function isPushedRoute(pathname: string): boolean {
-  return /^\/(leads|customers)\/[^/]+$/.test(pathname) || pathname === "/users" || pathname === "/import";
+  return /^\/(leads|customers)\/[^/]+$/.test(pathname) || /^\/greetings\/messages\/[^/]+$/.test(pathname) || pathname === "/users" || pathname === "/import";
 }
 
 /** Where a pushed screen goes back to when there is no history to pop. */
 export function parentOf(pathname: string): string {
   if (pathname.startsWith("/leads/")) return "/leads";
   if (pathname.startsWith("/customers/")) return "/customers";
+  if (pathname.startsWith("/greetings/messages/")) return "/greetings/messages";
   if (pathname === "/import") return "/users";
   return "/";
 }

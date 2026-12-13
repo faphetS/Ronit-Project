@@ -8,6 +8,7 @@ export const greetingsCopy = {
     label: "סוג ברכה",
     holidays: "חגים",
     birthdays: "ימי הולדת",
+    messages: "הודעות",
   },
 
   /** A holiday greeting's status, as a tag. */

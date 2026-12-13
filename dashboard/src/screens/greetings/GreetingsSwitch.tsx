@@ -4,9 +4,9 @@ import { cardVariants } from "../../motion/variants";
 import { Headline } from "../../ui/Headline";
 import { Segmented } from "../../ui/Segmented";
 
-type GreetingKind = "holidays" | "birthdays";
+type GreetingKind = "holidays" | "birthdays" | "messages";
 
-/** Phones: the ברכות tab's title, and the switch between holidays and birthdays. */
+/** Phones: the ברכות tab's title, and the switch between holidays, birthdays and messages. */
 export function GreetingsSwitch({ current }: { current: GreetingKind }) {
   const { greetingsCopy } = useCopy();
   const copy = greetingsCopy.tab;
@@ -22,6 +22,7 @@ export function GreetingsSwitch({ current }: { current: GreetingKind }) {
           options={[
             { value: "holidays", label: copy.holidays, to: "/greetings/holidays" },
             { value: "birthdays", label: copy.birthdays, to: "/greetings/birthdays" },
+            { value: "messages", label: copy.messages, to: "/greetings/messages" },
           ]}
         />
       </motion.div>

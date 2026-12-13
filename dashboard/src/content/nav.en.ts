@@ -12,6 +12,7 @@ export const nav: Widen<typeof he> = {
     groups: "Groups",
     holidays: "Holidays",
     birthdays: "Birthdays",
+    messages: "Messages",
   },
   tabs: {
     home: "Home",

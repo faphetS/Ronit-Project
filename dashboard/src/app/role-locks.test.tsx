@@ -10,9 +10,9 @@ import { createTestClient, renderApp, RoleKnown, signedInAs, signedInServices } 
 import { prefetchSection } from "./prefetch";
 import type { RailKey } from "./sections";
 
-const RAIL: RailKey[] = ["overview", "leads", "customers", "groups", "holidays", "birthdays", "settings"];
+const RAIL: RailKey[] = ["overview", "leads", "customers", "groups", "holidays", "birthdays", "messages", "settings"];
 
-/** The calls only some roles get (passports, greetings, birthdays, the access log), as spies over the test services. */
+/** The calls only some roles get (passports, greetings, birthdays, messages, the access log), as spies over the test services. */
 function spied(base: Services) {
   const spies = {
     intakes: vi.fn(base.customers.intakes),
@@ -23,6 +23,7 @@ function spied(base: Services) {
     audiences: vi.fn(base.greetings.audiences),
     birthdays: vi.fn(base.birthdays.overview),
     birthdaySettings: vi.fn(base.birthdays.settings),
+    messages: vi.fn(base.messages.list),
   };
   const services: Services = {
     ...base,
@@ -30,6 +31,7 @@ function spied(base: Services) {
     users: { ...base.users, audit: spies.audit },
     greetings: { ...base.greetings, current: spies.campaign, whatsapp: spies.whatsapp, history: spies.history, audiences: spies.audiences },
     birthdays: { ...base.birthdays, overview: spies.birthdays, settings: spies.birthdaySettings },
+    messages: { ...base.messages, list: spies.messages },
   };
   return { services, spies };
 }

@@ -10,6 +10,7 @@ export const greetingsCopy: Widen<typeof he> = {
     label: "Greeting type",
     holidays: "Holidays",
     birthdays: "Birthdays",
+    messages: "Messages",
   },
 
   campaignStatus: {

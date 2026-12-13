@@ -30,7 +30,7 @@ interface Prefetch {
 }
 
 /** The data each section shows when it opens, under the same keys as the screens' own queries. */
-function sectionQueries({ overview, leads, customers, groups, greetings, birthdays, users, imports }: Services): Record<RailKey, Prefetch[]> {
+function sectionQueries({ overview, leads, customers, groups, greetings, birthdays, messages, users, imports }: Services): Record<RailKey, Prefetch[]> {
   const stats = { queryKey: queryKeys.overview, queryFn: () => overview.stats() };
   const openLeads = { queryKey: queryKeys.leads({}), queryFn: () => leads.list({}), needs: LEADS };
   // The leads page opens on today's board, and the overview's today card counts it: today's open leads, and the
@@ -73,6 +73,7 @@ function sectionQueries({ overview, leads, customers, groups, greetings, birthda
       { queryKey: queryKeys.audiences, queryFn: () => greetings.audiences(), needs: GREETINGS },
     ],
     birthdays: [birthdayOverview, { queryKey: queryKeys.birthdaySettings, queryFn: () => birthdays.settings(), needs: GREETINGS }, whatsapp],
+    messages: [{ queryKey: queryKeys.messages, queryFn: () => messages.list(), needs: GREETINGS }, whatsapp],
     settings: [
       { queryKey: queryKeys.users, queryFn: () => users.list() },
       { queryKey: queryKeys.permissions, queryFn: () => users.permissions() },

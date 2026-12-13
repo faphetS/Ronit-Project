@@ -57,7 +57,7 @@ interface RailProps {
 }
 
 /**
- * The rail on the dark frame at the screen's start edge, as in the reference: the logo, the six sections,
+ * The rail on the dark frame at the screen's start edge, as in the reference: the logo, the seven sections,
  * settings at the foot, and Ronit's avatar to sign out. Beside the current item the rail swells into the
  * content panel in a soft wave (see LiquidPanel); a bead of water follows the pointer.
  */
