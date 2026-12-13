@@ -13,6 +13,7 @@ import { createStandInGreenApi } from "./greenapi.js";
 import { startSandboxSending } from "./sending.js";
 import { unsafeSettings, type Settings } from "./settings.js";
 import { createStandInZernio } from "./zernio.js";
+import { createZernioPage } from "./zernio-page.js";
 
 /** The settings as the server read them. env.ts loads a .env file of its own, so they're checked again here. */
 function parsedSettings(): Settings {
@@ -76,6 +77,9 @@ export async function runSandbox(): Promise<void> {
       zernio.reset();
     },
   });
+  // In place of the server's greetings crons: the same work every few seconds, through the stand-in Zernio only.
+  // Its first run comes after the server below is listening.
+  const sending = startSandboxSending(crm);
 
   const sandbox = express();
   // Only this computer's own name is accepted as the Host, so a page on another site can't reach the sandbox by DNS rebinding.
@@ -86,6 +90,7 @@ export async function runSandbox(): Promise<void> {
   // Before the server's app, whose 404 handler ends every other request.
   sandbox.use("/greenapi", greenapi.api);
   sandbox.use("/zernio", zernio.api);
+  sandbox.use("/sandbox/zernio", createZernioPage({ zernio, sending, db: crm, dashboardUrl: `http://localhost:${DASHBOARD_PORT}` }));
   sandbox.use("/sandbox", chat.chat);
   sandbox.get("/api/sandbox/enter", sandboxEnter(crm));
   sandbox.use(express.static(join(SANDBOX_DIR, "chat")));
@@ -95,6 +100,4 @@ export async function runSandbox(): Promise<void> {
     server.once("error", reject);
   });
   startPassportCrons(crm);
-  // In place of the server's greetings crons: the same work every few seconds, through the stand-in Zernio only.
-  startSandboxSending(crm);
 }
