@@ -87,6 +87,7 @@ export const messagesCopy = {
     allSaved: (relative: string) => `נשמר ${relative}`,
     locked: "רק משתמשים עם הרשאה מלאה לברכות כותבים ושולחים הודעות.",
     closed: "ההודעה כבר יצאה לדרך, ולכן אי אפשר לשנות אותה.",
+    overLimit: "ההודעה ארוכה מדי. צריך לקצר אותה לפני השמירה.",
   },
 
   when: {
@@ -212,7 +213,8 @@ export const messagesCopy = {
     testFailed: "הבדיקה לא נשלחה. אפשר לנסות שוב.",
     needsTest: "לפני האישור צריך לשלוח בדיקה אלייך ולראות שהכול נראה טוב.",
     tested: "הבדיקה יצאה אלייך. אם הכול נראה טוב, אפשר לאשר.",
-    saveFirst: "יש שינויים שלא נשמרו. כדאי לשמור אותם קודם.",
+    saveFirst: "יש שינויים שלא נשמרו. צריך לשמור אותם קודם.",
+    stillSaving: "שינוי עוד נשמר. אפשר להמשיך כשהוא יסתיים.",
 
     approve: "אישור שליחה",
     approveTitle: (title: string, count: number, formatted: string) =>

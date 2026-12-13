@@ -1,3 +1,4 @@
+import { useIsMutating } from "@tanstack/react-query";
 import { useState } from "react";
 import { useCopy, useLocale } from "../../content/locale";
 import { useCan, useMaySee, useMessage, useMessageAction, useWhatsAppStatus } from "../../data/queries";
@@ -52,6 +53,8 @@ export function MessageSendCard({ message, dirty, saveChanges, phone, className 
   const resend = useMessageAction("resendFailed");
   const [confirming, setConfirming] = useState<Confirming>(null);
   const [saving, setSaving] = useState(false);
+  // A save, a rename or a file change for this message is in flight: what it holds is not settled yet.
+  const changing = useIsMutating({ predicate: (m) => (m.state.variables as { id?: string } | undefined)?.id === message.id }) > 0;
 
   const at = (iso: string) => {
     const date = new Date(iso);
@@ -73,6 +76,10 @@ export function MessageSendCard({ message, dirty, saveChanges, phone, className 
     });
 
   const ask = (next: Exclude<Confirming, null>) => {
+    if (changing && (next === "submit" || next === "test" || next === "approve")) {
+      toast.show({ message: copy.stillSaving, tone: "warning" });
+      return;
+    }
     // The test and the approval go by the saved message, so unsaved changes come first.
     if (dirty && (next === "test" || next === "approve")) {
       toast.show({ message: copy.saveFirst, tone: "warning" });
@@ -167,17 +174,17 @@ export function MessageSendCard({ message, dirty, saveChanges, phone, className 
         {hasActions ? (
           <div className="flex flex-wrap items-center gap-2.5">
             {message.status === "draft" ? (
-              <GooButton size={size} onClick={() => ask("submit")} disabled={!(whatsapp.data?.connected ?? false) || pending}>
+              <GooButton size={size} onClick={() => ask("submit")} disabled={!(whatsapp.data?.connected ?? false) || pending || changing}>
                 {copy.submit}
               </GooButton>
             ) : null}
             {message.status === "awaiting-approval" ? (
-              <GooButton size={size} icon="check" onClick={() => ask("approve")} disabled={!message.testedByYou || recipients === 0 || pending}>
+              <GooButton size={size} icon="check" onClick={() => ask("approve")} disabled={!message.testedByYou || recipients === 0 || pending || changing}>
                 {copy.approve}
               </GooButton>
             ) : null}
             {testable ? (
-              <Button variant="outline" size={size} icon="chat" onClick={() => ask("test")} disabled={pending}>
+              <Button variant="outline" size={size} icon="chat" onClick={() => ask("test")} disabled={pending || changing}>
                 {copy.test}
               </Button>
             ) : null}

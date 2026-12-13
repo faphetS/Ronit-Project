@@ -19,11 +19,13 @@ interface ChipGroupProps<T extends string> {
   onPaper?: boolean;
   /** One line that scrolls sideways and runs to the screen edges, as on phones. Otherwise the chips wrap. */
   scroll?: boolean;
+  /** Shows the choice but doesn't let it change. */
+  disabled?: boolean;
   className?: string;
 }
 
 /** Single-choice filter chips. The dark highlight glides to the chosen chip. 44px tall on phones, 40px from lg. */
-export function ChipGroup<T extends string>({ id, label, options, value, onChange, onPaper = false, scroll = false, className }: ChipGroupProps<T>) {
+export function ChipGroup<T extends string>({ id, label, options, value, onChange, onPaper = false, scroll = false, disabled = false, className }: ChipGroupProps<T>) {
   return (
     <LayoutGroup id={id}>
       <div
@@ -38,11 +40,12 @@ export function ChipGroup<T extends string>({ id, label, options, value, onChang
               key={option.value}
               type="button"
               aria-pressed={selected}
+              disabled={disabled}
               onClick={() => onChange(option.value)}
               whileTap={{ scale: PRESS_SCALE }}
               transition={springs.ui}
               className={cx(
-                "relative inline-flex h-11 shrink-0 items-center gap-2 rounded-full px-4 text-[14px] font-medium whitespace-nowrap lg:h-10",
+                "relative inline-flex h-11 disabled:opacity-60 shrink-0 items-center gap-2 rounded-full px-4 text-[14px] font-medium whitespace-nowrap lg:h-10",
                 selected ? "text-cream" : cx("text-copy", onPaper ? "bg-sand-light" : "bg-white/55 ring-1 ring-inset ring-white/85 hover:bg-white"),
               )}
             >

@@ -6,7 +6,7 @@ import { useShell } from "../../app/useShell";
 import { useCopy, useLocale } from "../../content/locale";
 import { MESSAGE_TOKENS } from "../../data/messages";
 import { useCan, useGroups, useMaySee, useMessage, useUpdateMessage } from "../../data/queries";
-import { MESSAGE_TEXT_LIMIT, MESSAGE_TITLE_LIMIT, singleGroupId } from "../../data/rules";
+import { MESSAGE_TEXT_LIMIT, MESSAGE_TITLE_LIMIT, sameAudience, singleGroupId } from "../../data/rules";
 import { NotFoundError } from "../../data/services";
 import { useServices } from "../../data/services-context";
 import type { CustomMessage } from "../../data/types";
@@ -152,7 +152,9 @@ function MessageEditor({ message, phone }: MessageEditorProps) {
   // The saved message changed: what wasn't touched follows it, what was stays as typed.
   if (saved !== message) {
     setSaved(message);
-    setDraft(rebaseDraft(draft, saved, message, now()));
+    const next = rebaseDraft(draft, saved, message, now());
+    // The same audience keeps its object, so the builder doesn't take it for a new choice.
+    setDraft(sameAudience(next.audience, draft.audience) ? { ...next, audience: draft.audience } : next);
   }
 
   const editable = canChange && isOpen(message.status);
@@ -162,6 +164,11 @@ function MessageEditor({ message, phone }: MessageEditorProps) {
 
   /** Saves the draft's changes and says what that did to the message's step. False when it didn't save. */
   const persist = async (): Promise<boolean> => {
+    // The token chips can push the text past its limit; the server would only refuse it.
+    if (draft.message.trim().length > MESSAGE_TEXT_LIMIT) {
+      toast.show({ message: copy.editor.overLimit, tone: "warning" });
+      return false;
+    }
     try {
       const after = await update.mutateAsync({ id: message.id, patch: changes });
       const outcome = afterSave(message, after);
@@ -296,6 +303,7 @@ function MessageEditor({ message, phone }: MessageEditorProps) {
           if (editable) change({ when });
         }}
         onPaper
+        disabled={!editable}
       />
       {draft.when === "at" ? (
         <div className="flex flex-wrap gap-3">

@@ -81,6 +81,7 @@ export const messagesCopy: Widen<typeof he> = {
     allSaved: (relative) => `Saved ${lowerFirst(relative)}`,
     locked: "Only users with full Greetings access write and send messages.",
     closed: "The message is already on its way, so it can't change.",
+    overLimit: "The message is too long. Shorten it before saving.",
   },
 
   when: {
@@ -201,6 +202,7 @@ export const messagesCopy: Widen<typeof he> = {
     needsTest: "Before approving, send yourself a test and check that it all looks right.",
     tested: "Your test went out. If it all looks right, you can approve.",
     saveFirst: "There are unsaved changes. Save them first.",
+    stillSaving: "A change is still being saved. Carry on once it's done.",
 
     approve: "Approve sending",
     approveTitle: (title, count, formatted) => (count === 1 ? `Send "${title}" to one person?` : `Send "${title}" to ${formatted} people?`),
