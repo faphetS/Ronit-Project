@@ -148,6 +148,8 @@ export const greetingsCopy: Widen<typeof he> = {
       testNotAllowed: "Your number isn't open for WhatsApp sends on the system yet.",
       testTooSoon: "A test just went out. You can send another in half a minute.",
       testLimit: "Ten tests went out today. You can send more tomorrow.",
+      overDailyLimit: (limit) =>
+        `WhatsApp lets this number reach ${limit} numbers a day, and this greeting goes to more people. Anyone it hasn't reached by the end of its day won't get it.`,
     },
 
     last: {

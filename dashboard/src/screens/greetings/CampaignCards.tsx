@@ -240,6 +240,10 @@ export function CampaignCards({ campaign, phone }: CampaignCardsProps) {
         ? copy.review.notSending
         : null;
   const noticeLine = notice ? <p className={cx("text-small", rejected ? "text-status-warning" : "text-mute")}>{notice}</p> : null;
+  // Before approval: more recipients than WhatsApp lets the number reach in a day leaves the rest out once the day ends.
+  const dailyLimit = whatsapp.data?.dailyLimit ?? 0;
+  const overLimit = awaiting && dailyLimit > 0 && campaign.recipients > dailyLimit;
+  const limitLine = overLimit ? <p className="text-small text-status-warning">{copy.send.overDailyLimit(formatNumber(dailyLimit))}</p> : null;
 
   return (
     <>
@@ -355,6 +359,7 @@ export function CampaignCards({ campaign, phone }: CampaignCardsProps) {
             {audienceChips}
             <KeyValue items={schedule} />
             {noticeLine}
+            {limitLine}
             <div className="flex flex-wrap items-center gap-2">
               {approveControl}
               {testControl}
@@ -377,6 +382,7 @@ export function CampaignCards({ campaign, phone }: CampaignCardsProps) {
               </div>
             </div>
             {noticeLine ? <div className="mt-4">{noticeLine}</div> : null}
+            {limitLine ? <div className="mt-3">{limitLine}</div> : null}
             <div className="mt-[18px] flex flex-wrap items-center gap-2.5">
               {approveControl}
               {testControl}
@@ -391,6 +397,7 @@ export function CampaignCards({ campaign, phone }: CampaignCardsProps) {
         description={
           <>
             <p>{copy.send.confirmBody(sendDate, time, rate)}</p>
+            {overLimit ? <p className="mt-2">{copy.send.overDailyLimit(formatNumber(dailyLimit))}</p> : null}
             {dirty ? <p className="mt-2">{copy.send.confirmSavesDraft}</p> : null}
           </>
         }
