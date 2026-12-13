@@ -5,6 +5,7 @@ import { holidaySendAt, upcomingHolidays, type HolidayKey } from "../../lib/hebr
 import { addDays, birthdayIn, birthdaySlot, israelDay, weekdayOf, type ShabbatRule } from "../../lib/israel-time.js";
 import type { SignedInDto } from "../auth/auth.service.js";
 import { MESSAGE_TOKENS, type MessageToken } from "../greetings/greetings.tokens.js";
+import { quietEndsAt } from "../greetings/quiet-times.js";
 import { discardTemplate, submitTemplate, TEMPLATE_EXAMPLES, templateParams, templateProblem } from "../greetings/whatsapp-templates.js";
 import { ZernioError, type TemplateStatus, type ZernioClient } from "../greetings/zernio.client.js";
 import type { DeliveryStatus } from "./customers.service.js";
@@ -395,6 +396,10 @@ export async function approveCampaign(deps: GreetingsDeps, viewer: SignedInDto, 
     throw new AppError(409, "WhatsApp hasn't approved this text yet", "NOT_REVIEWED");
   }
   if (row.eve < israelDay(now)) throw new AppError(409, "This holiday has passed", "HOLIDAY_PASSED");
+  // A greeting only goes out on its own day. With no sending moment left on it (it goes quiet at 13:00
+  // on the eve of a rest day, at 22:00 otherwise), everyone would be skipped and it would look finished.
+  const opens = quietEndsAt(now > row.send_at ? now : row.send_at);
+  if (israelDay(opens) !== israelDay(row.send_at)) throw new AppError(409, "Too late to send this greeting on its day", "HOLIDAY_DAY_OVER");
   // Only the text WhatsApp approved, checked in the same statement that schedules it: an edit
   // landing in between can't leave an unreviewed text scheduled.
   const { rows } = await deps.db.query(

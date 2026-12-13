@@ -73,6 +73,7 @@ export const greetingsCopy = {
         "ends-with-placeholder": "WhatsApp לא מאשר ברכה שמסתיימת בשדה. כדאי לסיים במילה או בסימן, למשל \"!\".",
         "placeholder-not-allowed": "שדה שלא מתאים לברכה הזאת: את שם הקבוצה אפשר לשים רק בברכה לקבוצה אחת.",
         "holiday-passed": "החג כבר עבר.",
+        "holiday-day-over": "מאוחר מדי לשלוח את הברכה: עד סוף היום שלה לא יוצאות יותר הודעות, ולכן היא לא תגיע לאף אחד.",
       } as Record<string, string>,
     },
 

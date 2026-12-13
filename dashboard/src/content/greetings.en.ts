@@ -69,6 +69,7 @@ export const greetingsCopy: Widen<typeof he> = {
         "ends-with-placeholder": "WhatsApp doesn't approve a greeting that ends with a field. End with a word or a sign, like \"!\".",
         "placeholder-not-allowed": "A field that doesn't fit this greeting: the trip's name only goes in a greeting to one trip.",
         "holiday-passed": "The holiday has passed.",
+        "holiday-day-over": "It's too late to send this greeting: no more messages go out before its day ends, so it wouldn't reach anyone.",
       },
     },
 

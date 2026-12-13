@@ -1204,6 +1204,43 @@ describe("greetings on WhatsApp", () => {
     expect(zernio.templates.size).toBe(0);
   });
 
+  describe("approving late on the greeting's day", () => {
+    /** A greeting for the holiday whose eve is `eve`, in review and approved by WhatsApp, then approved by Ronit at `approveAt`. */
+    const approveAt = async (eve: string, createdAt: string, approvedAt: string) => {
+      const server = wa();
+      clock = new Date(createdAt);
+      const writer = await signedIn("writer", "admin");
+      const draft = (await post(writer, "/greetings", {}, server).expect(201)).body.data;
+      expect(draft.eve).toBe(eve);
+      await post(writer, `/greetings/${draft.id}`, { message: "חג שמח {שם פרטי}!" }, server).expect(200);
+      await post(writer, `/greetings/${draft.id}/submit`, {}, server).expect(200);
+      await approveAll();
+      clock = new Date(approvedAt);
+      const approver = await signedIn("approver", "admin");
+      return post(approver, `/greetings/${draft.id}/approve`, {}, server);
+    };
+
+    it("lets Pesach's greeting go before the day goes quiet at 13:00, and refuses it after", async () => {
+      // The eve of Pesach is Wednesday 21 April 2027; Israel is on UTC+3.
+      expect((await approveAt("2027-04-21", "2027-04-21T06:00:00Z", "2027-04-21T09:30:00Z")).status).toBe(200);
+    });
+
+    it("refuses Pesach's greeting at 13:30 on its eve: nothing goes out for the rest of its day", async () => {
+      const res = await approveAt("2027-04-21", "2027-04-21T06:00:00Z", "2027-04-21T10:30:00Z");
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe("HOLIDAY_DAY_OVER");
+    });
+
+    it("on an ordinary eve, refuses after 22:00 and allows 21:00", async () => {
+      // Purim's eve is Monday 22 March 2027; Israel is still on UTC+2.
+      expect((await approveAt("2027-03-22", "2027-03-22T06:00:00Z", "2027-03-22T19:00:00Z")).status).toBe(200);
+      await db.reset();
+      const late = await approveAt("2027-03-22", "2027-03-22T06:00:00Z", "2027-03-22T20:30:00Z");
+      expect(late.status).toBe(409);
+      expect(late.body.code).toBe("HOLIDAY_DAY_OVER");
+    });
+  });
+
   it("caps test sends at ten a day per person", async () => {
     const server = wa();
     const { id } = (await post(ronit, "/greetings", {}, server).expect(201)).body.data;
