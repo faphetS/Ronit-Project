@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Request, Response } from "express";
+import type { Response } from "express";
 
 vi.mock("../../config/env.js", () => ({ env: { MONDAY_WEBHOOK_SECRET: "" } }));
 vi.mock("../../config/logger.js", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
