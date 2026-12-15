@@ -30,6 +30,8 @@ describe("applyLeadIntakeSchema", () => {
 
     expect(columns(db, "known_senders")).toEqual(before);
     expect(db.prepare("SELECT sender_id, monday_item_id FROM known_senders").all()).toEqual([{ sender_id: "ig-100", monday_item_id: "5001" }]);
+    for (const kind of ["call", "summary", "no-summary"]) db.prepare("INSERT INTO lead_intake_retry (kind, payload) VALUES (?, '{}')").run(kind);
+    db.prepare("DELETE FROM lead_intake_retry").run();
     db.prepare("INSERT INTO lead_intake_retry (kind, payload) VALUES ('receive', '{}')").run();
     expect(() => db.prepare("INSERT INTO lead_intake_retry (kind, payload) VALUES ('other', '{}')").run()).toThrow();
     expect(db.prepare("SELECT kind, attempts, gave_up_at, next_attempt_at IS NOT NULL AS due FROM lead_intake_retry").get()).toEqual({

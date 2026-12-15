@@ -2,8 +2,8 @@ import type { Db } from "../../config/pg.js";
 import { logger } from "../../config/logger.js";
 import { crmDatabase } from "../../db/startup.js";
 import { scheduleExclusive } from "../../lib/cron-job.js";
-import { dueRetries, retryDone, retryFailed, retryGaveUp, type RetryRow } from "./lead-intake.retry-list.js";
-import { saveCall, saveReceivedLead } from "./lead-intake.service.js";
+import { dueRetries, retryDone, retryFailed, retryGaveUp, type RetryRow, type SummaryInput } from "./lead-intake.retry-list.js";
+import { addCallSummary, markCallSummaryMissing, saveCall, saveReceivedLead } from "./lead-intake.service.js";
 import type { CallInput, ReceiveLeadInput } from "./lead-intake.types.js";
 
 export { queueIntake } from "./lead-intake.retry-list.js";
@@ -28,6 +28,13 @@ function sqliteDate(text: string): Date {
 }
 
 async function replay(db: Db, row: RetryRow): Promise<void> {
+  // A call's summary is replayed after the call (rows go oldest first), so its note is there by then.
+  if (row.kind === "summary" || row.kind === "no-summary") {
+    const { callId, summary } = JSON.parse(row.payload) as SummaryInput;
+    if (row.kind === "summary") await addCallSummary(callId, summary ?? "", { db });
+    else await markCallSummaryMissing(callId, { db });
+    return;
+  }
   if (row.kind === "call") {
     const call = JSON.parse(row.payload) as Omit<CallInput, "at"> & { at: string };
     await saveCall(db, { ...call, at: new Date(call.at) });

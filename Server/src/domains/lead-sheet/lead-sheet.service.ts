@@ -45,8 +45,14 @@ export interface SheetSyncResult {
   waiting: number;
 }
 
+// Both look only at leads copied from Monday, by the board they were copied from: a lead only the CRM has (the
+// CRM's own copy of a lead, Add lead) is no row on Monday, and the CRM may bring an old-board lead back.
 async function liveLeadInCopy(db: Queryable, phone: string): Promise<boolean> {
-  const { rows } = await db.query("SELECT 1 FROM leads WHERE phone = $1 AND NOT archived AND removed_at IS NULL LIMIT 1", [toMsisdn(phone)]);
+  const { rows } = await db.query(
+    `SELECT 1 FROM leads l JOIN monday_boards b ON b.id = l.monday_board_id
+     WHERE l.phone = $1 AND b.kind = 'crm' AND l.removed_at IS NULL LIMIT 1`,
+    [toMsisdn(phone)],
+  );
   return rows.length > 0;
 }
 
@@ -54,7 +60,7 @@ async function liveLeadInCopy(db: Queryable, phone: string): Promise<boolean> {
 async function oldCardInCopy(db: Queryable, phone: string): Promise<OldCard | null> {
   const { rows } = await db.query<{ board: string; since: Date }>(
     `SELECT b.name AS board, min(l.created_at) AS since FROM leads l JOIN monday_boards b ON b.id = l.monday_board_id
-     WHERE l.phone = $1 AND l.archived AND l.removed_at IS NULL GROUP BY b.name ORDER BY since LIMIT 1`,
+     WHERE l.phone = $1 AND b.kind = 'crm-archive' AND l.removed_at IS NULL GROUP BY b.name ORDER BY since LIMIT 1`,
     [toMsisdn(phone)],
   );
   return rows[0] ? { board: rows[0].board.trim(), since: rows[0].since } : null;

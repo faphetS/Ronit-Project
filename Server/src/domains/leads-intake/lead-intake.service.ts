@@ -287,6 +287,25 @@ export async function leadIsLive(leadId: string, opts?: { db?: Db }): Promise<bo
 }
 
 /**
+ * Whether a lead with this Instagram id is in the leads: not removed and not archived. null: the CRM can't be reached.
+ * (An Instagram comment inside the 7 days goes onto her lead only when it is active: meta.comment.crm.ts.)
+ */
+export async function instagramLeadIsActive(instagramId: string, opts?: { db?: Db }): Promise<boolean | null> {
+  try {
+    const db = opts?.db ?? (await crmDatabase());
+    if (!db) return null;
+    const { rows } = await db.query(
+      "SELECT 1 FROM leads WHERE instagram_id = $1 AND removed_at IS NULL AND NOT archived LIMIT 1",
+      [instagramId],
+    );
+    return rows.length > 0;
+  } catch (err) {
+    logger.warn({ err }, "Instagram lead check failed — the CRM couldn't be reached");
+    return null;
+  }
+}
+
+/**
  * Whether one of her numbers is a customer's in a flight group that starts today or later (Israel day). Without a number
  * it can't match. null: the CRM can't be reached.
  */

@@ -9,6 +9,7 @@ import {
 } from "../monday/monday.service.js";
 import { MondayRateLimitError } from "../monday/monday.client.js";
 import { maybeSendUmanWelcome } from "../whatsapp/uman-welcome.service.js";
+import { copyWebsiteLeadToCrm } from "./website.crm.js";
 import type { WebsiteLead } from "./website.validator.js";
 
 export interface SubmissionResult {
@@ -160,6 +161,8 @@ export async function submitWebsiteLeadToMonday(
 export async function handleFormSubmission(
   input: WebsiteLead,
 ): Promise<SubmissionResult> {
+  // The CRM's own copy, started first and never waited for (website.crm.ts).
+  copyWebsiteLeadToCrm(input);
   try {
     return await submitWebsiteLeadToMonday(input);
   } catch (err) {

@@ -10,7 +10,7 @@ vi.mock("../whatsapp/uman-welcome.service.js", () => ({ maybeSendUmanWelcome: vi
 
 import type { Db } from "../../config/pg.js";
 import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.js";
-import { isBookedCustomer, leadIsLive } from "./lead-intake.service.js";
+import { instagramLeadIsActive, isBookedCustomer, leadIsLive } from "./lead-intake.service.js";
 
 let db: TestDb;
 beforeAll(async () => {
@@ -75,5 +75,26 @@ describe("isBookedCustomer", () => {
     expect(await isBookedCustomer([], { db })).toBe(false);
     expect(await isBookedCustomer(["12"], { db })).toBe(false);
     expect(await isBookedCustomer(["0500000101"])).toBeNull();
+  });
+});
+
+describe("instagramLeadIsActive", () => {
+  it("says whether a lead with her Instagram id is in the leads: not archived, not removed", async () => {
+    await db.query(
+      `INSERT INTO leads (name, status, source, instagram_id, archived, removed_at) VALUES
+         ('פעילה', 'new', 'instagram', 'ig-test-active', false, NULL),
+         ('בארכיון', 'new', 'instagram', 'ig-test-archived', true, NULL),
+         ('הוסרה', 'new', 'instagram', 'ig-test-removed', false, now())`,
+    );
+    expect(await instagramLeadIsActive("ig-test-active", { db })).toBe(true);
+    expect(await instagramLeadIsActive("ig-test-archived", { db })).toBe(false);
+    expect(await instagramLeadIsActive("ig-test-removed", { db })).toBe(false);
+    expect(await instagramLeadIsActive("ig-test-unknown", { db })).toBe(false);
+  });
+
+  it("answers null when the CRM can't be reached", async () => {
+    expect(await instagramLeadIsActive("ig-test-active")).toBeNull();
+    const broken: Db = { ...db, query: () => Promise.reject(new Error("connection refused")) };
+    expect(await instagramLeadIsActive("ig-test-active", { db: broken })).toBeNull();
   });
 });

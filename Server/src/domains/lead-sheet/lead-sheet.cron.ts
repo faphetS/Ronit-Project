@@ -7,6 +7,7 @@ import { israelDay } from "../../lib/israel-time.js";
 import { isMessageProcessed, markMessageProcessed } from "../../lib/dedup.js";
 import { gql } from "../monday/monday.client.js";
 import { createLeadRow, findLeadByPhone } from "../monday/monday.service.js";
+import { copySheetsToCrm } from "./lead-sheet.crm.js";
 import { forEachSheet, syncLeadSheet } from "./lead-sheet.service.js";
 
 /** Every 10 minutes, all day: form leads come at any hour. */
@@ -35,10 +36,13 @@ export function startLeadSheetSync(): void {
   }
   scheduleExclusive(LEAD_SHEET_SCHEDULE, "Lead sheet sync", async () => {
     const db = await crmDatabase();
+    // The CRM's own copy of each new row first (lead-sheet.crm.ts): it never waits on or for Monday. The Monday pass
+    // below reads the same sheets without fetching them again.
+    const read = await copySheetsToCrm(urls, fetchSheet, env.LEAD_SHEET_SERVICE);
     // Meta's lead ids are the same in every sheet, so a lead that shows up in two sheets is still handled once.
     await forEachSheet(urls, async (url, sheet) => {
       const result = await syncLeadSheet({
-        fetchCsv: () => fetchSheet(url),
+        fetchCsv: async () => read.get(url) ?? fetchSheet(url),
         db,
         monday: {
           findOnLiveBoard: async (phone) => (await findLeadByPhone(phone))?.itemId ?? null,

@@ -250,7 +250,7 @@ export function applyLeadIntakeSchema(target: Database.Database): void {
   target.exec(`
 CREATE TABLE IF NOT EXISTS lead_intake_retry (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  kind TEXT NOT NULL CHECK (kind IN ('receive','call')),
+  kind TEXT NOT NULL CHECK (kind IN ('receive','call','summary','no-summary')),
   payload TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
   next_attempt_at TEXT NOT NULL DEFAULT (datetime('now')),

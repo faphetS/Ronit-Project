@@ -4,6 +4,9 @@ export default defineConfig({
   test: {
     globals: true,
     environment: "node",
+    // The lead sources also write the CRM now (leads-intake/lead-intake.beside.ts), so no test may reach a real CRM
+    // database: a DATABASE_URL from the shell or a local .env is ignored (dotenv never overrides a variable already set).
+    env: { DATABASE_URL: "" },
     include: ["src/**/*.test.ts", "sandbox/**/*.test.ts"],
     coverage: {
       provider: "v8",

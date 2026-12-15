@@ -6,7 +6,13 @@ import type { CallInput, ReceiveLeadInput } from "./lead-intake.types.js";
  * Saves the CRM couldn't take, kept in the server's local SQLite until the worker replays them (spec 2026-12-14, "When
  * the CRM can't be reached"). Storage only, so the intake service and the worker can both use it without a cycle.
  */
-export type IntakeKind = "receive" | "call";
+export type IntakeKind = "receive" | "call" | "summary" | "no-summary";
+
+/** A call's AI summary for its note ("summary"), or the word that none came ("no-summary"). */
+export interface SummaryInput {
+  callId: string;
+  summary?: string;
+}
 
 export interface RetryRow {
   id: number;
@@ -23,7 +29,7 @@ export function sqliteTime(at: Date): string {
   return at.toISOString().slice(0, 19).replace("T", " ");
 }
 
-export function queueIntake(kind: IntakeKind, payload: ReceiveLeadInput | CallInput, error: string): void {
+export function queueIntake(kind: IntakeKind, payload: ReceiveLeadInput | CallInput | SummaryInput, error: string): void {
   const result = getDb()
     .prepare("INSERT INTO lead_intake_retry (kind, payload, last_error) VALUES (?, ?, ?)")
     .run(kind, JSON.stringify(payload), error.slice(0, ERROR_MAX));

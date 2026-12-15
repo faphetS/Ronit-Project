@@ -36,6 +36,7 @@ import type {
 } from "../domains/leads-intake/lead-intake.types.js";
 import { normalizePhone } from "../domains/monday-copy/monday-copy.mapping.js";
 import { toEpochMs } from "../domains/calls/calls.service.js";
+import { CRM_CALL_MARK } from "../domains/calls/calls.crm.js";
 import { getCurrentIgToken } from "../domains/meta/meta.token.service.js";
 import { fetchIgProfile } from "../domains/meta/meta.profile.service.js";
 import { igTimestampToMs } from "./backfill-trip-comments.js";
@@ -47,7 +48,7 @@ const GRAPH = "https://graph.instagram.com/v23.0";
 // and the copy of Monday brings it to the CRM.
 export const COMMENT_MARK = "lead_recovery_comment";
 export const DM_MARK = "lead_recovery_dm";
-export const CALL_MARK = "crm_salestrail_call";
+export const CALL_MARK = CRM_CALL_MARK;
 export const MONDAY_CALL_MARK = "salestrail_call";
 
 // The log lines it reads. The second and third comment lines are the old flow's other two ways
