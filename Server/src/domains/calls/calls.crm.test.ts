@@ -69,6 +69,13 @@ import type { PendingRecording } from "../../config/db.js";
 
 const hoursAgo = (h: number): string => new Date(Date.now() - h * 3_600_000).toISOString();
 
+/** A promise the test settles itself, for a CRM write still in flight. */
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => (resolve = done));
+  return { promise, resolve };
+}
+
 function payload(overrides: Partial<SalestrailWebhookPayload> = {}): SalestrailWebhookPayload {
   return {
     userId: "user-2",
@@ -164,6 +171,31 @@ describe("a Salestrail call also goes onto her CRM lead", () => {
     expect(vi.mocked(recordCall).mock.calls.map(([call]) => call.callId)).toEqual(["call-2"]);
   });
 
+  it("marks the call only once the CRM has it or its retry list does, and a delivery meanwhile writes nothing more", async () => {
+    // A restart during the write leaves no mark, so the next delivery writes it (review 2, minor 2).
+    vi.mocked(findLeadByPhone).mockResolvedValue(null as never);
+    const write = deferred<{ queued: false; leadId: string }>();
+    vi.mocked(recordCall).mockReturnValueOnce(write.promise);
+
+    try {
+      await handleSalestrailCall(payload({ startTime: hoursAgo(1) }));
+      await handleSalestrailCall(payload({ startTime: hoursAgo(1) }));
+      await vi.waitFor(() => expect(recordCall).toHaveBeenCalledTimes(1));
+      expect(state.marks.has("crm_salestrail_call:call-1")).toBe(false);
+    } finally {
+      write.resolve({ queued: false, leadId: "lead-9" });
+      await crmWritesSettled();
+    }
+    expect(state.marks.has("crm_salestrail_call:call-1")).toBe(true);
+    expect(recordCall).toHaveBeenCalledTimes(1);
+
+    // Queued on the retry list counts as had.
+    vi.mocked(recordCall).mockResolvedValueOnce({ queued: true });
+    await handleSalestrailCall(payload({ callId: "call-2", startTime: hoursAgo(1) }));
+    await crmWritesSettled();
+    expect(state.marks.has("crm_salestrail_call:call-2")).toBe(true);
+  });
+
   it("a number no CRM lead has is left unmarked, so a later delivery can still find her", async () => {
     vi.mocked(findLeadByPhone).mockResolvedValue(null as never);
     vi.mocked(recordCall).mockResolvedValueOnce({ queued: false, leadId: null });
@@ -226,6 +258,32 @@ describe("a call's AI summary also goes onto its CRM note", () => {
     expect(addNoteToItem).toHaveBeenCalledTimes(2);
     expect(addCallSummary).toHaveBeenCalledTimes(1);
     expect(state.marks.has("crm_call_summary:call-1")).toBe(true);
+  });
+
+  it("marks the summary only once the CRM has it or its retry list does", async () => {
+    const write = deferred<undefined>();
+    vi.mocked(addCallSummary).mockReturnValueOnce(write.promise);
+    try {
+      await processRecordingJob(job("call-1", "item1", "2026-12-15T10:00:00Z", "סיכום"));
+      await vi.waitFor(() => expect(addCallSummary).toHaveBeenCalledTimes(1));
+      expect(state.marks.has("crm_call_summary:call-1")).toBe(false);
+    } finally {
+      write.resolve(undefined);
+      await crmWritesSettled();
+    }
+    expect(state.marks.has("crm_call_summary:call-1")).toBe(true);
+
+    // The CRM fails and the retry list takes it: marked. The retry list fails too: unmarked, the job's next run tries again.
+    vi.mocked(addCallSummary).mockRejectedValue(new Error("CRM database unreachable"));
+    await processRecordingJob(job("call-2", "item2", "2026-12-15T10:00:00Z", "סיכום"));
+    await crmWritesSettled();
+    expect(state.marks.has("crm_call_summary:call-2")).toBe(true);
+    vi.mocked(queueIntake).mockImplementationOnce(() => {
+      throw new Error("SQLITE_BUSY");
+    });
+    await processRecordingJob(job("call-3", "item3", "2026-12-15T10:00:00Z", "סיכום"));
+    await crmWritesSettled();
+    expect(state.marks.has("crm_call_summary:call-3")).toBe(false);
   });
 
   it("the summary of a call still waiting on the retry list waits there too, behind it", async () => {
