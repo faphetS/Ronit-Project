@@ -1,10 +1,25 @@
-import type { Queryable } from "../../config/pg.js";
+import type { Db, Queryable } from "../../config/pg.js";
 import { israelDay } from "../../lib/israel-time.js";
 import { normalizePhone } from "../monday-copy/monday-copy.mapping.js";
 import { clipNote } from "./lead-intake.text.js";
 import type { IntakeService, IntakeSource } from "./lead-intake.types.js";
 
 /** The intake's SQL on the CRM's leads and notes (spec 2026-12-14, part 2). */
+
+/**
+ * Each intake transaction waits at most 5 s for a lock and 15 s for a statement, so a busy or hanging CRM database can't
+ * hold the pool's few connections. A timeout fails the save, which then goes on the retry list like any other failure.
+ * SET LOCAL: the limits end with the transaction, so the connection goes back to the pool without them.
+ */
+export const INTAKE_TIME_LIMITS = "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s'";
+
+/** db.transaction with the intake's time limits set first. */
+export function intakeTransaction<T>(db: Db, fn: (tx: Queryable) => Promise<T>): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx.exec(INTAKE_TIME_LIMITS);
+    return fn(tx);
+  });
+}
 
 export interface NewLeadRow {
   source: IntakeSource; name: string; phone: string | null; email: string | null; service: IntakeService | null;

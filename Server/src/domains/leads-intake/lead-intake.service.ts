@@ -10,6 +10,7 @@ import {
   addAutoNote,
   addCallNote,
   insertLead,
+  intakeTransaction,
   lockIntakeKeys,
   lockLiveLeadByInstagramId,
   lockLiveLeadByPhone,
@@ -119,7 +120,7 @@ export async function saveReceivedLead(db: Db, input: ReceiveLeadInput): Promise
 }
 
 async function saveArrival(db: Db, arrival: Arrival): Promise<{ leadId: string; created: boolean }> {
-  const saved = await db.transaction((tx) => findOrAdd(tx, arrival));
+  const saved = await intakeTransaction(db, (tx) => findOrAdd(tx, arrival));
   logger.info({ source: arrival.source, leadId: saved.leadId, created: saved.created }, "Lead received");
   if (saved.welcome && !arrival.quiet) welcomeLater({ leadId: saved.leadId, ...saved.welcome });
   return { leadId: saved.leadId, created: saved.created };
@@ -229,7 +230,7 @@ async function updateFound(tx: Queryable, lead: IntakeLead, arrival: Arrival, ph
 export async function saveCall(db: Db, call: CallInput): Promise<string | null> {
   const phone = normalizePhone(call.phone);
   if (!phone) return null;
-  const leadId = await db.transaction(async (tx) => {
+  const leadId = await intakeTransaction(db, async (tx) => {
     await lockIntakeKeys(tx, [`lead-phone:${phone}`]);
     const lead = await lockLiveLeadByPhone(tx, phone);
     if (!lead) return null;
@@ -270,21 +271,27 @@ export async function addCallSummary(callId: string, summary: string, opts?: { d
   const body = summary.trim();
   if (!body) return;
   const db = await requireDb(opts);
-  const { rows } = await db.query<{ id: string; text: string }>("SELECT id, text FROM lead_notes WHERE call_id = $1", [callId]);
-  const note = rows[0];
-  if (!note) return;
-  const header = note.text.split("\n")[0];
-  await db.query("UPDATE lead_notes SET text = $2 WHERE id = $1", [note.id, clipNote(`${header}\n\n${body}`)]);
+  await intakeTransaction(db, async (tx) => {
+    const { rows } = await tx.query<{ id: string; text: string }>("SELECT id, text FROM lead_notes WHERE call_id = $1 FOR UPDATE", [
+      callId,
+    ]);
+    const note = rows[0];
+    if (!note) return;
+    const header = note.text.split("\n")[0];
+    await tx.query("UPDATE lead_notes SET text = $2 WHERE id = $1", [note.id, clipNote(`${header}\n\n${body}`)]);
+  });
 }
 
 /** After 7 days without a summary: "(ללא סיכום)" under the header. A note that already has a summary is left alone. */
 export async function markCallSummaryMissing(callId: string, opts?: { db?: Db }): Promise<void> {
   const db = await requireDb(opts);
-  await db.query("UPDATE lead_notes SET text = text || $2 WHERE call_id = $1 AND strpos(text, $3) = 0", [
-    callId,
-    `\n\n${NO_SUMMARY}`,
-    "\n\n",
-  ]);
+  await intakeTransaction(db, (tx) =>
+    tx.query("UPDATE lead_notes SET text = text || $2 WHERE call_id = $1 AND strpos(text, $3) = 0", [
+      callId,
+      `\n\n${NO_SUMMARY}`,
+      "\n\n",
+    ]),
+  );
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
