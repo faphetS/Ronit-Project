@@ -1,8 +1,10 @@
 import { env } from "../../config/env.js";
 import { logger } from "../../config/logger.js";
 import { getSetting, setSetting, deleteIgMessageMirror } from "../../config/db.js";
+import { crmDatabase } from "../../db/startup.js";
 import { AppError } from "../../lib/errors.js";
 import { deleteKnownSenderByItemId } from "../../lib/dedup.js";
+import { followClosedRow } from "../monday-copy/monday-copy.repository.js";
 import { gql } from "./monday.client.js";
 import { deleteItem, getBoardGroups, findLeadOnBoard } from "./monday.service.js";
 
@@ -210,6 +212,7 @@ export async function moveClosedItem(
     },
   );
 
+  await followIntoTrip(itemId, create_item.id, targetBoardId);
   await deleteItem(String(itemId));
   deleteKnownSenderByItemId(String(itemId));
   deleteIgMessageMirror(String(itemId));
@@ -233,6 +236,22 @@ export async function moveClosedItem(
     targetItemId: create_item.id,
     targetBoardId,
   };
+}
+
+/**
+ * Her CRM lead leaves the closed row for the trip's new row, as registered, and keeps the old row as an earlier one,
+ * so its notes still show and the copy never makes it a lead again (spec 2026-12-15). A CRM failure is logged and
+ * never stops the move.
+ */
+async function followIntoTrip(sourceItemId: number, targetItemId: string, targetBoardId: string): Promise<void> {
+  try {
+    const db = await crmDatabase();
+    if (!db) return;
+    const leadId = await followClosedRow(db, String(sourceItemId), targetItemId, targetBoardId);
+    logger.info({ sourceItemId, targetItemId, leadId }, leadId ? "CRM lead follows the closed row into its trip" : "No CRM lead follows the closed row");
+  } catch (err) {
+    logger.error({ err, sourceItemId, targetItemId }, "CRM lead couldn't follow the closed row; the move goes on");
+  }
 }
 
 function extractLabelId(raw: string | null | undefined): number | null {

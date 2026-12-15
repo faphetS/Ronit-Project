@@ -1,0 +1,463 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../../config/env.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../config/env.js")>();
+  return { env: { ...actual.env, DB_FILE_PATH: ":memory:" } };
+});
+vi.mock("../../config/logger.js", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
+vi.mock("../../db/startup.js", () => ({ crmDatabase: vi.fn(async () => null) }));
+vi.mock("../whatsapp/uman-welcome.service.js", () => ({ maybeSendUmanWelcome: vi.fn(async () => undefined) }));
+
+import type { Db } from "../../config/pg.js";
+import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.js";
+import { getLead, listLeads } from "../dashboard/leads.service.js";
+import { receiveLead } from "../leads-intake/lead-intake.service.js";
+import type { ReceiveLeadInput, ReceiveLeadResult } from "../leads-intake/lead-intake.types.js";
+import { ARCHIVE, CRM, FLIGHT, fakeAccount, fakeMonday, type FakeMonday } from "./monday-copy.fake.js";
+import { copyTotals, followClosedRow } from "./monday-copy.repository.js";
+import { copyFromMonday, copyRecentLeads, type CopyDeps } from "./monday-copy.service.js";
+
+/**
+ * One person, one lead (spec 2026-12-15, "The CRM follows the leads board"): every source saves a lead in the CRM through
+ * the intake and writes her row on the leads board, and the copy joins that row to her lead instead of adding a second.
+ */
+
+let db: TestDb;
+let clock: Date;
+let monday: FakeMonday;
+
+function deps(overrides: Partial<CopyDeps> = {}): CopyDeps {
+  return { db, gql: monday.gql, boards: { crm: CRM, archive: ARCHIVE }, now: () => clock, ...overrides };
+}
+
+beforeAll(async () => {
+  db = await createTestDb();
+}, TEST_DB_TIMEOUT_MS);
+afterAll(async () => {
+  await db.close();
+});
+beforeEach(async () => {
+  await db.reset();
+  clock = new Date("2026-11-02T08:00:00Z");
+  monday = fakeMonday(fakeAccount());
+});
+
+const board = (id: string) => monday.boards.find((b) => b.id === id)!;
+
+/** A row added to the leads board now, at the top, as a source writes it. */
+function addRow(id: string, name: string, phone: string, at: string) {
+  board(CRM).rows.unshift({ id, name, group: "g_new", created: at, updated: at, values: { phone } });
+}
+
+async function intake(input: ReceiveLeadInput): Promise<string> {
+  const result = await receiveLead(input, { db });
+  if (result.queued) throw new Error("the arrival was queued");
+  return result.leadId;
+}
+
+interface Row {
+  id: string;
+  monday_item_id: string | null;
+  monday_board_id: string | null;
+  earlier_monday_item_ids: string[];
+  name: string;
+  status: string;
+  archived: boolean;
+  removed: boolean;
+}
+
+/** Every lead with this phone, hidden ones too. */
+async function withPhone(phone: string): Promise<Row[]> {
+  const { rows } = await db.query<Row>(
+    `SELECT id, monday_item_id, monday_board_id, earlier_monday_item_ids, name, status, archived, removed_at IS NOT NULL AS removed
+     FROM leads WHERE phone = $1 ORDER BY created_at, monday_item_id`,
+    [phone],
+  );
+  return rows;
+}
+
+async function leadCount(): Promise<number> {
+  return (await db.query<{ n: number }>("SELECT count(*)::int AS n FROM leads")).rows[0].n;
+}
+
+async function historyOf(id: string): Promise<string[]> {
+  return (await getLead(db, id)).history.map((event) => event.text);
+}
+
+/** The db, writing down what each transaction asks: "lock <key>", "write" (an INSERT, UPDATE or DELETE) or "read". */
+function watched(calls: string[]): Db {
+  return {
+    query: (text, values) => db.query(text, values),
+    exec: (sql) => db.exec(sql),
+    transaction: (fn) =>
+      db.transaction((tx) =>
+        fn({
+          async query<R>(text: string, values?: unknown[]) {
+            if (text.includes("pg_advisory_xact_lock")) calls.push(`lock ${String(values?.[0])}`);
+            else calls.push(/^\s*(INSERT|UPDATE|DELETE)\b/i.test(text) ? "write" : "read");
+            return tx.query<R>(text, values);
+          },
+          exec: (sql: string) => tx.exec(sql),
+        }),
+      ),
+  };
+}
+
+describe("a new row of the leads board joins her lead", () => {
+  it("joins the lead the intake made for her, through the recent copy: one lead", async () => {
+    await copyFromMonday(deps(), "schedule");
+    const id = await intake({ source: "landing-page", name: "דנה טסט", phone: "050-000-0101", email: "test1@example.com" });
+    addRow("104", "דנה טסט", "0500000101", "2026-11-02T08:09:00Z");
+    clock = new Date("2026-11-02T08:10:00Z");
+
+    expect(await copyRecentLeads(deps())).toBe(2);
+
+    expect(await withPhone("972500000101")).toEqual([
+      { id, monday_item_id: "104", monday_board_id: CRM, earlier_monday_item_ids: [], name: "דנה טסט", status: "new", archived: false, removed: false },
+    ]);
+    expect(await leadCount()).toBe(4);
+  });
+
+  it("joins the lead the intake made for her, through the full copy: one lead", async () => {
+    await copyFromMonday(deps(), "schedule");
+    const id = await intake({ source: "landing-page", name: "דנה טסט", phone: "0500000101" });
+    addRow("104", "דנה טסט", "0500000101", "2026-11-02T08:09:00Z");
+    clock = new Date("2026-11-02T10:00:00Z");
+
+    expect((await copyFromMonday(deps(), "schedule")).status).toBe("completed");
+
+    expect(await withPhone("972500000101")).toEqual([expect.objectContaining({ id, monday_item_id: "104", monday_board_id: CRM, removed: false })]);
+    expect(await leadCount()).toBe(4);
+  });
+
+  it("moves a lead on the old board to her new row: one lead, her old row's notes still show, and the old row is never a lead again", async () => {
+    board(ARCHIVE).notes.push({ id: "n9", item_id: "91", created_at: "2026-07-01T10:00:00Z", text_body: "נסעה בטו באב", creator: { name: "Ronit" } });
+    await copyFromMonday(deps(), "schedule");
+    const [old] = await withPhone("972529998877");
+    expect(old).toMatchObject({ monday_item_id: "91", monday_board_id: ARCHIVE, archived: true });
+    addRow("104", "רחל לוי", "0529998877", "2026-11-02T08:09:00Z");
+    clock = new Date("2026-11-02T08:10:00Z");
+
+    await copyRecentLeads(deps());
+
+    const moved = { ...old, monday_item_id: "104", monday_board_id: CRM, earlier_monday_item_ids: ["91"], status: "new", archived: false };
+    expect(await withPhone("972529998877")).toEqual([moved]);
+    expect(await historyOf(old.id)).toEqual(["נסעה בטו באב"]);
+    expect((await listLeads(db)).find((lead) => lead.id === old.id)).toMatchObject({ lastNote: "נסעה בטו באב" });
+
+    // A day later the full copy reads the old board again, and every row's notes.
+    clock = new Date("2026-11-03T08:00:00Z");
+    expect((await copyFromMonday(deps(), "schedule")).status).toBe("completed");
+    expect(await withPhone("972529998877")).toEqual([moved]);
+    expect(await historyOf(old.id)).toEqual(["נסעה בטו באב"]);
+  });
+
+  it("prefers the newest lead with no row, then the newest whose row is gone, then one on the old board", async () => {
+    await copyFromMonday(deps(), "schedule");
+    const [oldBoard] = await withPhone("972529998877");
+    const add = async (rowId: string | null, at: string) =>
+      (
+        await db.query<{ id: string }>(
+          `INSERT INTO leads (monday_item_id, name, phone, status, source, created_at, updated_at)
+           VALUES ($1, 'רחל לוי', '972529998877', 'new', 'manual', $2, $2) RETURNING id`,
+          [rowId, at],
+        )
+      ).rows[0].id;
+    const names = new Map([
+      [await add(null, "2026-11-01T08:00:00Z"), "no row, older"],
+      [await add(null, "2026-11-02T07:00:00Z"), "no row, newer"],
+      [await add("80", "2026-09-01T08:00:00Z"), "row gone, older"],
+      [await add("81", "2026-10-01T08:00:00Z"), "row gone, newer"],
+      [oldBoard.id, "old board"],
+    ]);
+    for (const [n, id] of ["104", "105", "106", "107", "108", "109"].entries()) addRow(id, "רחל לוי", "0529998877", `2026-11-02T08:0${n + 1}:00Z`);
+    clock = new Date("2026-11-02T10:00:00Z");
+
+    await copyFromMonday(deps(), "schedule");
+
+    const rows = await withPhone("972529998877");
+    expect(rows.map((row) => [names.get(row.id) ?? "a new lead", row.monday_item_id, row.monday_board_id, row.earlier_monday_item_ids])).toEqual([
+      ["no row, newer", "104", CRM, []],
+      ["no row, older", "105", CRM, []],
+      ["row gone, newer", "106", CRM, ["81"]],
+      ["row gone, older", "107", CRM, ["80"]],
+      ["old board", "108", CRM, ["91"]],
+      ["a new lead", "109", CRM, []],
+    ]);
+  });
+
+  it("leaves a booked customer's lead in her trip: a new row with her phone is a new lead, as before", async () => {
+    await copyFromMonday(deps(), "schedule");
+    const [yael] = await withPhone("972542212219");
+    await followClosedRow(db, "101", "9001", FLIGHT);
+    board(CRM).rows = board(CRM).rows.filter((row) => row.id !== "101");
+    addRow("104", "יעל פרץ", "0542212219", "2026-11-02T08:09:00Z");
+    clock = new Date("2026-11-02T08:10:00Z");
+
+    await copyRecentLeads(deps());
+    clock = new Date("2026-11-02T10:00:00Z");
+    await copyFromMonday(deps(), "schedule");
+
+    const rows = await withPhone("972542212219");
+    expect(rows.map((row) => [row.id === yael.id, row.monday_item_id, row.monday_board_id, row.earlier_monday_item_ids, row.status])).toEqual([
+      [true, "9001", FLIGHT, ["101"], "registered"],
+      [false, "104", CRM, [], "new"],
+    ]);
+  });
+
+  it("leaves a lead that follows another row of the leads board alone: a new row with her phone is a second lead, as before", async () => {
+    await copyFromMonday(deps(), "schedule");
+    addRow("104", "יעל פרץ", "0542212219", "2026-11-02T08:09:00Z");
+    clock = new Date("2026-11-02T08:10:00Z");
+
+    await copyRecentLeads(deps());
+
+    expect((await withPhone("972542212219")).map((row) => [row.monday_item_id, row.earlier_monday_item_ids])).toEqual([
+      ["101", []],
+      ["104", []],
+    ]);
+  });
+});
+
+describe("the office's status when a new row joins her lead", () => {
+  it("keeps the status the office gave the lead the intake made, even before her row came, until her row's status changes", async () => {
+    await copyFromMonday(deps(), "schedule");
+    const id = await intake({ source: "landing-page", name: "דנה טסט", phone: "0500000101" });
+    await db.query("UPDATE leads SET status = 'talking', status_changed_at = $2 WHERE id = $1", [id, "2026-11-02T08:05:00Z"]);
+    addRow("104", "דנה טסט", "0500000101", "2026-11-02T08:09:00Z");
+    clock = new Date("2026-11-02T08:10:00Z");
+
+    await copyRecentLeads(deps());
+    expect(await withPhone("972500000101")).toEqual([expect.objectContaining({ id, monday_item_id: "104", status: "talking" })]);
+    clock = new Date("2026-11-02T10:00:00Z");
+    await copyFromMonday(deps(), "schedule");
+    expect(await withPhone("972500000101")).toEqual([expect.objectContaining({ id, monday_item_id: "104", status: "talking" })]);
+
+    // Her row's label changes on the board: the row's status wins again.
+    const row = board(CRM).rows.find((candidate) => candidate.id === "104")!;
+    row.values.contact = "אין מענה";
+    row.updated = "2026-11-02T10:05:00Z";
+    clock = new Date("2026-11-02T10:10:00Z");
+    await copyRecentLeads(deps());
+    expect(await withPhone("972500000101")).toEqual([expect.objectContaining({ id, status: "no-answer" })]);
+  });
+
+  it.each([
+    ["made before her new row gives her the row's status", "2026-11-02T10:05:00Z", "new"],
+    ["made after her new row stays", "2026-11-02T10:12:00Z", "not-relevant"],
+  ])("on a lead on the old board or one whose row is gone, the office's change %s", async (_, changedAt, status) => {
+    await copyFromMonday(deps(), "schedule");
+    board(CRM).rows = board(CRM).rows.filter((row) => row.id !== "103");
+    clock = new Date("2026-11-02T10:00:00Z");
+    await copyFromMonday(deps(), "schedule");
+    await db.query("UPDATE leads SET status = 'not-relevant', status_changed_at = $1 WHERE monday_item_id IN ('103', '91')", [changedAt]);
+    addRow("104", "שירה כהן", "0501112233", "2026-11-02T10:10:00Z");
+    addRow("105", "רחל לוי", "0529998877", "2026-11-02T10:10:00Z");
+    clock = new Date("2026-11-02T10:15:00Z");
+
+    await copyRecentLeads(deps());
+
+    const of = async (phone: string) => (await withPhone(phone)).map((row) => [row.monday_item_id, row.earlier_monday_item_ids, row.status]);
+    expect(await of("972501112233")).toEqual([["104", ["103"], status]]);
+    expect(await of("972529998877")).toEqual([["105", ["91"], status]]);
+  });
+
+  it("gives the lead her row's status when the office never changed it", async () => {
+    await copyFromMonday(deps(), "schedule");
+    const id = await intake({ source: "landing-page", name: "דנה טסט", phone: "0500000101" });
+    addRow("104", "דנה טסט", "0500000101", "2026-11-02T08:09:00Z");
+    board(CRM).rows[0].values.contact = "אין מענה";
+    clock = new Date("2026-11-02T08:10:00Z");
+
+    await copyRecentLeads(deps());
+
+    expect(await withPhone("972500000101")).toEqual([expect.objectContaining({ id, monday_item_id: "104", status: "no-answer" })]);
+  });
+});
+
+describe("the copy and the intake at the same moment", () => {
+  it("make one lead when the intake saves her first", async () => {
+    await copyFromMonday(deps(), "schedule");
+    addRow("104", "דנה טסט", "0500000101", "2026-11-02T08:09:00Z");
+    clock = new Date("2026-11-02T08:10:00Z");
+
+    // The copy starts while the intake's transaction is open: PGlite runs one transaction at a time, so it waits.
+    let copied: Promise<number | null> | undefined;
+    const busy: Db = {
+      ...db,
+      transaction: (fn) =>
+        db.transaction((tx) => {
+          copied ??= copyRecentLeads(deps());
+          return fn(tx);
+        }),
+    };
+
+    const received = await receiveLead({ source: "landing-page", name: "דנה טסט", phone: "0500000101" }, { db: busy });
+
+    expect(await copied).toBe(2);
+    expect(received).toEqual({ queued: false, leadId: expect.any(String), created: true });
+    expect(await withPhone("972500000101")).toEqual([
+      expect.objectContaining({ id: (received as { leadId: string }).leadId, monday_item_id: "104", removed: false }),
+    ]);
+  });
+
+  it("make one lead when the copy saves her first", async () => {
+    await copyFromMonday(deps(), "schedule");
+    addRow("104", "דנה טסט", "0500000101", "2026-11-02T08:09:00Z");
+    clock = new Date("2026-11-02T08:10:00Z");
+    // The intake asks while the copy's transaction is open: PGlite runs one transaction at a time, so it waits for the copy.
+    let received: Promise<ReceiveLeadResult> | undefined;
+    const busy: Db = {
+      ...db,
+      transaction: (fn) =>
+        db.transaction((tx) => {
+          received ??= receiveLead({ source: "landing-page", name: "דנה טסט", phone: "0500000101" }, { db });
+          return fn(tx);
+        }),
+    };
+
+    expect(await copyRecentLeads(deps({ db: busy }))).toBe(2);
+
+    const result = await received!;
+    const rows = await withPhone("972500000101");
+    expect(rows).toEqual([expect.objectContaining({ monday_item_id: "104", removed: false })]);
+    expect(result).toEqual({ queued: false, leadId: rows[0].id, created: false });
+  });
+
+  it("takes the intake's lock on each new row's phone, in the intake's order, before it writes anything", async () => {
+    await copyFromMonday(deps(), "schedule");
+    const intakeCalls: string[] = [];
+    await receiveLead({ source: "landing-page", name: "דנה טסט", phone: "0500000101" }, { db: watched(intakeCalls) });
+    // The newer row, at the top of the board, has the lower number.
+    addRow("104", "דנה טסט", "0500000101", "2026-11-02T08:08:00Z");
+    addRow("105", "נועה טסט", "0500000100", "2026-11-02T08:09:00Z");
+    clock = new Date("2026-11-02T08:10:00Z");
+
+    const recent: string[] = [];
+    await copyRecentLeads(deps({ db: watched(recent) }));
+
+    const locks = recent.filter((call) => call.startsWith("lock "));
+    expect(locks).toEqual(["lock lead-phone:972500000100", "lock lead-phone:972500000101"]);
+    // The same key the intake locks for her phone.
+    expect(intakeCalls).toContain("lock lead-phone:972500000101");
+    expect(recent.indexOf("write")).toBeGreaterThan(recent.lastIndexOf(locks[1]));
+
+    // The full copy's transaction also writes boards, trips and notes: the lock still comes before all of them.
+    addRow("106", "מיכל טסט", "0500000102", "2026-11-02T09:00:00Z");
+    clock = new Date("2026-11-02T10:00:00Z");
+    const full: string[] = [];
+    expect((await copyFromMonday(deps({ db: watched(full) }), "schedule")).status).toBe("completed");
+    expect(full.filter((call) => call.startsWith("lock "))).toEqual(["lock lead-phone:972500000102"]);
+    expect(full.indexOf("write")).toBeGreaterThan(full.indexOf("lock lead-phone:972500000102"));
+    expect(await withPhone("972500000102")).toEqual([expect.objectContaining({ monday_item_id: "106" })]);
+  });
+});
+
+describe("a row that leaves the leads board", () => {
+  it("leaves her lead in the CRM at the full copy: no board, the same row id, and her row's notes", async () => {
+    board(CRM).notes.unshift({ id: "n5", item_id: "103", created_at: "2026-10-31T10:00:00Z", text_body: "ביקשה שנחזור אחרי החג", creator: { name: "Ronit" } });
+    await copyFromMonday(deps(), "schedule");
+    const [shira] = await withPhone("972501112233");
+    board(CRM).rows = board(CRM).rows.filter((row) => row.id !== "103");
+
+    clock = new Date("2026-11-02T10:00:00Z");
+    await copyFromMonday(deps(), "schedule");
+    const kept = { ...shira, monday_item_id: "103", monday_board_id: null, removed: false };
+    expect(await withPhone("972501112233")).toEqual([kept]);
+    expect(await historyOf(shira.id)).toEqual(["ביקשה שנחזור אחרי החג"]);
+
+    // The next day every row's notes are read again: hers stay.
+    clock = new Date("2026-11-03T08:00:00Z");
+    await copyFromMonday(deps(), "schedule");
+    expect(await withPhone("972501112233")).toEqual([kept]);
+    expect(await historyOf(shira.id)).toEqual(["ביקשה שנחזור אחרי החג"]);
+    expect((await listLeads(db)).map((lead) => lead.id)).toContain(shira.id);
+  });
+
+  it("joins her new row to her lead when her old row went in the same full copy: one lead, with the old row's notes", async () => {
+    board(CRM).notes.unshift({ id: "n5", item_id: "103", created_at: "2026-10-31T10:00:00Z", text_body: "ביקשה שנחזור אחרי החג", creator: { name: "Ronit" } });
+    await copyFromMonday(deps(), "schedule");
+    const [shira] = await withPhone("972501112233");
+    board(CRM).rows = board(CRM).rows.filter((row) => row.id !== "103");
+    addRow("104", "שירה כהן", "0501112233", "2026-11-02T09:00:00Z");
+    clock = new Date("2026-11-02T10:00:00Z");
+
+    await copyFromMonday(deps(), "schedule");
+
+    expect(await withPhone("972501112233")).toEqual([{ ...shira, monday_item_id: "104", earlier_monday_item_ids: ["103"] }]);
+    expect(await historyOf(shira.id)).toEqual(["ביקשה שנחזור אחרי החג"]);
+  });
+
+  it("follows her lead into the trip when the close flow moves her row, and never makes a lead of the old row", async () => {
+    await copyFromMonday(deps(), "schedule");
+    const [yael] = await withPhone("972542212219");
+    expect(await followClosedRow(db, "101", "9001", FLIGHT)).toBe(yael.id);
+    const closed = { ...yael, monday_item_id: "9001", monday_board_id: FLIGHT, earlier_monday_item_ids: ["101"], status: "registered" };
+    expect(await withPhone("972542212219")).toEqual([closed]);
+
+    // Deleting the old row failed: the copies still read it, and it is no lead.
+    const row = board(CRM).rows.find((candidate) => candidate.id === "101")!;
+    row.updated = "2026-11-02T08:05:00Z";
+    clock = new Date("2026-11-02T08:10:00Z");
+    await copyRecentLeads(deps());
+    clock = new Date("2026-11-02T10:00:00Z");
+    await copyFromMonday(deps(), "schedule");
+    expect(await withPhone("972542212219")).toEqual([closed]);
+
+    // Once it's gone, she stays registered in her trip, with the old row's notes.
+    board(CRM).rows = board(CRM).rows.filter((candidate) => candidate.id !== "101");
+    clock = new Date("2026-11-03T08:00:00Z");
+    await copyFromMonday(deps(), "schedule");
+    expect(await withPhone("972542212219")).toEqual([closed]);
+    expect(await historyOf(yael.id)).toEqual(["שלחתי לה את המסלול", "אין מענה, לחזור מחר"]);
+  });
+
+  it("moves no lead when no lead follows the closed row", async () => {
+    await copyFromMonday(deps(), "schedule");
+    expect(await followClosedRow(db, "555", "9001", FLIGHT)).toBeNull();
+    expect((await db.query("SELECT count(*)::int AS n FROM leads WHERE monday_item_id = '9001'")).rows[0]).toEqual({ n: 0 });
+  });
+});
+
+describe("a lead with no row on the board", () => {
+  it("is never hidden or changed by any copy", async () => {
+    await copyFromMonday(deps(), "schedule");
+    const instagramOnly = await intake({ source: "instagram", instagram: { id: "ig-100", username: "test.user1" }, message: "היי" });
+    const withNumber = await intake({ source: "landing-page", name: "דנה טסט", phone: "0500000101" });
+    const snapshot = async () =>
+      (await db.query("SELECT * FROM leads WHERE id = ANY($1::uuid[]) ORDER BY id", [[instagramOnly, withNumber]])).rows;
+    const before = await snapshot();
+
+    // Rows come and go, the copies run, and then the whole leads board is gone from the account.
+    board(CRM).rows = board(CRM).rows.filter((row) => row.id !== "103");
+    clock = new Date("2026-11-02T08:10:00Z");
+    await copyRecentLeads(deps());
+    clock = new Date("2026-11-02T10:00:00Z");
+    await copyFromMonday(deps(), "schedule");
+    monday.boards = monday.boards.filter((candidate) => candidate.id !== CRM);
+    clock = new Date("2026-11-03T08:00:00Z");
+    await copyFromMonday(deps(), "schedule");
+
+    expect(await snapshot()).toEqual(before);
+    expect(before.map((lead) => [lead.removed_at, lead.monday_item_id, lead.monday_board_id])).toEqual([
+      [null, null, null],
+      [null, null, null],
+    ]);
+  });
+});
+
+describe("the copy's totals", () => {
+  it("count the rows on the lead boards without a phone, whatever other leads the CRM has", async () => {
+    await copyFromMonday(deps(), "schedule");
+    expect((await copyTotals(db)).withoutPhone).toBe(1);
+
+    await intake({ source: "landing-page", name: "דנה טסט", phone: "0500000101" });
+    await intake({ source: "instagram", instagram: { id: "ig-100", username: "test.user1" }, message: "היי" });
+    expect((await copyTotals(db)).withoutPhone).toBe(1);
+
+    board(CRM).rows = board(CRM).rows.filter((row) => row.id !== "103");
+    clock = new Date("2026-11-02T10:00:00Z");
+    await copyFromMonday(deps(), "schedule");
+    expect((await copyTotals(db)).withoutPhone).toBe(1);
+  });
+});

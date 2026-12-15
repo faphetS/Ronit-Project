@@ -133,9 +133,13 @@ describe("migrate", () => {
                               monday_label_pending, monday_sync_next_at)
            VALUES ('m-1', 'b-1', 'g-1', 'דנה טסט', '972500000101', 'talking', 'instagram', now(), now(), 'בשיחה', now())`,
         );
-        expect(await migrate(old)).toEqual(["015_crm_owned_leads"]);
-        const { rows } = await old.query("SELECT monday_label_pending, monday_sync_next_at, monday_item_id, phone FROM leads");
-        expect(rows).toEqual([{ monday_label_pending: null, monday_sync_next_at: null, monday_item_id: "m-1", phone: "972500000101" }]);
+        expect(await migrate(old)).toEqual(["015_crm_owned_leads", "016_lead_earlier_rows"]);
+        const { rows } = await old.query(
+          "SELECT monday_label_pending, monday_sync_next_at, monday_item_id, phone, earlier_monday_item_ids FROM leads",
+        );
+        expect(rows).toEqual([
+          { monday_label_pending: null, monday_sync_next_at: null, monday_item_id: "m-1", phone: "972500000101", earlier_monday_item_ids: [] },
+        ]);
       } finally {
         await pg.close();
       }
@@ -163,5 +167,16 @@ describe("migrate", () => {
     // One note per call, and only the five kinds.
     await expect(db.query(note, [withPhone.id, "שיחה נכנסת · 0:30", "call", "call-1"])).rejects.toThrow();
     await expect(db.query(note, [withPhone.id, "x", "summary", null])).rejects.toThrow();
+  });
+
+  it("keeps the rows a lead followed before: none to begin with, never null", async () => {
+    await db.reset();
+    const { rows } = await db.query<{ id: string; earlier_monday_item_ids: string[] }>(
+      "INSERT INTO leads (name, phone, status, source) VALUES ('דנה טסט', '972500000101', 'new', 'manual') RETURNING id, earlier_monday_item_ids",
+    );
+    expect(rows[0].earlier_monday_item_ids).toEqual([]);
+    await db.query("UPDATE leads SET earlier_monday_item_ids = '{m-1,m-2}' WHERE id = $1", [rows[0].id]);
+    expect((await db.query("SELECT earlier_monday_item_ids FROM leads")).rows).toEqual([{ earlier_monday_item_ids: ["m-1", "m-2"] }]);
+    await expect(db.query("UPDATE leads SET earlier_monday_item_ids = NULL")).rejects.toThrow();
   });
 });

@@ -90,8 +90,10 @@ const ARRIVED_ON = "coalesce(l.inquiry_on, (l.created_at AT TIME ZONE 'Asia/Jeru
 
 interface LeadRow {
   id: string;
-  /** The old board's row id: only leads copied from it have one, and their old notes hang on it. */
+  /** The outside board's row id: only leads copied from it have one, and their old notes hang on it. */
   monday_item_id: string | null;
+  /** The rows it followed before (an old board row, or a row closed into a trip): their notes are hers too. */
+  earlier_monday_item_ids: string[];
   board_name: string | null;
   name: string;
   phone: string | null;
@@ -126,7 +128,7 @@ const TAGS = (n: number) =>
   `EXISTS (SELECT 1 FROM lead_notes c JOIN lead_note_mentions m ON m.note_id = c.id WHERE c.lead_id = l.id AND m.user_id = $${n})`;
 
 const LEAD_SELECT = `
-  SELECT l.id, l.monday_item_id, b.name AS board_name, l.name, l.phone, l.instagram_username, l.source,
+  SELECT l.id, l.monday_item_id, l.earlier_monday_item_ids, b.name AS board_name, l.name, l.phone, l.instagram_username, l.source,
          l.status, l.service, l.calls, l.last_call_on, l.inquiry_on, l.last_message, l.next_step, l.archived,
          l.created_at, l.updated_at, l.customer_id,
          ln.body AS last_note, ln.category AS last_note_category,
@@ -138,7 +140,8 @@ const LEAD_SELECT = `
   FROM leads l LEFT JOIN monday_boards b ON b.id = l.monday_board_id
   LEFT JOIN LATERAL (
     SELECT t.body, t.category FROM (
-      SELECT n.body, n.at, 'note'::text AS category FROM monday_notes n WHERE n.monday_item_id = l.monday_item_id
+      SELECT n.body, n.at, 'note'::text AS category FROM monday_notes n
+      WHERE n.monday_item_id = ANY(array_prepend(l.monday_item_id, l.earlier_monday_item_ids))
       UNION ALL SELECT c.text, c.at, c.category FROM lead_notes c WHERE c.lead_id = l.id
     ) t ORDER BY t.at DESC LIMIT 1
   ) ln ON true`;
@@ -242,11 +245,14 @@ export async function getLead(db: Queryable, id: string): Promise<LeadDto> {
   const row = rows[0];
   if (!row) throw new NotFoundError("Lead");
   const lead = toLead(row);
-  const old = row.monday_item_id
-    ? await db.query<OldNote>("SELECT id, at, author, body FROM monday_notes WHERE monday_item_id = $1 ORDER BY at DESC LIMIT 200", [
-        row.monday_item_id,
-      ])
-    : { rows: [] as OldNote[] };
+  // Her row's notes, and those of the rows she followed before.
+  const rowIds = [...(row.monday_item_id ? [row.monday_item_id] : []), ...row.earlier_monday_item_ids];
+  const old =
+    rowIds.length > 0
+      ? await db.query<OldNote>("SELECT id, at, author, body FROM monday_notes WHERE monday_item_id = ANY($1::text[]) ORDER BY at DESC LIMIT 200", [
+          rowIds,
+        ])
+      : { rows: [] as OldNote[] };
   const crm = await db.query<{ id: string; at: Date; text: string; by_user_id: string | null; edited_at: Date | null; category: NoteCategory }>(
     "SELECT id, at, text, by_user_id, edited_at, category FROM lead_notes WHERE lead_id = $1 ORDER BY at DESC LIMIT 200",
     [id],
