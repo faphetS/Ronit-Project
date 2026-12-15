@@ -35,6 +35,7 @@ import type { TemplateDraft, TemplateSend, TemplateStatus, ZernioClient } from "
 import { createZernioWebhookRouter } from "../greetings/zernio.webhook.js";
 import { ARCHIVE, CRM, fakeAccount, fakeMonday, type FakeMonday } from "../monday-copy/monday-copy.fake.js";
 import { copyFromMonday, type CopyDeps } from "../monday-copy/monday-copy.service.js";
+import { gql } from "../monday/monday.client.js";
 import { maybeSendUmanWelcome } from "../whatsapp/uman-welcome.service.js";
 import { createDashboardRouter, type DashboardOptions } from "./dashboard.routes.js";
 
@@ -410,7 +411,10 @@ describe("adding a lead by hand", () => {
     // A lead without the Uman service gets her phone and no welcome check.
     const other = (await post(shira, "/leads", { name: "test.user2", instagramUsername: "test.user2" }).expect(201)).body.data.lead;
     await post(shira, `/leads/${other.id}/phone`, { phone: "050-000-0103" }).expect(200);
-    expect(await audits("lead-phone-added")).toEqual([{ leadId: id }, { leadId: other.id }]);
+    // Both were logged at the same moment, so in no particular order.
+    const phoneAdds = await audits("lead-phone-added");
+    expect(phoneAdds).toHaveLength(2);
+    expect(phoneAdds).toEqual(expect.arrayContaining([{ leadId: id }, { leadId: other.id }]));
     expect(maybeSendUmanWelcome).toHaveBeenCalledTimes(1);
   });
 
@@ -438,10 +442,14 @@ describe("changing a lead's status", () => {
   it("saves it in the CRM and logs who changed it, and no board label waits to go out", async () => {
     const id = await leadIdOf("101");
     const callsBefore = monday.calls.length;
+    vi.mocked(gql).mockClear();
     const lead = (await post(moran, `/leads/${id}/status`, { status: "no-answer" }).expect(200)).body.data;
     expect(lead).toMatchObject({ id, status: "no-answer" });
     expect(await labelsWaiting()).toEqual([]);
     expect(monday.calls).toHaveLength(callsBefore);
+    // The CRM no longer writes the board's label: nothing calls Monday, now or a moment later.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(gql).not.toHaveBeenCalled();
     expect(await statusLog()).toEqual([{ by_user_id: moran.id, details: { leadId: id, from: "talking", to: "no-answer" } }]);
     expect((await get(moran, "/leads/counts").expect(200)).body.data).toMatchObject({ talking: 0, "no-answer": 1 });
   });
@@ -1073,6 +1081,14 @@ describe("greetings and birthdays", () => {
 });
 
 describe("users and access", () => {
+  // The team is listed by when each person was added, then by name. The fixtures are added within a millisecond or two,
+  // so a tie would sort them by name: distinct times keep the order they were added in.
+  beforeEach(async () => {
+    for (const [n, person] of [ronit, shira, moran].entries()) {
+      await db.query("UPDATE staff_users SET created_at = $2 WHERE id = $1", [person.id, new Date(clock.getTime() - (3 - n) * 60_000)]);
+    }
+  });
+
   it("shows admins the team with emails and invites, and others just the names", async () => {
     await db.query("INSERT INTO staff_users (email, name, role) VALUES ('tal@example.com', 'טל', 'sales')");
     const full = (await get(ronit, "/users").expect(200)).body.data;
