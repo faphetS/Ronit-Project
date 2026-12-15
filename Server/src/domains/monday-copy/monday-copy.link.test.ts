@@ -462,12 +462,11 @@ describe("a row that leaves the leads board", () => {
     expect((await listLeads(db)).map((lead) => lead.id)).toContain(shira.id);
   });
 
-  it("hides a lead nobody worked on in the CRM when the office deletes its row, on either board; automatic and call notes don't count", async () => {
+  it("hides a lead nobody worked on in the CRM when the office deletes its row, on either board; automatic notes don't count", async () => {
     await copyFromMonday(deps(), "schedule");
     const [shira] = await withPhone("972501112233");
     const [rachel] = await withPhone("972529998877");
     await note(shira.id, null, "auto", "פנתה שוב דרך האתר");
-    await note(shira.id, null, "call", "שיחה נכנסת · 0:30");
     board(CRM).rows = board(CRM).rows.filter((row) => row.id !== "103");
     board(ARCHIVE).rows = [];
 
@@ -493,6 +492,7 @@ describe("a row that leaves the leads board", () => {
   it.each([
     ["a note a person wrote", async (id: string) => note(id, await staffMember(), "question", "מה עם הדרכון?")],
     ["a note whose writer's account is gone", (id: string) => note(id, null, "note", "התקשרתי")],
+    ["a call the office made with her (its call note)", (id: string) => note(id, null, "call", "שיחה יוצאת · 2:05 · test.agent")],
     ["a status change", (id: string) => db.query("UPDATE leads SET status = 'talking', status_changed_at = '2026-11-02T08:30:00Z' WHERE id = $1", [id])],
     [
       "a group",

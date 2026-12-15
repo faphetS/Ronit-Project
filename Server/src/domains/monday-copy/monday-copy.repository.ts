@@ -195,14 +195,13 @@ async function clearGoneRows(tx: Queryable, boardId: string, leads: LeadRecord[]
 }
 
 /**
- * Nobody worked on the lead in the CRM: no note a person wrote (call and automatic notes are the server's; a person's
- * note keeps its kind when its writer's account is gone), no status set in the CRM, no group, and nothing the office
- * did to her in the log (Add lead, a phone added). Whether the intake made her is kept nowhere once a row joined her,
- * so that can't count.
+ * Nobody worked on the lead in the CRM: no note but automatic ones (a person's note counts, and keeps its kind when its
+ * writer's account is gone; so does a call's note: the office called her), no status set in the CRM, no group, and
+ * nothing the office did to her in the log (Add lead, a phone added). Whether the intake made her is kept nowhere once
+ * a row joined her, so that can't count.
  */
 const NOBODY_WORKED_ON_IT = `(leads.status_changed_at IS NULL AND leads.customer_id IS NULL
-  AND NOT EXISTS (SELECT 1 FROM lead_notes n
-                  WHERE n.lead_id = leads.id AND (n.by_user_id IS NOT NULL OR n.category NOT IN ('auto', 'call')))
+  AND NOT EXISTS (SELECT 1 FROM lead_notes n WHERE n.lead_id = leads.id AND (n.by_user_id IS NOT NULL OR n.category <> 'auto'))
   AND NOT EXISTS (SELECT 1 FROM audit_log a WHERE a.details->>'leadId' = leads.id::text))`;
 
 /**
