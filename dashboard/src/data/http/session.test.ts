@@ -37,6 +37,20 @@ describe("createApiClient", () => {
     await expect(api.get("/x")).rejects.toMatchObject({ status: 0, code: "NETWORK_ERROR" });
     await expect(api.get("/x")).rejects.toMatchObject({ status: 502, code: "HTTP_ERROR" });
   });
+
+  it("keeps the rest of an error's body as its details", async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(json(409, { status: "error", code: "LEAD_EXISTS", message: "A lead with these details already exists", leadId: "lead-7" }))
+      .mockResolvedValueOnce(json(400, { status: "error", code: "VALIDATION_ERROR", message: "Invalid" }));
+    const api = createApiClient({ baseUrl: "", fetch });
+    const exists = await api.post("/api/dashboard/leads").catch((caught: unknown) => caught);
+    expect(exists).toBeInstanceOf(ApiError);
+    expect(exists).toMatchObject({ status: 409, code: "LEAD_EXISTS", message: "A lead with these details already exists" });
+    expect((exists as ApiError).details).toEqual({ leadId: "lead-7" });
+    const invalid = await api.post("/api/dashboard/leads").catch((caught: unknown) => caught);
+    expect((invalid as ApiError).details).toEqual({});
+  });
 });
 
 describe("createHttpSessionService", () => {

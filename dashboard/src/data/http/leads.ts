@@ -13,15 +13,27 @@ const noteBody = (text: string, mentions?: string[], category?: NoteCategory) =>
 /** A note as the API sends it: a server from before note kinds sends no `category`. */
 type ApiEvent = Omit<LeadEvent, "category"> & { category?: NoteCategory };
 
-/** A lead as the API sends it: a server from before tags on cards sends no `tagged`, one from before note kinds no kinds. */
-type ApiLead = Omit<Lead, "tagged" | "lastNoteCategory" | "history"> & { tagged?: string[]; lastNoteCategory?: NoteCategory; history: ApiEvent[] };
+/**
+ * A lead as the API sends it. A server from before tags on cards sends no `tagged`, one from before note kinds no
+ * kinds, and one from before leads without a phone no `instagramUsername`.
+ */
+type ApiLead = Omit<Lead, "tagged" | "lastNoteCategory" | "history" | "instagramUsername"> & {
+  tagged?: string[];
+  lastNoteCategory?: NoteCategory;
+  history: ApiEvent[];
+  instagramUsername?: string | null;
+};
 
 /** No kind means a plain note. */
 const withKind = (note: ApiEvent): LeadEvent => ({ ...note, category: note.category ?? "note" });
 
-/** No `tagged` means nobody is tagged and no kind a plain note, so the board never depends on the server being as new as the dashboard. */
+/**
+ * No `tagged` means nobody is tagged, no kind a plain note, and no username none, so the board never depends on the
+ * server being as new as the dashboard.
+ */
 const withTags = ({ history, ...lead }: ApiLead): Lead => ({
   ...lead,
+  instagramUsername: lead.instagramUsername ?? null,
   tagged: lead.tagged ?? [],
   lastNoteCategory: lead.lastNoteCategory ?? "note",
   history: (history ?? []).map(withKind),
@@ -51,5 +63,8 @@ export function createHttpLeadsService(api: ApiClient): LeadsService {
     },
     mentions: () => http.get<MentionFeed>("/mentions"),
     markMentionsSeen: (noteIds) => http.post<{ unread: number }>("/mentions/seen", noteIds ? { noteIds } : {}),
+    // Both answer { lead }: the lead's card, as GET /leads/:id gives it.
+    add: async (input) => withTags((await http.post<{ lead: ApiLead }>("/leads", input)).lead),
+    addPhone: async (id, phone) => withTags((await http.post<{ lead: ApiLead }>(`/leads/${segment(id)}/phone`, { phone }, "Lead", id)).lead),
   };
 }

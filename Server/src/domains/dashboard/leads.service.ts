@@ -1,4 +1,3 @@
-import { env } from "../../config/env.js";
 import type { Queryable } from "../../config/pg.js";
 import { NotFoundError } from "../../lib/errors.js";
 import { isOptedOut } from "../greetings/opt-outs.js";
@@ -7,41 +6,44 @@ import { localPhone, phoneSearchDigits } from "./dashboard.format.js";
 import type { NoteCategory } from "./lead-notes.service.js";
 import { mentionsByNote } from "./mentions.service.js";
 
-/** Leads, as copied from Monday's CRM boards. Their status can also change in the CRM: see lead-status.service.ts. */
+/**
+ * The CRM's leads. Every source adds them through the intake (leads-intake/), and the office through Add lead. A status
+ * changes in the CRM only (lead-status.service.ts). Leads copied from the old board keep the notes copied with them.
+ */
 
 export interface LeadEventDto {
   id: string;
   at: string;
   text: string;
   source: "crm" | "monday";
-  /** A CRM note has the staff member's id; a Monday note has an author's name instead. */
+  /** A staff note has the staff member's id; an old board note has an author's name instead; call and automatic notes have neither. */
   byUserId: string | null;
   author: string | null;
   mondayBoard: string | null;
   editedAt: string | null;
-  /** The staff tagged in a CRM note (@-mentions); Monday's notes have none. */
+  /** The staff tagged in a CRM note (@-mentions); the old board's notes have none. */
   mentions: string[];
-  /** A CRM note's kind; Monday's notes are plain notes. */
+  /** A CRM note's kind; the old board's notes are plain notes. */
   category: NoteCategory;
 }
 
 export interface LeadDto {
   id: string;
   name: string;
-  phone: string;
+  /** In the local form (0501234567); null for a lead known only on Instagram. */
+  phone: string | null;
+  /** Her Instagram username without "@", when she came from Instagram or was added with one. */
+  instagramUsername: string | null;
   source: LeadSource;
   status: LeadStatus;
   service: Service | null;
-  /** Monday doesn't say which trip, or which dashboard user; these stay empty until the switch-over. */
+  /** Which trip, and which dashboard user: not kept yet, so these stay empty. */
   groupId: null;
   assigneeId: null;
-  mondayBoard: string;
-  mondayGroup: string;
-  mondayUrl: string;
   createdAt: string;
   updatedAt: string;
   lastNote: string;
-  /** The kind of the newest note, when lastNote is one ("note" for Monday's notes and for the fallbacks). */
+  /** The kind of the newest note, when lastNote is one ("note" for the old board's notes and for the fallbacks). */
   lastNoteCategory: NoteCategory;
   archived: boolean;
   calls: number;
@@ -49,8 +51,6 @@ export interface LeadDto {
   inquiryOn: string | null;
   lastMessage: string | null;
   nextStep: string | null;
-  /** A status changed in the CRM whose label hasn't reached Monday yet. */
-  mondayPending: boolean;
   /** The customer card this lead is linked to, once it joined a group. */
   customerId: string | null;
   /** The staff tagged in the lead's CRM notes, each once, the most recently tagged first. Lists fill it too (the board marks these cards). */
@@ -85,17 +85,17 @@ export interface LeadDayDto {
   count: number;
 }
 
-/** The day a lead came in: Monday's "תאריך פנייה", or else the day its row was made, in Israel. */
+/** The day a lead came in (the old board's "תאריך פנייה", or the day the intake got her), else the day its row was made, in Israel. */
 const ARRIVED_ON = "coalesce(l.inquiry_on, (l.created_at AT TIME ZONE 'Asia/Jerusalem')::date)";
 
 interface LeadRow {
   id: string;
-  monday_item_id: string;
-  monday_board_id: string;
-  monday_group: string;
+  /** The old board's row id: only leads copied from it have one, and their old notes hang on it. */
+  monday_item_id: string | null;
   board_name: string | null;
   name: string;
-  phone: string;
+  phone: string | null;
+  instagram_username: string | null;
   source: LeadSource;
   status: LeadStatus;
   service: Service | null;
@@ -109,9 +109,16 @@ interface LeadRow {
   updated_at: Date;
   last_note: string | null;
   last_note_category: NoteCategory | null;
-  monday_label_pending: string | null;
   customer_id: string | null;
   tagged: string[];
+}
+
+/** A note copied from the old board. */
+interface OldNote {
+  id: string;
+  at: Date;
+  author: string | null;
+  body: string;
 }
 
 /** Leads whose CRM notes tag this staff member ($n). */
@@ -119,9 +126,9 @@ const TAGS = (n: number) =>
   `EXISTS (SELECT 1 FROM lead_notes c JOIN lead_note_mentions m ON m.note_id = c.id WHERE c.lead_id = l.id AND m.user_id = $${n})`;
 
 const LEAD_SELECT = `
-  SELECT l.id, l.monday_item_id, l.monday_board_id, l.monday_group, b.name AS board_name, l.name, l.phone, l.source,
+  SELECT l.id, l.monday_item_id, b.name AS board_name, l.name, l.phone, l.instagram_username, l.source,
          l.status, l.service, l.calls, l.last_call_on, l.inquiry_on, l.last_message, l.next_step, l.archived,
-         l.created_at, l.updated_at, l.monday_label_pending, l.customer_id,
+         l.created_at, l.updated_at, l.customer_id,
          ln.body AS last_note, ln.category AS last_note_category,
          (SELECT coalesce(array_agg(t.user_id::text ORDER BY t.last_at DESC, t.user_id), '{}') FROM (
             SELECT m.user_id, max(m.created_at) AS last_at
@@ -136,24 +143,17 @@ const LEAD_SELECT = `
     ) t ORDER BY t.at DESC LIMIT 1
   ) ln ON true`;
 
-/** Where a row opens in Monday. */
-export function mondayUrl(boardId: string, itemId: string): string {
-  return `https://${env.MONDAY_ACCOUNT_SLUG}.monday.com/boards/${boardId}/pulses/${itemId}`;
-}
-
 function toLead(row: LeadRow): LeadDto {
   return {
     id: row.id,
     name: row.name,
-    phone: localPhone(row.phone),
+    phone: row.phone ? localPhone(row.phone) : null,
+    instagramUsername: row.instagram_username,
     source: row.source,
     status: row.status,
     service: row.service,
     groupId: null,
     assigneeId: null,
-    mondayBoard: row.board_name ?? "",
-    mondayGroup: row.monday_group,
-    mondayUrl: mondayUrl(row.monday_board_id, row.monday_item_id),
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
     lastNote: row.last_note ?? row.next_step ?? row.last_message ?? "",
@@ -164,7 +164,6 @@ function toLead(row: LeadRow): LeadDto {
     inquiryOn: row.inquiry_on,
     lastMessage: row.last_message,
     nextStep: row.next_step,
-    mondayPending: row.monday_label_pending !== null,
     customerId: row.customer_id,
     tagged: row.tagged,
     history: [],
@@ -175,8 +174,8 @@ function toLead(row: LeadRow): LeadDto {
 const LIST_LIMIT = 500;
 
 /**
- * The open pipeline (not archived, not "not relevant"), newest Monday update first; "not-relevant"
- * lists those instead. A search, or a day, also finds archived leads, after the open ones.
+ * The open pipeline (not archived, not "not relevant"), the most recently updated first; "not-relevant" lists those
+ * instead. A search (a name, phone digits or an Instagram username), or a day, also finds archived leads, after the open ones.
  */
 export async function listLeads(db: Queryable, filters: LeadFilters = {}): Promise<LeadDto[]> {
   const where = ["l.removed_at IS NULL"];
@@ -194,15 +193,17 @@ export async function listLeads(db: Queryable, filters: LeadFilters = {}): Promi
   if (filters.taggedUserId) add(TAGS, filters.taggedUserId);
   const term = filters.search?.trim();
   if (term) {
-    values.push(`%${term.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
-    const byName = `l.name ILIKE $${values.length}`;
+    /** A LIKE pattern for the text, anywhere in the column; returns its parameter's number. */
+    const like = (text: string) => {
+      values.push(`%${text.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
+      return values.length;
+    };
+    const matches = [`l.name ILIKE $${like(term)}`];
+    const username = term.replace(/^@/, "");
+    if (username) matches.push(`l.instagram_username ILIKE $${like(username)}`);
     const digits = phoneSearchDigits(term);
-    if (digits) {
-      values.push(`%${digits}%`);
-      where.push(`(${byName} OR l.phone LIKE $${values.length})`);
-    } else {
-      where.push(byName);
-    }
+    if (digits) matches.push(`l.phone LIKE $${like(digits)}`);
+    where.push(`(${matches.join(" OR ")})`);
   } else if (!filters.day) {
     where.push("NOT l.archived");
   }
@@ -235,15 +236,17 @@ export async function leadDays(db: Queryable): Promise<LeadDayDto[]> {
   return rows;
 }
 
-/** A lead with its Monday notes, newest first. Archived leads too. */
+/** A lead with its notes, newest first: the CRM's own, and the old board's for a lead copied from it. Archived leads too. */
 export async function getLead(db: Queryable, id: string): Promise<LeadDto> {
   const { rows } = await db.query<LeadRow>(`${LEAD_SELECT} WHERE l.id = $1 AND l.removed_at IS NULL`, [id]);
-  if (!rows[0]) throw new NotFoundError("Lead");
-  const lead = toLead(rows[0]);
-  const monday = await db.query<{ id: string; at: Date; author: string | null; body: string }>(
-    "SELECT id, at, author, body FROM monday_notes WHERE monday_item_id = $1 ORDER BY at DESC LIMIT 200",
-    [rows[0].monday_item_id],
-  );
+  const row = rows[0];
+  if (!row) throw new NotFoundError("Lead");
+  const lead = toLead(row);
+  const old = row.monday_item_id
+    ? await db.query<OldNote>("SELECT id, at, author, body FROM monday_notes WHERE monday_item_id = $1 ORDER BY at DESC LIMIT 200", [
+        row.monday_item_id,
+      ])
+    : { rows: [] as OldNote[] };
   const crm = await db.query<{ id: string; at: Date; text: string; by_user_id: string | null; edited_at: Date | null; category: NoteCategory }>(
     "SELECT id, at, text, by_user_id, edited_at, category FROM lead_notes WHERE lead_id = $1 ORDER BY at DESC LIMIT 200",
     [id],
@@ -262,14 +265,14 @@ export async function getLead(db: Queryable, id: string): Promise<LeadDto> {
       mentions: tagged.get(note.id) ?? [],
       category: note.category,
     })),
-    ...monday.rows.map((note) => ({
+    ...old.rows.map((note) => ({
       id: note.id,
       at: note.at.toISOString(),
       text: note.body,
       source: "monday" as const,
       byUserId: null,
       author: note.author,
-      mondayBoard: lead.mondayBoard || null,
+      mondayBoard: row.board_name || null,
       editedAt: null,
       mentions: [],
       category: "note" as const,
@@ -284,6 +287,6 @@ export async function getLead(db: Queryable, id: string): Promise<LeadDto> {
       )
     : { rows: [] };
   lead.groups = groups.rows;
-  lead.messagesOptOut = await isOptedOut(db, rows[0].phone);
+  lead.messagesOptOut = await isOptedOut(db, row.phone);
   return lead;
 }

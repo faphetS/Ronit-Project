@@ -1,0 +1,117 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../../config/env.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../config/env.js")>();
+  return { env: { ...actual.env, DB_FILE_PATH: ":memory:" } };
+});
+vi.mock("../../config/logger.js", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
+vi.mock("../../db/startup.js", () => ({ crmDatabase: vi.fn() }));
+vi.mock("../../lib/cron-job.js", () => ({ scheduleExclusive: vi.fn() }));
+vi.mock("../whatsapp/uman-welcome.service.js", () => ({ maybeSendUmanWelcome: vi.fn(async () => undefined) }));
+
+import { getDb } from "../../config/db.js";
+import { logger } from "../../config/logger.js";
+import { crmDatabase } from "../../db/startup.js";
+import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.js";
+import { scheduleExclusive } from "../../lib/cron-job.js";
+import { drainIntakeRetries, queueIntake, retryWaitMinutes, startLeadIntakeRetryCron } from "./lead-intake.retry.js";
+import type { CallInput } from "./lead-intake.types.js";
+
+let db: TestDb;
+beforeAll(async () => {
+  db = await createTestDb();
+}, TEST_DB_TIMEOUT_MS);
+afterAll(async () => {
+  await db.close();
+});
+beforeEach(async () => {
+  await db.reset();
+  getDb().exec("DELETE FROM lead_intake_retry; DELETE FROM known_senders; DELETE FROM pending_clarifications;");
+  vi.mocked(crmDatabase).mockResolvedValue(db);
+});
+
+const call: CallInput = {
+  callId: "call-1",
+  phone: "972500000101",
+  at: new Date("2026-12-14T08:00:00Z"),
+  inbound: true,
+  answered: true,
+  durationSec: 30,
+  agentName: null,
+};
+const soon = () => new Date(Date.now() + 1000);
+const sqliteDate = (text: string) => new Date(`${text.replace(" ", "T")}Z`);
+
+describe("drainIntakeRetries", () => {
+  it("replays a saved arrival at her arrival time and links her Instagram memory", async () => {
+    getDb().prepare("INSERT INTO pending_clarifications (platform, sender_id, monday_item_id) VALUES ('instagram', 'ig-100', '')").run();
+    queueIntake(
+      "receive",
+      { source: "instagram", instagram: { id: "ig-100", username: "test.user1" }, message: "היי", inquiry: true, arrivedAt: new Date("2026-12-14T08:00:00Z") },
+      "connection refused",
+    );
+    expect(await drainIntakeRetries(soon())).toEqual({ replayed: 1, failed: 0, gaveUp: 0 });
+    const { rows } = await db.query<{ id: string; name: string; created_at: Date }>("SELECT id, name, created_at FROM leads");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].name).toBe("test.user1");
+    expect(rows[0].created_at.toISOString()).toBe("2026-12-14T08:00:00.000Z");
+    expect(getDb().prepare("SELECT lead_id, sender_username FROM known_senders WHERE sender_id = 'ig-100'").get()).toEqual({
+      lead_id: rows[0].id,
+      sender_username: "test.user1",
+    });
+    expect(getDb().prepare("SELECT lead_id FROM pending_clarifications WHERE sender_id = 'ig-100'").get()).toEqual({ lead_id: rows[0].id });
+    expect(getDb().prepare("SELECT COUNT(*) AS n FROM lead_intake_retry").get()).toEqual({ n: 0 });
+  });
+
+  it("replays a saved call, note and all", async () => {
+    const { rows } = await db.query<{ id: string }>(
+      "INSERT INTO leads (name, phone, status, source) VALUES ('דנה טסט', '972500000101', 'talking', 'landing-page') RETURNING id",
+    );
+    queueIntake("call", call, "timeout");
+    expect(await drainIntakeRetries(soon())).toEqual({ replayed: 1, failed: 0, gaveUp: 0 });
+    expect((await db.query("SELECT calls FROM leads WHERE id = $1", [rows[0].id])).rows).toEqual([{ calls: 1 }]);
+    const notes = await db.query<{ text: string; at: Date }>("SELECT text, at FROM lead_notes WHERE call_id = 'call-1'");
+    expect(notes.rows[0].text).toBe("שיחה נכנסת · 0:30");
+    expect(notes.rows[0].at.toISOString()).toBe("2026-12-14T08:00:00.000Z");
+  });
+
+  it("waits longer after each failure, up to an hour", async () => {
+    vi.mocked(crmDatabase).mockResolvedValue(null);
+    queueIntake("call", call, "timeout");
+    const waits: number[] = [];
+    let now = soon();
+    for (let i = 0; i < 8; i++) {
+      expect(await drainIntakeRetries(now)).toEqual({ replayed: 0, failed: 1, gaveUp: 0 });
+      const { next_attempt_at } = getDb().prepare("SELECT next_attempt_at FROM lead_intake_retry").get() as { next_attempt_at: string };
+      const next = sqliteDate(next_attempt_at);
+      waits.push(Math.round((next.getTime() - now.getTime()) / 60_000));
+      now = next;
+    }
+    expect(waits).toEqual([1, 2, 4, 8, 16, 32, 60, 60]);
+    expect([1, 2, 3, 7, 8].map((attempts) => retryWaitMinutes(attempts))).toEqual([1, 2, 4, 60, 60]);
+  });
+
+  it("gives up after 7 days, keeps the row and says so", async () => {
+    vi.mocked(crmDatabase).mockResolvedValue(null);
+    queueIntake("call", call, "timeout");
+    getDb().prepare("UPDATE lead_intake_retry SET created_at = '2026-12-01 08:00:00', next_attempt_at = '2026-12-01 08:00:00'").run();
+    expect(await drainIntakeRetries(new Date("2026-12-08T07:59:00Z"))).toEqual({ replayed: 0, failed: 1, gaveUp: 0 });
+    getDb().prepare("UPDATE lead_intake_retry SET next_attempt_at = '2026-12-01 08:00:00'").run();
+    expect(await drainIntakeRetries(new Date("2026-12-08T08:00:00Z"))).toEqual({ replayed: 0, failed: 0, gaveUp: 1 });
+    const row = getDb().prepare("SELECT id, gave_up_at, last_error FROM lead_intake_retry").get() as {
+      id: number;
+      gave_up_at: string;
+      last_error: string;
+    };
+    expect(row).toMatchObject({ gave_up_at: "2026-12-08 08:00:00", last_error: "CRM database unreachable" });
+    expect(logger.error).toHaveBeenCalledWith({ retryId: row.id }, "Lead could not be saved to the CRM after 7 days — manual recovery needed");
+    expect(await drainIntakeRetries(new Date("2026-12-09T08:00:00Z"))).toEqual({ replayed: 0, failed: 0, gaveUp: 0 });
+  });
+});
+
+describe("startLeadIntakeRetryCron", () => {
+  it("runs every minute", () => {
+    startLeadIntakeRetryCron();
+    expect(scheduleExclusive).toHaveBeenCalledWith("* * * * *", "Lead intake retry", expect.any(Function));
+  });
+});

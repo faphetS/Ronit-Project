@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { motion } from "motion/react";
 import { useCopy, useLocale } from "../../content/locale";
 import type { Lead } from "../../data/types";
@@ -7,14 +7,18 @@ import { cx } from "../../lib/cx";
 import { formatDate, formatDayMonth, formatPhone } from "../../lib/format";
 import { PRESS_SCALE, springs } from "../../motion/springs";
 import { Avatar } from "../../ui/Avatar";
+import { Button } from "../../ui/Button";
+import { Field } from "../../ui/Field";
 import { Icon } from "../../ui/Icon";
 import type { IconName } from "../../ui/icons";
 import { KeyValue, type KeyValueItem } from "../../ui/KeyValue";
 import { Ltr } from "../../ui/Ltr";
 import { Skeleton } from "../../ui/states";
 import type { SurfaceVariant } from "../../ui/Surface";
-import { initialOf, telHref, whatsappHref } from "./leads-model";
-import { useCan, useMaySee, useSetLeadOptOut } from "../../data/queries";
+import { existingLeadId, phoneLongEnough } from "./add-lead";
+import { initialOf, instagramHref, telHref, whatsappHref } from "./leads-model";
+import { useLeadsUrl } from "./leads-url";
+import { useAddLeadPhone, useCan, useMaySee, useSetLeadOptOut } from "../../data/queries";
 import { useToast } from "../../ui/toast-context";
 import { errorText } from "../greetings/messages-model";
 import { OptOutSwitch } from "../shared/OptOutSwitch";
@@ -91,25 +95,132 @@ function ContactLink({ href, icon, label, solid = false, newTabLabel }: ContactL
   );
 }
 
-/** WhatsApp and a phone call, side by side. */
-export function LeadContactLinks({ phone }: { phone: string }) {
+/** WhatsApp and a phone call, side by side; her Instagram profile for a lead with only a username; nothing with neither. */
+export function LeadContactLinks({ lead }: { lead: Pick<Lead, "phone" | "instagramUsername"> }) {
   const { leadsCopy: copy } = useCopy();
+  if (lead.phone) {
+    return (
+      <div className="flex gap-2">
+        <ContactLink href={whatsappHref(lead.phone)} icon="chat" label={copy.detail.whatsapp} newTabLabel={copy.detail.newTab(copy.detail.whatsapp)} solid />
+        <ContactLink href={telHref(lead.phone)} icon="phone" label={copy.detail.call} />
+      </div>
+    );
+  }
+  if (!lead.instagramUsername) return null;
   return (
     <div className="flex gap-2">
-      <ContactLink href={whatsappHref(phone)} icon="chat" label={copy.detail.whatsapp} newTabLabel={copy.detail.newTab(copy.detail.whatsapp)} solid />
-      <ContactLink href={telHref(phone)} icon="phone" label={copy.detail.call} />
+      <ContactLink
+        href={instagramHref(lead.instagramUsername)}
+        icon="instagram"
+        label={copy.detail.openInstagram}
+        newTabLabel={copy.detail.newTab(copy.detail.openInstagram)}
+        solid
+      />
     </div>
   );
 }
 
-/** Phone, source, service, the first contact and the calls. */
+/**
+ * "הוספת טלפון" for a lead who has none, so she can join a trip and get messages. Full Leads access only. A number
+ * another lead has offers that lead instead. Nothing shows for a lead who has a phone.
+ */
+export function LeadAddPhone({ lead, surface }: { lead: Lead; surface: SurfaceVariant }) {
+  const { leadsCopy: copy, uiCopy } = useCopy();
+  const text = copy.addPhone;
+  const toast = useToast();
+  const save = useAddLeadPhone();
+  const canAdd = useCan("leads", "full");
+  const { leadHref } = useLeadsUrl();
+  const [open, setOpen] = useState(false);
+  const [phone, setPhone] = useState("");
+  const [message, setMessage] = useState("");
+  // The lead that already has this number, after a LEAD_EXISTS.
+  const [existing, setExisting] = useState<string | null>(null);
+  if (lead.phone || !canAdd) return null;
+
+  const close = () => {
+    setOpen(false);
+    setPhone("");
+    setMessage("");
+    setExisting(null);
+  };
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!phoneLongEnough(phone)) {
+      setMessage(copy.add.problems.phone);
+      return;
+    }
+    save.mutate(
+      { id: lead.id, phone: phone.trim() },
+      {
+        onSuccess: () => {
+          toast.show({ message: text.saved });
+          close();
+        },
+        onError: (error) => {
+          const id = existingLeadId(error);
+          setExisting(id);
+          setMessage(id ? copy.add.exists : errorText({ "has-phone": text.hasPhone }, error, text.failed));
+        },
+      },
+    );
+  };
+
+  if (!open) {
+    return (
+      <Button variant="outline" size="sm" icon="phone" onClick={() => setOpen(true)} className="self-start">
+        {text.button}
+      </Button>
+    );
+  }
+  return (
+    <form aria-label={text.button} onSubmit={submit} noValidate className="flex flex-col gap-2.5">
+      <Field
+        label={text.label}
+        icon="phone"
+        name="lead-phone"
+        type="tel"
+        inputMode="tel"
+        autoComplete="off"
+        dir="ltr"
+        autoFocus
+        onPaper={surface === "card"}
+        value={phone}
+        onChange={(value) => {
+          setPhone(value);
+          setMessage("");
+          setExisting(null);
+        }}
+      />
+      <p role="status" className="min-h-5 text-small text-status-warning">
+        {message}
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <Button type="submit" size="sm" disabled={save.isPending}>
+          {text.save}
+        </Button>
+        <Button variant="outline" size="sm" onClick={close}>
+          {uiCopy.cancel}
+        </Button>
+        {existing ? (
+          <Button variant="outline" size="sm" icon="forward" to={leadHref(existing)}>
+            {copy.add.open}
+          </Button>
+        ) : null}
+      </div>
+    </form>
+  );
+}
+
+/** Phone and Instagram username when they're known, source, service, the first contact and the calls. */
 export function LeadFacts({ lead, surface }: { lead: Lead; surface: SurfaceVariant }) {
   const { leadsCopy: copy } = useCopy();
   const { locale } = useLocale();
   const inquiry = lead.inquiryOn ? dayAt(lead.inquiryOn) : new Date(lead.createdAt);
   const lastCall = lead.lastCallOn ? formatDayMonth(dayAt(lead.lastCallOn), locale) : null;
   const items: KeyValueItem[] = [
-    { key: "phone", label: copy.detail.phone, value: <Ltr>{formatPhone(lead.phone)}</Ltr> },
+    ...(lead.phone ? [{ key: "phone", label: copy.detail.phone, value: <Ltr>{formatPhone(lead.phone)}</Ltr> }] : []),
+    ...(lead.instagramUsername ? [{ key: "instagram", label: copy.detail.instagram, value: <Ltr>{`@${lead.instagramUsername}`}</Ltr> }] : []),
     { key: "source", label: copy.detail.source, value: copy.sources[lead.source] },
     { key: "service", label: copy.detail.service, value: lead.service ? copy.services[lead.service] : copy.noService },
     { key: "inquiry", label: copy.detail.inquiry, value: formatDate(inquiry, locale) },
@@ -126,6 +237,8 @@ export function LeadOptOut({ lead, surface }: { lead: Lead; surface: SurfaceVari
   const setOptOut = useSetLeadOptOut();
   const canChange = useCan("leads", "full");
   const maySee = useMaySee("leads", "full");
+  // A lead with no number has no messages to stop.
+  if (!lead.phone) return null;
   const change = (optedOut: boolean) =>
     setOptOut.mutate(
       { id: lead.id, optedOut },

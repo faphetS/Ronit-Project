@@ -21,7 +21,7 @@ import { useCopy, useLocale } from "../../content/locale";
 import type { Lead, SettableLeadStatus } from "../../data/types";
 import { dayAt } from "../../lib/clock";
 import { cx } from "../../lib/cx";
-import { formatDayMonth, formatNumber, formatPhone } from "../../lib/format";
+import { formatDayMonth, formatNumber } from "../../lib/format";
 import { useFirstKeys, type RowMotion } from "../../motion/cascade";
 import { CARD_PRESS_SCALE, springs } from "../../motion/springs";
 import { cardVariants, rowVariants } from "../../motion/variants";
@@ -33,7 +33,7 @@ import { StatusTag, type StatusTone } from "../../ui/StatusTag";
 import { Surface } from "../../ui/Surface";
 import { NoteKindBadge } from "./LeadNotes";
 import type { useSettledLeads } from "./leads-data";
-import { arrivedOn, BOARD_COLUMNS, boardLeads, moveFor, telHref, whatsappHref, type DropTarget } from "./leads-model";
+import { arrivedOn, BOARD_COLUMNS, boardLeads, contactLine, instagramHref, moveFor, telHref, whatsappHref, type DropTarget } from "./leads-model";
 import { TaggedPeople } from "./TaggedPeople";
 
 type SettledLeads = ReturnType<typeof useSettledLeads>;
@@ -467,10 +467,10 @@ function LeadCard({ lead, selected, href, row, canMove, justDropped, picking }: 
         <Chip>{copy.sources[lead.source]}</Chip>
         {lead.archived ? <Chip>{copy.archived}</Chip> : null}
       </div>
-      {/* The newest note, two lines at most: a question or an answer says so first. */}
+      {/* The newest note, two lines at most: a question, an answer or an automatic note says so first, and a call shows a phone. */}
       {lead.lastNote ? (
         <p className="mt-2 line-clamp-2 text-caption break-words text-copy">
-          <NoteKindBadge kind={lead.lastNoteCategory} compact className="me-1.5 align-[1px]" />
+          <NoteKindBadge kind={lead.lastNoteCategory} compact className="me-1.5" />
           {lead.lastNote}
         </p>
       ) : null}
@@ -480,15 +480,22 @@ function LeadCard({ lead, selected, href, row, canMove, justDropped, picking }: 
           <TaggedPeople ids={lead.tagged} className="ms-auto" />
         </div>
       ) : null}
-      <div className="relative z-10 mt-3 flex items-center justify-between gap-2 border-t border-line pt-2.5">
-        <span className="text-small text-copy">
-          <Ltr>{formatPhone(lead.phone)}</Ltr>
-        </span>
-        <span className="flex gap-1.5">
-          <ContactLink href={whatsappHref(lead.phone)} icon="chat" label={copy.board.whatsapp(lead.name)} newTab />
-          <ContactLink href={telHref(lead.phone)} icon="phone" label={copy.board.call(lead.name)} />
-        </span>
-      </div>
+      {/* How to reach her: her phone with WhatsApp and a call, or her Instagram profile; nothing when neither is known. */}
+      {lead.phone || lead.instagramUsername ? (
+        <div className="relative z-10 mt-3 flex items-center justify-between gap-2 border-t border-line pt-2.5">
+          <span className="text-small text-copy">
+            <Ltr>{contactLine(lead)}</Ltr>
+          </span>
+          {lead.phone ? (
+            <span className="flex gap-1.5">
+              <ContactLink href={whatsappHref(lead.phone)} icon="chat" label={copy.board.whatsapp(lead.name)} newTab />
+              <ContactLink href={telHref(lead.phone)} icon="phone" label={copy.board.call(lead.name)} />
+            </span>
+          ) : lead.instagramUsername ? (
+            <ContactLink href={instagramHref(lead.instagramUsername)} icon="instagram" label={copy.board.instagram(lead.name)} newTab />
+          ) : null}
+        </div>
+      ) : null}
     </motion.li>
   );
 }

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { ApiError } from "../http/client";
 import { EMPTY_AUDIENCE } from "../rules";
-import type { MessageAudience } from "../types";
+import { NotFoundError, type NewLead } from "../services";
+import type { LeadEvent, MessageAudience } from "../types";
 import { createDemoServices } from "./demoServices";
 
 const ME = { id: "demo-user", name: "חשבון הדגמה", initial: "ח", role: "admin" as const, passportAccess: true, demo: true };
@@ -45,7 +47,11 @@ describe("the demo's sample data", () => {
     expect(birthdays.upcoming).toHaveLength(4);
     expect(birthdays.recent).toHaveLength(5);
     expect((await demo.users.list()).users.some((user) => user.id === ME.id)).toBe(true);
-    expect((await demo.imports.latest()).boards).toHaveLength(4);
+    // The copy reads the trip and challah boards only, and its totals count them as the server does.
+    const copied = await demo.imports.latest();
+    expect(copied.boards.map((board) => board.kind)).toEqual(["flight", "challah"]);
+    expect(copied.totals.itemsFound).toBe(copied.boards.reduce((sum, board) => sum + board.items, 0));
+    expect(copied.totals.withoutPhone).toBe(3);
   });
 
   it("keeps notes on a lead in memory: add, edit, delete", async () => {
@@ -135,7 +141,7 @@ describe("the demo's sample data", () => {
   it("changes a lead's status in memory, so the demo board drags", async () => {
     const demo = createDemoServices(ME);
     const [lead] = await demo.leads.list({ status: "new" });
-    expect(await demo.leads.setStatus(lead.id, "no-answer")).toMatchObject({ id: lead.id, status: "no-answer", mondayPending: false });
+    expect(await demo.leads.setStatus(lead.id, "no-answer")).toMatchObject({ id: lead.id, status: "no-answer" });
     expect((await demo.leads.get(lead.id)).status).toBe("no-answer");
     await expect(demo.leads.setStatus("no-such-lead", "new")).rejects.toThrow();
   });
@@ -222,5 +228,100 @@ describe("the demo's sample data", () => {
     const demo = createDemoServices(ME);
     expect(await demo.imports.copyNow()).toMatchObject({ status: "running", trigger: "manual", byUserId: ME.id });
     expect((await demo.imports.latest()).lastRun?.status).toBe("running");
+  });
+});
+
+/** How a call was refused: its status, code and details; null when it went through. Anything but an API refusal is thrown on. */
+async function refusal(call: Promise<unknown>): Promise<{ status: number; code: string; details: Record<string, unknown> } | null> {
+  try {
+    await call;
+    return null;
+  } catch (error) {
+    if (!(error instanceof ApiError)) throw error;
+    return { status: error.status, code: error.code, details: error.details };
+  }
+}
+
+describe("adding leads and phones in the demo", () => {
+  /** The demo with one lead added by hand: she wrote only on Instagram. */
+  async function withAddedLead() {
+    const demo = createDemoServices(ME);
+    const lead = await demo.leads.add({ name: "  דנה טסט  ", instagramUsername: "@Test.User1", note: " פנתה בטלפון למשרד " });
+    return { demo, lead };
+  }
+
+  it("adds a lead with only an Instagram username, first among the new leads, with her first note", async () => {
+    const { demo, lead } = await withAddedLead();
+    expect(lead).toMatchObject({ name: "דנה טסט", phone: null, instagramUsername: "test.user1", source: "manual", status: "new", service: null });
+    expect(lead.history.map((note) => [note.text, note.byUserId])).toEqual([["פנתה בטלפון למשרד", ME.id]]);
+    expect((await demo.leads.list({ status: "new" }))[0].id).toBe(lead.id);
+  });
+
+  it("refuses a form the API would refuse", async () => {
+    const demo = createDemoServices(ME);
+    const forms: NewLead[] = [
+      { name: " ", phone: "0500000101" },
+      { name: "דנה טסט" },
+      { name: "דנה טסט", phone: "050" },
+      { name: "דנה טסט", instagramUsername: "דנה טסט" },
+    ];
+    for (const form of forms) expect(await refusal(demo.leads.add(form))).toEqual({ status: 400, code: "VALIDATION_ERROR", details: {} });
+  });
+
+  it("keeps a lead with no phone out of groups and opt-outs until she has a number, then lets her join", async () => {
+    const { demo, lead } = await withAddedLead();
+    const [group] = await demo.groups.list();
+    expect(await refusal(demo.groups.addLead(group.id, lead.id))).toMatchObject({ status: 409, code: "PHONE_REQUIRED" });
+    expect(await refusal(demo.leads.setOptOut(lead.id, true))).toMatchObject({ status: 400, code: "NO_NUMBER" });
+    expect(await refusal(demo.leads.addPhone(lead.id, "050"))).toMatchObject({ status: 400, code: "VALIDATION_ERROR" });
+    expect(await demo.leads.addPhone(lead.id, "050-000-0101")).toMatchObject({ id: lead.id, phone: "0500000101" });
+    expect(await refusal(demo.leads.addPhone(lead.id, "0500000102"))).toMatchObject({ status: 409, code: "HAS_PHONE" });
+    expect((await demo.groups.addLead(group.id, lead.id)).alreadyMember).toBe(false);
+  });
+
+  it("answers LEAD_EXISTS, with the lead's id, for a phone or a username another lead has", async () => {
+    const { demo, lead } = await withAddedLead();
+    await demo.leads.addPhone(lead.id, "0500000101");
+    const exists = { status: 409, code: "LEAD_EXISTS", details: { leadId: lead.id } };
+    expect(await refusal(demo.leads.add({ name: "אחרת", phone: "+972 50-000-0101" }))).toEqual(exists);
+    expect(await refusal(demo.leads.add({ name: "אחרת", instagramUsername: "TEST.USER1" }))).toEqual(exists);
+    const other = await demo.leads.add({ name: "אחרת", instagramUsername: "test.user2" });
+    expect(await refusal(demo.leads.addPhone(other.id, "0500000101"))).toEqual(exists);
+  });
+
+  it("doesn't find a lead that isn't there", async () => {
+    const demo = createDemoServices(ME);
+    await expect(demo.leads.addPhone("no-such-lead", "0500000101")).rejects.toBeInstanceOf(NotFoundError);
+  });
+});
+
+describe("leads without a phone, and the notes the CRM writes, in the demo", () => {
+  it("has three leads who wrote only on Instagram, each with the CRM's automatic note", async () => {
+    const demo = createDemoServices(ME);
+    const phoneless = (await demo.leads.list()).filter((lead) => lead.phone === null);
+    expect(phoneless.map((lead) => lead.instagramUsername).sort()).toEqual(["demo.roni.a", "demo.shira.k", null]);
+    for (const lead of phoneless) expect((await demo.leads.get(lead.id)).history.map((note) => note.category)).toEqual(["auto"]);
+  });
+
+  it("keeps two calls with their summaries, which nobody edits or deletes", async () => {
+    const demo = createDemoServices(ME);
+    const calls: Array<{ leadId: string; note: LeadEvent }> = [];
+    for (const lead of await demo.leads.list()) {
+      for (const note of (await demo.leads.get(lead.id)).history) if (note.category === "call") calls.push({ leadId: lead.id, note });
+    }
+    expect(calls).toHaveLength(2);
+    const locked = { status: 403, code: "NOTE_LOCKED", details: {} };
+    for (const { leadId, note } of calls) {
+      expect(note.text).toMatch(/^שיחה (נכנסת|יוצאת) · \d+:\d{2}/);
+      expect(note).toMatchObject({ byUserId: null, author: null, source: "crm" });
+      expect(await refusal(demo.leads.editNote(leadId, note.id, "שיניתי"))).toEqual(locked);
+      expect(await refusal(demo.leads.deleteNote(leadId, note.id))).toEqual(locked);
+    }
+  });
+
+  it("finds a lead by her Instagram username, with or without the @", async () => {
+    const demo = createDemoServices(ME);
+    expect((await demo.leads.list({ search: "@Demo.Roni" })).map((lead) => lead.instagramUsername)).toEqual(["demo.roni.a"]);
+    expect((await demo.leads.list({ search: "demo.shira" })).map((lead) => lead.name)).toEqual(["שירה קליין"]);
   });
 });

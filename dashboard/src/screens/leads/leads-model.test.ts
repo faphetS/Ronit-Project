@@ -3,7 +3,7 @@ import { ApiError } from "../../data/http/client";
 import { NotFoundError } from "../../data/services";
 import type { GroupSummary } from "../../data/types";
 import { testLead } from "../../test/leads";
-import { boardLeads, columnOf, moveFor, STATUS_CHOICES, statusChangeProblem, statusForDrop, tripsAhead } from "./leads-model";
+import { boardLeads, columnOf, contactLine, instagramHref, moveFor, STATUS_CHOICES, statusChangeProblem, statusForDrop, tripsAhead } from "./leads-model";
 
 describe("tripsAhead", () => {
   const trip = (id: string, type: GroupSummary["type"], startsOn: string | null, endsOn: string | null = startsOn) =>
@@ -85,5 +85,19 @@ describe("the board's columns", () => {
     expect(statusChangeProblem(new NotFoundError("Lead", "a"))).toBe("gone");
     expect(statusChangeProblem(new ApiError(403, "NO_ACCESS", "no"))).toBe("no-access");
     expect(statusChangeProblem(new Error("offline"))).toBe("failed");
+  });
+});
+
+describe("contactLine", () => {
+  it("is her phone, else her Instagram username, else nothing", () => {
+    expect(contactLine({ phone: "0500000101", instagramUsername: "test.user1" })).toBe("050-000-0101");
+    expect(contactLine({ phone: null, instagramUsername: "test.user1" })).toBe("@test.user1");
+    expect(contactLine({ phone: null, instagramUsername: null })).toBe("");
+  });
+});
+
+describe("instagramHref", () => {
+  it("links to her profile on Instagram", () => {
+    expect(instagramHref("test.user1")).toBe("https://instagram.com/test.user1");
   });
 });

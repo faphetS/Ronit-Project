@@ -2,6 +2,7 @@ import { ApiError } from "../../data/http/client";
 import { NotFoundError } from "../../data/services";
 import type { GroupSummary, Lead, LeadService, LeadStatus, SettableLeadStatus } from "../../data/types";
 import { isoDay } from "../../lib/clock";
+import { formatPhone } from "../../lib/format";
 import type { StatusTone } from "../../ui/StatusTag";
 
 export type BoardColumnKey = "new" | "working" | "no-answer" | "registered";
@@ -137,6 +138,15 @@ function internationalNumber(phone: string): string {
 
 export const whatsappHref = (phone: string): string => `https://wa.me/${internationalNumber(phone)}`;
 export const telHref = (phone: string): string => `tel:+${internationalNumber(phone)}`;
+
+/** How to reach a lead, in one line: her phone, or "@username" when she has only Instagram; "" with neither. */
+export function contactLine(lead: Pick<Lead, "phone" | "instagramUsername">): string {
+  if (lead.phone) return formatPhone(lead.phone);
+  return lead.instagramUsername ? `@${lead.instagramUsername}` : "";
+}
+
+/** Her profile on Instagram, for a lead who wrote only there. */
+export const instagramHref = (username: string): string => `https://instagram.com/${encodeURIComponent(username)}`;
 
 /** After the side panel closes, focus goes back to the lead's link in the table or on the board. */
 export function focusLeadLink(id: string): void {

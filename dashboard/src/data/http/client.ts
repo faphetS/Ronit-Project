@@ -1,6 +1,7 @@
 /**
  * A small JSON client for Ronit's API (api.ronitbarash.site). Every call carries the sign-in
- * cookie (credentials: "include"); the API answers errors as { status, code, message }.
+ * cookie (credentials: "include"); the API answers errors as { status, code, message }, some with
+ * more fields (LEAD_EXISTS carries the lead's id), which ApiError keeps as its details.
  */
 
 export class ApiError extends Error {
@@ -9,10 +10,23 @@ export class ApiError extends Error {
     /** The API's error code, like INVALID_CODE; NETWORK_ERROR when the server wasn't reached. */
     readonly code: string,
     message: string,
+    /** The rest of the error's body, like LEAD_EXISTS's `leadId`; empty when there is none. */
+    readonly details: Record<string, unknown> = {},
   ) {
     super(message);
     this.name = "ApiError";
   }
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** An error body's own fields, beyond the status, code and message every error has. */
+function detailsOf(body: Record<string, unknown>): Record<string, unknown> {
+  const details: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(body)) {
+    if (key !== "status" && key !== "code" && key !== "message") details[key] = value;
+  }
+  return details;
 }
 
 export interface ApiClient {
@@ -44,8 +58,10 @@ export function createApiClient({ baseUrl, fetch: fetchImpl }: ApiClientOptions)
     }
     const data: unknown = await response.json().catch(() => null);
     if (!response.ok) {
-      const error = (data ?? {}) as { code?: string; message?: string };
-      throw new ApiError(response.status, error.code ?? "HTTP_ERROR", error.message ?? response.statusText);
+      const body = isRecord(data) ? data : {};
+      const code = typeof body.code === "string" ? body.code : "HTTP_ERROR";
+      const message = typeof body.message === "string" ? body.message : response.statusText;
+      throw new ApiError(response.status, code, message, detailsOf(body));
     }
     return data as T;
   }

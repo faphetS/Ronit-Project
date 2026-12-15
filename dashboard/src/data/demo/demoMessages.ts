@@ -244,7 +244,8 @@ export function createDemoMessages(people: DemoPeople): DemoMessages {
         .map((customer) => ({ phone: customer.phone, firstName: customer.firstName.trim() || null })),
       ...people.leads
         .filter((lead) => !lead.archived && (statuses.has(lead.status) || leadIds.has(lead.id.toLowerCase())))
-        .map((lead) => ({ phone: lead.phone, firstName: firstWordName(lead.name) })),
+        // A lead with no phone is left out as "no phone", like a customer with none.
+        .map((lead) => ({ phone: lead.phone ?? "", firstName: firstWordName(lead.name) })),
     ];
     const leftOut: LeftOut = { noPhone: 0, optedOut: 0, noFirstName: 0, duplicates: 0 };
     const seen = new Set<string>();
@@ -298,7 +299,7 @@ export function createDemoMessages(people: DemoPeople): DemoMessages {
         .map((customer): PickedPerson => ({ id: customer.id, name: `${customer.firstName} ${customer.lastName}`.trim(), phone: customer.phone })),
       leads: people.leads
         .filter((lead) => leadIds.has(lead.id.toLowerCase()))
-        .map((lead): PickedPerson => ({ id: lead.id, name: lead.name, phone: lead.phone })),
+        .map((lead): PickedPerson => ({ id: lead.id, name: lead.name, phone: lead.phone ?? "" })),
     };
   };
 

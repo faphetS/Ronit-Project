@@ -1,5 +1,8 @@
 export type Trip = "kislev" | "hanukkah";
 
+/** A trip as the office reads it, in the CRM's automatic notes. */
+export const TRIP_WORD: Record<Trip, string> = { kislev: "ר״ח כסלו", hanukkah: "חנוכה" };
+
 /**
  * Detect which of the two parallel uman trips a message refers to.
  *

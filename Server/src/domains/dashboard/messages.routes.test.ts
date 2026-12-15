@@ -95,7 +95,6 @@ const notUsed = () => {
 function app() {
   const options: DashboardOptions = {
     copy: { enabled: false, deps: notUsed },
-    mirror: { enabled: false, deps: notUsed },
     whatsapp: { zernio: () => connected, sending: () => true, isAllowed: () => true, language: "he" },
     messages: { dailyLimit: 250, mediaDir, mediaPublicUrl: filesUrl, senderName: "רונית ברש" },
   };

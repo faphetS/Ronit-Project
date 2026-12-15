@@ -287,7 +287,8 @@ async function pickedCustomers(db: Queryable, ids: string[]): Promise<NamedDto[]
 
 async function pickedLeads(db: Queryable, ids: string[]): Promise<NamedDto[]> {
   if (ids.length === 0) return [];
-  const { rows } = await db.query<{ id: string; name: string; phone: string }>("SELECT id, name, phone FROM leads WHERE id = ANY($1::uuid[]) ORDER BY name, id", [
+  // localPhone shows a lead without a phone as "".
+  const { rows } = await db.query<{ id: string; name: string; phone: string | null }>("SELECT id, name, phone FROM leads WHERE id = ANY($1::uuid[]) ORDER BY name, id", [
     ids,
   ]);
   return rows.map((row) => ({ id: row.id, name: row.name, phone: localPhone(row.phone) }));

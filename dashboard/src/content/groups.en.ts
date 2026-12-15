@@ -49,6 +49,7 @@ export const groupsCopy: Widen<typeof he> = {
       joined: (name: string) => `${name} joined the group`,
       already: "Already in the group",
       failed: "Couldn’t add to the group.",
+      needsPhone: "Add a phone first",
     },
     member: {
       remove: (name: string) => `Remove ${name}`,

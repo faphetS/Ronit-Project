@@ -7,6 +7,7 @@ import { startMondayCrons } from "./domains/monday/monday.cron.js";
 import { startCallsCrons } from "./domains/calls/calls.cron.js";
 import { startCrmAutomations } from "./db/startup.js";
 import { startLeadSheetSync } from "./domains/lead-sheet/lead-sheet.cron.js";
+import { startLeadIntakeRetryCron } from "./domains/leads-intake/lead-intake.retry.js";
 
 // --- Graceful shutdown ---
 const server = app.listen(env.PORT, () => {
@@ -16,6 +17,8 @@ const server = app.listen(env.PORT, () => {
   startMondayCrons();
   startCallsCrons();
   startLeadSheetSync();
+  // Every minute: leads and calls the CRM couldn't take go in once it's back.
+  startLeadIntakeRetryCron();
   // Never throws: without a CRM database the passport and greeting crons just stay off.
   void startCrmAutomations();
 });

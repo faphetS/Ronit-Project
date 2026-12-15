@@ -8,7 +8,8 @@ import { toMsisdn } from "../whatsapp/whatsapp.gateway.js";
 
 export type BoardKind = "crm" | "crm-archive" | "flight" | "challah";
 export type LeadStatus = "new" | "no-answer" | "talking" | "details-sent" | "registered" | "not-relevant";
-export type LeadSource = "landing-page" | "instagram" | "facebook" | "whatsapp" | "referral";
+/** Where a lead came from. "manual": the office added her by hand (Add lead). */
+export type LeadSource = "landing-page" | "instagram" | "facebook" | "whatsapp" | "referral" | "manual";
 export type Service = "uman" | "challah";
 export type MondayPassport = "yes" | "in-progress";
 

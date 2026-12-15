@@ -5,7 +5,7 @@ import { useCopy, useLocale } from "../../content/locale";
 import { useLeadCounts } from "../../data/queries";
 import type { Lead } from "../../data/types";
 import { now } from "../../lib/clock";
-import { formatNumber, formatPhone, formatRelative } from "../../lib/format";
+import { formatNumber, formatRelative } from "../../lib/format";
 import { useFirstKeys, type RowMotion } from "../../motion/cascade";
 import { springs } from "../../motion/springs";
 import { cardVariants, rowVariants } from "../../motion/variants";
@@ -21,11 +21,12 @@ import { ErrorState, Skeleton } from "../../ui/states";
 import { StatusTag } from "../../ui/StatusTag";
 import { Surface } from "../../ui/Surface";
 import { cx } from "../../lib/cx";
+import { AddLeadButton } from "./AddLeadButton";
 import { NoteKindBadge } from "./LeadNotes";
 import { LeadsEmpty, StatusChips, TaggedMeChip } from "./LeadsFilterBar";
 import { NextTripPill } from "./NextTrip";
 import { useSearchDraft, useSettledLeads } from "./leads-data";
-import { groupByService, initialOf, STATUS_TONE } from "./leads-model";
+import { contactLine, groupByService, initialOf, STATUS_TONE } from "./leads-model";
 import { ALL, countActiveFilters, toLeadFilters, useLeadsUrl } from "./leads-url";
 import { TaggedPeople } from "./TaggedPeople";
 
@@ -65,6 +66,7 @@ export function LeadsPhoneList() {
     <ScreenFrame>
       <PhoneTopBar />
       <Headline title={copy.title} soft={copy.summaryPhone(open)} size="display-2" className="mx-0.5" />
+      <AddLeadButton size="sm" leadHref={url.leadHref} className="mx-0.5" />
       <NextTripPill className="self-start" />
       <Field label={copy.search} icon="search" name="q" type="search" value={draft} onChange={setDraft} />
       <StatusChips value={url.state.status} onChange={(status) => update({ status })} scroll />
@@ -124,15 +126,22 @@ function TripSection({ title, leads, leadHref }: TripSectionProps) {
                 }
                 description={
                   <>
-                    <Ltr>{formatPhone(lead.phone)}</Ltr>
-                    {copy.separator}
+                    {contactLine(lead) ? (
+                      <>
+                        <Ltr>{contactLine(lead)}</Ltr>
+                        {copy.separator}
+                      </>
+                    ) : null}
                     {copy.sources[lead.source]}
                   </>
                 }
                 note={
                   <>
-                    <NoteKindBadge kind={lead.lastNoteCategory} compact className="me-1.5 align-[1px]" />
-                    {copy.noteLine(lead.lastNote, formatRelative(new Date(lead.updatedAt), reference, locale))}
+                    <NoteKindBadge kind={lead.lastNoteCategory} compact className="me-1.5" />
+                    {/* A lead added by hand without a note shows only when she came in. */}
+                    {lead.lastNote
+                      ? copy.noteLine(lead.lastNote, formatRelative(new Date(lead.updatedAt), reference, locale))
+                      : formatRelative(new Date(lead.updatedAt), reference, locale)}
                   </>
                 }
               />

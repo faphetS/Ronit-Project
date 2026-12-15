@@ -79,6 +79,8 @@ export const leadsCopy = {
     facebook: "פייסבוק",
     whatsapp: "וואטסאפ",
     referral: "המלצה",
+    /** Added by hand with "הוספת ליד": someone who phoned or walked in. */
+    manual: "ידני",
   } satisfies Record<LeadSource, string>,
 
   /** What the lead asked about, from Monday's "שירות". */
@@ -88,7 +90,7 @@ export const leadsCopy = {
   } satisfies Record<LeadService, string>,
   noService: "שירות לא צוין",
 
-  search: "חיפוש לפי שם או טלפון",
+  search: "חיפוש לפי שם, טלפון או אינסטגרם",
 
   leadCount: (count: number) => (count === 1 ? "ליד אחד" : `${count} לידים`),
   /** A lead from the old CRM board, found by a search or by its day. */
@@ -112,6 +114,8 @@ export const leadsCopy = {
     attempts: (count: number) => (count === 1 ? "ניסיון אחד" : `${count} ניסיונות`),
     whatsapp: (name: string) => `וואטסאפ ל${name}`,
     call: (name: string) => `שיחה ל${name}`,
+    /** On the card of a lead who has only Instagram. */
+    instagram: (name: string) => `פתיחה באינסטגרם: ${name}`,
     /** Read out to screen readers while a card is dragged. */
     drag: {
       pickedUp: (name: string) => `הכרטיס של ${name} נגרר`,
@@ -198,9 +202,12 @@ export const leadsCopy = {
     label: (name: string) => `פרטי ליד: ${name}`,
     whatsapp: "וואטסאפ",
     call: "שיחה",
+    /** A lead with only Instagram: her profile there, in place of WhatsApp and a call. */
+    openInstagram: "פתיחה באינסטגרם",
     /** A link that opens in a new tab. */
     newTab: (label: string) => `${label} (נפתח בלשונית חדשה)`,
     phone: "טלפון",
+    instagram: "אינסטגרם",
     source: "מקור",
     service: "שירות",
     inquiry: "פנייה",
@@ -223,7 +230,7 @@ export const leadsCopy = {
     noteTagList: "אנשי צוות לתיוג",
     /** The switch in the note box: what kind of note this is. A question or an answer shows its label on the note. */
     noteKind: "סוג ההערה",
-    noteKinds: { note: "הערה", question: "שאלה", answer: "תשובה" },
+    noteKinds: { note: "הערה", question: "שאלה", answer: "תשובה", call: "שיחה", auto: "אוטומטי" },
     noteSave: "שמירה",
     noteSaved: "ההערה נשמרה",
     noteFailed: "ההערה לא נשמרה. נסו שוב.",
@@ -240,5 +247,43 @@ export const leadsCopy = {
     noGroups: "עוד לא בקבוצה",
     notFound: "הליד הזה לא נמצא",
     backToList: "חזרה ללידים",
+  },
+
+  /** "הוספת ליד": the form for someone who phoned or walked in. */
+  add: {
+    button: "הוספת ליד",
+    /** Under the locked button, for people without full Leads access. */
+    locked: "רק משתמשים עם הרשאה מלאה ללידים מוסיפים לידים.",
+    title: "ליד חדש",
+    name: "שם",
+    phone: "טלפון",
+    instagram: "שם משתמש באינסטגרם",
+    service: "שירות",
+    source: "מקור",
+    note: "הערה ראשונה",
+    submit: "הוספה",
+    added: (name: string) => `${name} נוספה ללידים`,
+    failed: "הליד לא נוסף. נסו שוב.",
+    /** LEAD_EXISTS: a lead has this phone or username, archived ones too. */
+    exists: "כבר יש ליד עם הפרטים האלה",
+    open: "פתיחת הליד",
+    /** What stops the form, in the order it's checked. */
+    problems: {
+      name: "כתבו שם לליד",
+      contact: "צריך טלפון או שם משתמש באינסטגרם",
+      phone: "מספר הטלפון קצר מדי",
+      username: "שם משתמש באינסטגרם כולל רק אותיות באנגלית, ספרות, נקודה וקו תחתון",
+    },
+  },
+
+  /** "הוספת טלפון", on a lead who has no phone yet. */
+  addPhone: {
+    button: "הוספת טלפון",
+    label: "מספר טלפון",
+    save: "שמירת הטלפון",
+    saved: "הטלפון נשמר",
+    /** HAS_PHONE: someone gave her a number in the meantime. */
+    hasPhone: "לליד הזה כבר יש טלפון",
+    failed: "הטלפון לא נשמר. נסו שוב.",
   },
 } as const;

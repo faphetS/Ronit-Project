@@ -7,6 +7,7 @@ import { cx } from "../../lib/cx";
 import { formatDayMonth } from "../../lib/format";
 import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
+import { Icon } from "../../ui/Icon";
 import { Segmented } from "../../ui/Segmented";
 import { useToast } from "../../ui/toast-context";
 import { useStaffLookup } from "../customers/useStaffLookup";
@@ -21,21 +22,45 @@ const kindOf = (event: LeadEvent): NoteCategory => event.category ?? "note";
 
 const KINDS: readonly NoteCategory[] = ["note", "question", "answer"];
 
-/** Questions in the copper of "in talks", still open; answers in the green of "registered", settled. */
-const KIND_TONE = {
+/**
+ * Questions in the copper of "in talks", still open; answers in the green of "registered", settled. Calls and
+ * automatic notes, which the CRM writes, in the sand of the board's chips.
+ */
+const KIND_TONE: Record<Exclude<NoteCategory, "note">, string> = {
   question: "bg-status-talking/15 text-status-talking-deep",
   answer: "bg-status-registered/15 text-status-registered-deep",
-} as const;
+  call: "bg-sand-light text-ink",
+  auto: "bg-sand-light text-copy",
+};
 
-/** The label of a question or an answer, before its text. Plain notes have none. Compact fits a line of small text. */
+/** The kinds the CRM writes. Nobody edits or deletes them, and the API refuses it (NOTE_LOCKED). */
+const LOCKED_KINDS: ReadonlySet<NoteCategory> = new Set<NoteCategory>(["call", "auto"]);
+
+/**
+ * A note's kind before its text. Questions, answers and automatic notes show their label, and a call shows a phone.
+ * Plain notes have none. Compact fits a line of small text.
+ */
 export function NoteKindBadge({ kind, compact = false, className }: { kind: NoteCategory; compact?: boolean; className?: string }) {
   const { leadsCopy: copy } = useCopy();
-  if (kind !== "question" && kind !== "answer") return null;
+  if (kind === "note") return null;
+  if (kind === "call") {
+    // A phone, not a word: the call's own first line already says "שיחה יוצאת" or "שיחה נכנסת".
+    return (
+      <span
+        aria-hidden="true"
+        data-note-kind="call"
+        className={cx("inline-flex items-center justify-center rounded-full align-middle", compact ? "size-[18px]" : "size-[22px]", KIND_TONE.call, className)}
+      >
+        <Icon name="phone" size={compact ? 11 : 13} />
+      </span>
+    );
+  }
   return (
     <span
+      data-note-kind={kind}
       className={cx(
         "inline-flex items-center rounded-full font-medium whitespace-nowrap",
-        compact ? "h-[18px] px-1.5 text-[11px]" : "h-[22px] px-2 text-caption",
+        compact ? "h-[18px] px-1.5 align-[1px] text-[11px]" : "h-[22px] px-2 text-caption",
         KIND_TONE[kind],
         className,
       )}
@@ -116,7 +141,8 @@ export function NoteText({ text, mentions, kind = "note" }: { text: string; ment
   );
   return (
     <p className="font-medium break-words whitespace-pre-line text-ink">
-      <NoteKindBadge kind={kind} className="me-1.5" />
+      {/* An automatic note says so in its meta line, where an author would be. */}
+      {kind === "auto" ? null : <NoteKindBadge kind={kind} className="me-1.5" />}
       {parts.map((part, index) =>
         typeof part === "string" ? (
           <Fragment key={index}>{part}</Fragment>
@@ -148,7 +174,8 @@ function NoteRow({ leadId, event, canManage }: { leadId: string; event: LeadEven
 
   const date = formatDayMonth(new Date(event.at), locale);
   const isCrm = event.source === "crm";
-  const who = isCrm ? (staff(event.byUserId)?.name ?? null) : event.author;
+  // Nobody wrote an automatic note: the CRM did, and the meta line says so.
+  const who = kindOf(event) === "auto" ? copy.detail.noteKinds.auto : isCrm ? (staff(event.byUserId)?.name ?? null) : event.author;
   const meta = who ? copy.detail.historyMeta(date, who) : date;
 
   // The editor opens on the note as it is now, with the people it tags already remembered.
@@ -238,14 +265,19 @@ function NoteRow({ leadId, event, canManage }: { leadId: string; event: LeadEven
   );
 }
 
-/** The notes, newest first. Edit and delete show on CRM notes the signed-in user wrote, and on all CRM notes for admins. */
+/**
+ * The notes, newest first. Edit and delete show on CRM notes the signed-in user wrote, and on all CRM notes for
+ * admins. They never show on calls and automatic notes, which the CRM writes.
+ */
 export function NoteList({ lead }: { lead: Lead }) {
   const { leadsCopy: copy } = useCopy();
   const user = useSession().data?.user;
+  const canManage = (event: LeadEvent) =>
+    event.source === "crm" && !LOCKED_KINDS.has(kindOf(event)) && Boolean(user) && (user?.role === "admin" || user?.id === event.byUserId);
   return (
     <ol aria-label={copy.detail.history}>
       {lead.history.map((event) => (
-        <NoteRow key={event.id} leadId={lead.id} event={event} canManage={event.source === "crm" && Boolean(user) && (user?.role === "admin" || user?.id === event.byUserId)} />
+        <NoteRow key={event.id} leadId={lead.id} event={event} canManage={canManage(event)} />
       ))}
     </ol>
   );

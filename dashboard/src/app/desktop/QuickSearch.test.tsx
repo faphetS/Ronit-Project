@@ -14,7 +14,7 @@ async function servicesWithResults() {
   const yael = { ...(await base.customers.get("c-1")), id: "c-1", firstName: "יעל", lastName: "כהן", phone: "0543333333" };
   const trip = { id: "g-1", name: "אומן · חנוכה", shortName: null } as unknown as GroupSummary;
   const matches = (name: string, phone: string, term = "") => name.includes(term) || (/\d/.test(term) && phone.includes(term));
-  const leadList = vi.fn(async (filters: LeadFilters = {}) => leads.filter((lead) => matches(lead.name, lead.phone, filters.search)));
+  const leadList = vi.fn(async (filters: LeadFilters = {}) => leads.filter((lead) => matches(lead.name, lead.phone ?? "", filters.search)));
   const customerList = vi.fn(async (query: CustomerQuery = {}) => {
     const items = [yael].filter((customer) => matches(`${customer.firstName} ${customer.lastName}`, customer.phone, query.search));
     return { items, total: items.length, page: 1, pageSize: query.pageSize ?? 25 };

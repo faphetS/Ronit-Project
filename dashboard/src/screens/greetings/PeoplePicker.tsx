@@ -40,7 +40,8 @@ export function PeoplePicker({ customerIds, leadIds, onAdd }: PeoplePickerProps)
   const leads: PickedPerson[] = (search.leads ?? [])
     .filter((lead) => !lead.archived)
     .slice(0, SHOWN)
-    .map((lead) => ({ id: lead.id, name: lead.name, phone: lead.phone }));
+    // A lead with only Instagram has no number: a message leaves her out, and its count says so.
+    .map((lead) => ({ id: lead.id, name: lead.name, phone: lead.phone ?? "" }));
   const found = customers.length + leads.length > 0;
   const waiting = settled.trim() !== typed || search.loading;
   const status = !shown ? copy.keepTyping : search.failed ? copy.failed : found ? "" : waiting ? copy.searching : copy.none(typed);

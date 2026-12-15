@@ -7,6 +7,20 @@ vi.mock("../../config/logger.js", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn() },
 }));
 
+// Nothing here may reach the real board: the copy uses the fake below, and nothing else should call it.
+vi.mock("../monday/monday.client.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../monday/monday.client.js")>()),
+  gql: vi.fn(async () => {
+    throw new Error("tests never reach the board");
+  }),
+}));
+
+// Add lead checks the Uman welcome; nothing here may send it.
+vi.mock("../whatsapp/uman-welcome.service.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../whatsapp/uman-welcome.service.js")>()),
+  maybeSendUmanWelcome: vi.fn(async () => undefined),
+}));
+
 import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.js";
 import { globalErrorHandler } from "../../lib/errors.js";
 import type { MailMessage } from "../../lib/mailer.js";
@@ -21,8 +35,8 @@ import type { TemplateDraft, TemplateSend, TemplateStatus, ZernioClient } from "
 import { createZernioWebhookRouter } from "../greetings/zernio.webhook.js";
 import { ARCHIVE, CRM, fakeAccount, fakeMonday, type FakeMonday } from "../monday-copy/monday-copy.fake.js";
 import { copyFromMonday, type CopyDeps } from "../monday-copy/monday-copy.service.js";
+import { maybeSendUmanWelcome } from "../whatsapp/uman-welcome.service.js";
 import { createDashboardRouter, type DashboardOptions } from "./dashboard.routes.js";
-import { forgetMondayColumns, type MirrorDeps } from "./lead-status-mirror.js";
 
 const DASHBOARD = "https://app.example.com";
 const API = "/api/dashboard";
@@ -54,9 +68,8 @@ const deps = (): AuthDeps => ({
 });
 
 const copyDeps = (): CopyDeps => ({ db, gql: monday.gql, boards: { crm: CRM, archive: ARCHIVE }, now: () => clock });
-const mirrorDeps = (): MirrorDeps => ({ db, gql: monday.gql, crmBoardId: CRM, now: () => clock });
 
-function app(options: DashboardOptions = { copy: { enabled: true, deps: copyDeps }, mirror: { enabled: true, deps: mirrorDeps } }) {
+function app(options: DashboardOptions = { copy: { enabled: true, deps: copyDeps } }) {
   const server = express();
   server.use(express.json());
   server.use(cookieParser());
@@ -93,6 +106,30 @@ let ronit: Person;
 let shira: Person;
 let moran: Person;
 
+/**
+ * The leads and their old board notes, as the copy left them before the CRM owned its leads. The copy no longer
+ * brings leads, so every test starts from these rows.
+ */
+async function seedLeads(): Promise<void> {
+  await db.query(
+    "INSERT INTO monday_boards (id, name, kind, items, groups, copied_at) VALUES ($1, 'רונית  - CRM', 'crm', 3, 2, $3), ($2, 'רונית -CRM ישן', 'crm-archive', 1, 1, $3)",
+    [CRM, ARCHIVE, clock],
+  );
+  await db.query(
+    `INSERT INTO leads (monday_item_id, monday_board_id, monday_group, name, phone, service, status, contact_status, source, last_message, archived, created_at, updated_at)
+     VALUES ('101', $1, 'לידים חדשים אורטל', 'יעל פרץ', '972542212219', 'uman', 'talking', 'נוצר קשר', 'instagram', 'היי', false, '2026-10-28T08:00:00Z', '2026-10-28T09:00:00Z'),
+            ('103', $1, 'לידים חדשים אורטל', 'שירה כהן', '972501112233', NULL, 'new', NULL, 'facebook', NULL, false, '2026-10-30T08:00:00Z', '2026-10-30T08:00:00Z'),
+            ('91', $2, 'פולו אפ טו באב 2026', 'רחל לוי', '972529998877', NULL, 'talking', NULL, 'landing-page', NULL, true, '2026-06-01T08:00:00Z', '2026-07-01T08:00:00Z')`,
+    [CRM, ARCHIVE],
+  );
+  await db.query(
+    `INSERT INTO monday_notes (id, monday_item_id, board_id, at, author, body)
+     VALUES ('n1', '101', $1, '2026-10-28T10:00:00Z', 'Ronit', 'אין מענה, לחזור מחר'),
+            ('n2', '101', $1, '2026-10-29T10:00:00Z', 'Ronit', 'שלחתי לה את המסלול')`,
+    [CRM],
+  );
+}
+
 beforeAll(async () => {
   db = await createTestDb();
 }, TEST_DB_TIMEOUT_MS);
@@ -104,6 +141,7 @@ beforeEach(async () => {
   mail = [];
   clock = new Date("2026-11-02T08:00:00Z");
   monday = fakeMonday(fakeAccount());
+  await seedLeads();
   await copyFromMonday(copyDeps(), "schedule");
   // An hour after the copy; sessions start now (30 idle minutes would sign them out).
   clock = new Date("2026-11-02T09:00:00Z");
@@ -145,22 +183,21 @@ describe("the request limit", () => {
 });
 
 describe("leads", () => {
-  it("lists the open pipeline, counts it, and opens a lead with its Monday notes", async () => {
+  it("lists the open pipeline, counts it, and opens a lead with its old board notes", async () => {
     const list = (await get(moran, "/leads").expect(200)).body.data;
     expect(list.map((lead: { name: string }) => lead.name)).toEqual(["שירה כהן", "יעל פרץ"]);
     expect(list[1]).toMatchObject({
       phone: "0542212219",
+      instagramUsername: null,
       status: "talking",
       source: "instagram",
       service: "uman",
-      mondayGroup: "לידים חדשים אורטל",
-      mondayBoard: "רונית  - CRM",
-      mondayUrl: "https://ronit550418.monday.com/boards/5101856136/pulses/101",
       lastNote: "שלחתי לה את המסלול",
       archived: false,
-      mondayPending: false,
       history: [],
     });
+    // The CRM owns its leads: nothing on a lead points at the outside board any more.
+    for (const gone of ["mondayBoard", "mondayGroup", "mondayUrl", "mondayPending"]) expect(list[1]).not.toHaveProperty(gone);
     expect((await get(moran, "/leads/counts").expect(200)).body.data).toEqual({
       all: 2,
       new: 1,
@@ -175,6 +212,8 @@ describe("leads", () => {
       ["שלחתי לה את המסלול", "Ronit"],
       ["אין מענה, לחזור מחר", "Ronit"],
     ]);
+    // Old notes still say which board they came from.
+    expect(lead.history[0]).toMatchObject({ source: "monday", mondayBoard: "רונית  - CRM", byUserId: null, category: "note" });
     await get(moran, "/leads/not-a-uuid").expect(404);
   });
 
@@ -201,46 +240,226 @@ describe("leads", () => {
   });
 });
 
+describe("leads known only on Instagram, and the CRM's own notes", () => {
+  /** A lead that wrote on Instagram and never gave a phone. Her name isn't her username, so a search by username is tested. */
+  const instagramLead = async () =>
+    (
+      await db.query<{ id: string }>(
+        `INSERT INTO leads (name, phone, instagram_id, instagram_username, status, source, service, created_at, updated_at)
+         VALUES ('ליד בדיקה', NULL, 'ig-100', 'test.user1', 'new', 'instagram', 'uman', $1, $1) RETURNING id`,
+        [clock],
+      )
+    ).rows[0].id;
+  /** A note the server wrote: no author. */
+  const serverNote = async (leadId: string, at: string, text: string, category: "call" | "auto", callId: string | null) =>
+    (
+      await db.query<{ id: string }>(
+        "INSERT INTO lead_notes (lead_id, by_user_id, at, text, category, call_id) VALUES ($1, NULL, $2, $3, $4, $5) RETURNING id",
+        [leadId, at, text, category, callId],
+      )
+    ).rows[0].id;
+
+  it("lists, opens and finds a lead known only on Instagram", async () => {
+    const id = await instagramLead();
+    const listed = (await get(moran, "/leads?status=new").expect(200)).body.data;
+    expect(listed[0]).toMatchObject({ id, name: "ליד בדיקה", phone: null, instagramUsername: "test.user1", source: "instagram" });
+    const lead = (await get(moran, `/leads/${id}`).expect(200)).body.data;
+    expect(lead).toMatchObject({ id, phone: null, instagramUsername: "test.user1", history: [], groups: [], messagesOptOut: false });
+    const found = async (search: string) =>
+      (await get(moran, `/leads?search=${encodeURIComponent(search)}`).expect(200)).body.data.map((l: { id: string }) => l.id);
+    expect(await found("test.user")).toEqual([id]);
+    expect(await found("@TEST.user1")).toEqual([id]);
+    // A phone search skips leads without a phone.
+    expect(await found("054-221")).toEqual([(await db.query<{ id: string }>("SELECT id FROM leads WHERE monday_item_id = '101'")).rows[0].id]);
+  });
+
+  it("filters by the new source, manual", async () => {
+    await db.query("UPDATE leads SET source = 'manual' WHERE monday_item_id = '103'");
+    expect((await get(moran, "/leads?source=manual").expect(200)).body.data.map((l: { name: string }) => l.name)).toEqual(["שירה כהן"]);
+  });
+
+  it("shows call and automatic notes without an author, and nobody can change or delete them", async () => {
+    const id = await instagramLead();
+    const call = await serverNote(id, "2026-11-02T08:30:00Z", "שיחה נכנסת · 2:05 · test.agent", "call", "call-1");
+    const auto = await serverNote(id, "2026-11-02T08:40:00Z", "פנתה שוב דרך אינסטגרם", "auto", null);
+    const lead = (await get(moran, `/leads/${id}`).expect(200)).body.data;
+    expect(lead.history).toEqual([
+      expect.objectContaining({ id: auto, source: "crm", category: "auto", byUserId: null, author: null, text: "פנתה שוב דרך אינסטגרם" }),
+      expect.objectContaining({ id: call, source: "crm", category: "call", byUserId: null, author: null, text: "שיחה נכנסת · 2:05 · test.agent" }),
+    ]);
+    expect(lead).toMatchObject({ lastNote: "פנתה שוב דרך אינסטגרם", lastNoteCategory: "auto" });
+    for (const noteId of [call, auto]) {
+      expect((await post(ronit, `/leads/${id}/notes/${noteId}`, { text: "x" }).expect(403)).body.code).toBe("NOTE_LOCKED");
+      expect((await post(ronit, `/leads/${id}/notes/${noteId}/delete`).expect(403)).body.code).toBe("NOTE_LOCKED");
+    }
+    expect((await db.query("SELECT text FROM lead_notes WHERE lead_id = $1 ORDER BY at", [id])).rows).toEqual([
+      { text: "שיחה נכנסת · 2:05 · test.agent" },
+      { text: "פנתה שוב דרך אינסטגרם" },
+    ]);
+    // Staff write plain notes, questions and answers only.
+    await post(shira, `/leads/${id}/notes`, { text: "x", category: "call" }).expect(400);
+    await post(shira, `/leads/${id}/notes`, { text: "x", category: "auto" }).expect(400);
+  });
+
+  it("won't put a lead without a phone in a group, and changes nothing", async () => {
+    const id = await instagramLead();
+    const group = (await post(shira, "/groups", { name: "טיסת בדיקה", type: "flight" }).expect(201)).body.data;
+    expect((await post(shira, `/groups/${group.id}/members`, { leadId: id }).expect(409)).body.code).toBe("PHONE_REQUIRED");
+    expect((await db.query("SELECT status, customer_id FROM leads WHERE id = $1", [id])).rows).toEqual([{ status: "new", customer_id: null }]);
+    expect((await db.query("SELECT count(*)::int AS n FROM group_members WHERE group_id = $1", [group.id])).rows).toEqual([{ n: 0 }]);
+    expect((await db.query("SELECT count(*)::int AS n FROM customers")).rows).toEqual([{ n: 2 }]);
+  });
+
+  it("has no number to switch off for a lead without a phone", async () => {
+    const id = await instagramLead();
+    expect((await post(shira, `/leads/${id}/opt-out`, { optedOut: true }).expect(400)).body.code).toBe("NO_NUMBER");
+  });
+});
+
+describe("adding a lead by hand", () => {
+  const leadIdOf = async (itemId: string) => (await db.query<{ id: string }>("SELECT id FROM leads WHERE monday_item_id = $1", [itemId])).rows[0].id;
+  const leadCount = async () => (await db.query<{ n: number }>("SELECT count(*)::int AS n FROM leads")).rows[0].n;
+  const audits = async (action: string) =>
+    (await db.query<{ details: Record<string, string> }>("SELECT details FROM audit_log WHERE action = $1", [action])).rows.map((row) => row.details);
+
+  beforeEach(() => {
+    vi.mocked(maybeSendUmanWelcome).mockClear();
+  });
+
+  it("adds a lead with a phone and a first note, logs it, and checks the welcome", async () => {
+    const lead = (
+      await post(shira, "/leads", { name: "  נועה בדיקה  ", phone: "050-000-0101", service: "uman", note: "התקשרה למשרד" }).expect(201)
+    ).body.data.lead;
+    expect(lead).toMatchObject({
+      name: "נועה בדיקה",
+      phone: "0500000101",
+      instagramUsername: null,
+      source: "manual",
+      service: "uman",
+      status: "new",
+      archived: false,
+      createdAt: "2026-11-02T09:00:00.000Z",
+      inquiryOn: "2026-11-02",
+      lastNote: "התקשרה למשרד",
+      lastNoteCategory: "note",
+    });
+    expect(lead.history).toEqual([expect.objectContaining({ text: "התקשרה למשרד", source: "crm", byUserId: shira.id, category: "note" })]);
+    expect(await audits("lead-added")).toEqual([{ leadId: lead.id, source: "manual" }]);
+    expect(maybeSendUmanWelcome).toHaveBeenCalledTimes(1);
+    expect(maybeSendUmanWelcome).toHaveBeenCalledWith({ senderId: lead.id, service: "uman", phone: "972500000101", mondayItemId: undefined });
+    // The newest lead is first under "new".
+    expect((await get(shira, "/leads?status=new").expect(200)).body.data[0].id).toBe(lead.id);
+  });
+
+  it("adds a lead with only an Instagram username, and no welcome without a phone", async () => {
+    const lead = (await post(moran, "/leads", { name: "test.user1", instagramUsername: "@test.user1", source: "instagram" }).expect(201)).body.data
+      .lead;
+    expect(lead).toMatchObject({ name: "test.user1", phone: null, instagramUsername: "test.user1", source: "instagram", service: null, history: [] });
+    // The username stands in for her Instagram id until she writes from Instagram.
+    expect((await db.query("SELECT instagram_id FROM leads WHERE id = $1", [lead.id])).rows).toEqual([{ instagram_id: "@test.user1" }]);
+    expect(maybeSendUmanWelcome).not.toHaveBeenCalled();
+  });
+
+  it("answers LEAD_EXISTS with the lead that has the phone or the username, archived ones too, and changes nothing", async () => {
+    const byPhone = await post(shira, "/leads", { name: "יעל", phone: "+972 54-221-2219" }).expect(409);
+    expect(byPhone.body).toEqual({ status: "error", code: "LEAD_EXISTS", message: "A lead with these details already exists", leadId: await leadIdOf("101") });
+    expect((await post(shira, "/leads", { name: "רחל", phone: "052-999-8877" }).expect(409)).body.leadId).toBe(await leadIdOf("91"));
+    const first = (await post(shira, "/leads", { name: "test.user1", instagramUsername: "test.user1" }).expect(201)).body.data.lead;
+    const byUsername = await post(shira, "/leads", { name: "אחרת", instagramUsername: "@TEST.USER1", phone: "050-000-0102" }).expect(409);
+    expect(byUsername.body).toMatchObject({ code: "LEAD_EXISTS", leadId: first.id });
+    expect(await leadCount()).toBe(4);
+    expect(await audits("lead-added")).toEqual([{ leadId: first.id, source: "manual" }]);
+  });
+
+  it("refuses a lead without a name, or without a phone or username, and takes blank optional fields as left out", async () => {
+    await post(shira, "/leads", { phone: "050-000-0101" }).expect(400);
+    await post(shira, "/leads", { name: "   ", phone: "050-000-0101" }).expect(400);
+    await post(shira, "/leads", { name: "x".repeat(121), phone: "050-000-0101" }).expect(400);
+    expect((await post(shira, "/leads", { name: "נועה" }).expect(400)).body.code).toBe("VALIDATION_ERROR");
+    await post(shira, "/leads", { name: "נועה", phone: "12-34" }).expect(400);
+    await post(shira, "/leads", { name: "נועה", instagramUsername: "not valid!" }).expect(400);
+    await post(shira, "/leads", { name: "נועה", instagramUsername: "a".repeat(31) }).expect(400);
+    await post(shira, "/leads", { name: "נועה", phone: "050-000-0101", service: "flights" }).expect(400);
+    await post(shira, "/leads", { name: "נועה", phone: "050-000-0101", source: "monday" }).expect(400);
+    await post(shira, "/leads", { name: "נועה", phone: "050-000-0101", note: "x".repeat(2001) }).expect(400);
+    await post(shira, "/leads", { name: "נועה", phone: "050-000-0101", extra: 1 }).expect(400);
+    expect(await leadCount()).toBe(3);
+    const lead = (await post(shira, "/leads", { name: "נועה", phone: "050-000-0101", instagramUsername: "", service: "", note: "  " }).expect(201)).body
+      .data.lead;
+    expect(lead).toMatchObject({ phone: "0500000101", instagramUsername: null, service: null, source: "manual", history: [] });
+  });
+
+  it("needs full access to leads, and refuses the demo account", async () => {
+    await post(ronit, "/users/permissions", { role: "sales", area: "leads", access: "view" }).expect(200);
+    expect((await post(moran, "/leads", { name: "נועה", phone: "050-000-0101" }).expect(403)).body.code).toBe("NO_ACCESS");
+    expect((await post(moran, `/leads/${await leadIdOf("103")}/phone`, { phone: "050-000-0101" }).expect(403)).body.code).toBe("NO_ACCESS");
+    await db.query("UPDATE staff_users SET is_demo = true WHERE id = $1", [shira.id]);
+    expect((await post(shira, "/leads", { name: "נועה", phone: "050-000-0101" }).expect(403)).body.code).toBe("DEMO_ACCOUNT");
+    expect(await leadCount()).toBe(3);
+  });
+
+  it("adds a phone to a lead without one, once, logs it, and checks the welcome for a Uman lead only", async () => {
+    const { id } = (await post(shira, "/leads", { name: "test.user1", instagramUsername: "test.user1", service: "uman" }).expect(201)).body.data.lead;
+    expect(maybeSendUmanWelcome).not.toHaveBeenCalled();
+    clock = new Date("2026-11-02T09:10:00Z");
+    const lead = (await post(shira, `/leads/${id}/phone`, { phone: "050-000-0101" }).expect(200)).body.data.lead;
+    expect(lead).toMatchObject({ id, phone: "0500000101", instagramUsername: "test.user1", updatedAt: "2026-11-02T09:10:00.000Z" });
+    expect(maybeSendUmanWelcome).toHaveBeenCalledTimes(1);
+    expect(maybeSendUmanWelcome).toHaveBeenCalledWith({ senderId: id, service: "uman", phone: "972500000101", mondayItemId: undefined });
+    expect((await post(shira, `/leads/${id}/phone`, { phone: "050-000-0102" }).expect(409)).body.code).toBe("HAS_PHONE");
+    // A lead without the Uman service gets her phone and no welcome check.
+    const other = (await post(shira, "/leads", { name: "test.user2", instagramUsername: "test.user2" }).expect(201)).body.data.lead;
+    await post(shira, `/leads/${other.id}/phone`, { phone: "050-000-0103" }).expect(200);
+    expect(await audits("lead-phone-added")).toEqual([{ leadId: id }, { leadId: other.id }]);
+    expect(maybeSendUmanWelcome).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a phone another lead has, a bad phone and an unknown lead, and changes nothing", async () => {
+    const { id } = (await post(shira, "/leads", { name: "test.user1", instagramUsername: "test.user1" }).expect(201)).body.data.lead;
+    const taken = await post(shira, `/leads/${id}/phone`, { phone: "054-221-2219" }).expect(409);
+    expect(taken.body).toMatchObject({ code: "LEAD_EXISTS", leadId: await leadIdOf("101") });
+    await post(shira, `/leads/${id}/phone`, { phone: "12" }).expect(400);
+    await post(shira, `/leads/${id}/phone`, {}).expect(400);
+    await post(shira, "/leads/not-a-uuid/phone", { phone: "050-000-0101" }).expect(404);
+    await post(shira, "/leads/00000000-0000-4000-8000-000000000000/phone", { phone: "050-000-0101" }).expect(404);
+    expect((await db.query("SELECT phone FROM leads WHERE id = $1", [id])).rows).toEqual([{ phone: null }]);
+    expect(await audits("lead-phone-added")).toEqual([]);
+  });
+});
+
 describe("changing a lead's status", () => {
   const leadIdOf = async (itemId: string) => (await db.query<{ id: string }>("SELECT id FROM leads WHERE monday_item_id = $1", [itemId])).rows[0].id;
   const statusLog = async () =>
     (await db.query<{ by_user_id: string; details: Record<string, string> }>("SELECT by_user_id, details FROM audit_log WHERE action = 'lead-status-changed'")).rows;
+  /** Leads with a board label waiting to go out. The CRM owns its leads now: there are never any. */
+  const labelsWaiting = async () =>
+    (await db.query<{ id: string }>("SELECT id FROM leads WHERE monday_label_pending IS NOT NULL OR monday_sync_next_at IS NOT NULL")).rows;
 
-  beforeEach(() => {
-    forgetMondayColumns();
-  });
-
-  it("saves it in the CRM, logs who changed it, and sets the label in Monday", async () => {
+  it("saves it in the CRM and logs who changed it, and no board label waits to go out", async () => {
     const id = await leadIdOf("101");
+    const callsBefore = monday.calls.length;
     const lead = (await post(moran, `/leads/${id}/status`, { status: "no-answer" }).expect(200)).body.data;
-    expect(lead).toMatchObject({ id, status: "no-answer", mondayPending: false });
-    expect(monday.writes).toEqual([{ boardId: CRM, itemId: "101", columnId: "contact", label: "אין מענה" }]);
+    expect(lead).toMatchObject({ id, status: "no-answer" });
+    expect(await labelsWaiting()).toEqual([]);
+    expect(monday.calls).toHaveLength(callsBefore);
     expect(await statusLog()).toEqual([{ by_user_id: moran.id, details: { leadId: id, from: "talking", to: "no-answer" } }]);
     expect((await get(moran, "/leads/counts").expect(200)).body.data).toMatchObject({ talking: 0, "no-answer": 1 });
   });
 
-  it("keeps the change when Monday is down, and says the label is waiting", async () => {
-    const id = await leadIdOf("101");
-    monday.fail = new Error("Monday HTTP 500: down");
-    const lead = (await post(moran, `/leads/${id}/status`, { status: "not-relevant" }).expect(200)).body.data;
-    expect(lead).toMatchObject({ status: "not-relevant", mondayPending: true });
-  });
-
-  it("changes old-board leads in the CRM only", async () => {
+  it("changes an archived lead the same way", async () => {
     const id = await leadIdOf("91");
     const lead = (await post(moran, `/leads/${id}/status`, { status: "registered" }).expect(200)).body.data;
-    expect(lead).toMatchObject({ status: "registered", mondayPending: false });
-    expect(monday.writes).toEqual([]);
+    expect(lead).toMatchObject({ status: "registered", archived: true });
+    expect(await labelsWaiting()).toEqual([]);
   });
 
   it("does nothing when the lead already has that status", async () => {
     const id = await leadIdOf("103");
     await post(moran, `/leads/${id}/status`, { status: "new" }).expect(200);
-    expect(monday.writes).toEqual([]);
     expect(await statusLog()).toEqual([]);
   });
 
-  it("needs full access to leads, a known status, and a lead still in Monday", async () => {
+  it("needs full access to leads, a known status, and a lead not removed", async () => {
     const id = await leadIdOf("101");
     await post(ronit, "/users/permissions", { role: "sales", area: "leads", access: "view" }).expect(200);
     expect((await post(moran, `/leads/${id}/status`, { status: "new" }).expect(403)).body.code).toBe("NO_ACCESS");
@@ -633,10 +852,6 @@ describe("groups in the CRM", () => {
   const newGroup = async (body: object = { name: "  פרויקט חורף  ", type: "project" }) => (await post(shira, "/groups", body).expect(201)).body.data;
   const people = async (groupId: string) => (await get(shira, `/groups/${groupId}/participants`).expect(200)).body.data;
 
-  beforeEach(() => {
-    forgetMondayColumns();
-  });
-
   it("creates a project group, renames it and removes it; Monday's groups refuse both", async () => {
     const group = await newGroup({ name: "  פרויקט חורף  ", type: "project", startsOn: "2026-12-01", endsOn: "2026-12-05", capacity: 20 });
     expect(group).toMatchObject({ name: "פרויקט חורף", shortName: "פרויקט חורף", type: "project", fromCrm: true, capacity: 20, startsOn: "2026-12-01", endsOn: "2026-12-05", registered: 0 });
@@ -666,7 +881,7 @@ describe("groups in the CRM", () => {
     await post(shira, `/groups/${group.id}/members`, { leadId: "nope" }).expect(400);
   });
 
-  it("adds a CRM lead: customer card, participant, registered status, Monday label and audit", async () => {
+  it("adds a CRM lead: customer card, participant, registered status and audit, and no board label", async () => {
     const group = await newGroup();
     const id = await leadIdOf("101");
     const joined = (await post(shira, `/groups/${group.id}/members`, { leadId: id }).expect(200)).body.data;
@@ -678,7 +893,7 @@ describe("groups in the CRM", () => {
     expect(lead).toMatchObject({ customerId: joined.customerId, status: "registered", groups: [{ id: group.id, name: "פרויקט חורף", type: "project" }] });
     expect(await people(group.id)).toMatchObject([{ customerId: joined.customerId, addedInCrm: true }]);
     expect((await get(shira, `/groups/${group.id}`).expect(200)).body.data.registered).toBe(1);
-    expect(monday.writes).toEqual([{ boardId: CRM, itemId: "101", columnId: "contact", label: "נסגר" }]);
+    expect((await db.query("SELECT monday_label_pending FROM leads WHERE id = $1", [id])).rows).toEqual([{ monday_label_pending: null }]);
     const audit = (await db.query<{ customer_id: string; details: Record<string, string>; by_user_id: string }>("SELECT customer_id, details, by_user_id FROM audit_log WHERE action = 'lead-joined-group'")).rows;
     expect(audit).toEqual([{ customer_id: joined.customerId, details: { leadId: id, groupId: group.id }, by_user_id: shira.id }]);
     const lists = (await get(shira, "/leads").expect(200)).body.data;
@@ -692,7 +907,6 @@ describe("groups in the CRM", () => {
     const again = (await post(shira, `/groups/${group.id}/members`, { leadId: id }).expect(200)).body.data;
     expect(again).toEqual({ customerId: first.customerId, alreadyMember: true });
     expect(await people(group.id)).toHaveLength(1);
-    expect(monday.writes).toHaveLength(1);
   });
 
   it("reuses the customer with the same phone", async () => {
@@ -784,12 +998,11 @@ describe("groups in the CRM", () => {
     expect((await get(shira, `/leads/${id}`).expect(200)).body.data.status).toBe("registered");
   });
 
-  it("adds an old-board lead without writing to Monday", async () => {
+  it("adds an archived lead the same way", async () => {
     const group = await newGroup();
     const id = await leadIdOf("91");
     await post(shira, `/groups/${group.id}/members`, { leadId: id }).expect(200);
     expect((await get(shira, `/leads/${id}`).expect(200)).body.data).toMatchObject({ status: "registered", groups: [{ id: group.id }] });
-    expect(monday.writes).toEqual([]);
   });
 
   it("removes a CRM-added member but not one from Monday", async () => {
@@ -816,7 +1029,6 @@ describe("groups in the CRM", () => {
     await post(moran, `/groups/${group.id}/remove`).expect(403);
     await post(ronit, "/users/permissions", { role: "office", area: "leads", access: "view" }).expect(200);
     expect((await post(shira, `/groups/${group.id}/members`, { leadId: id }).expect(403)).body.code).toBe("NO_ACCESS");
-    expect(monday.writes).toEqual([]);
     await db.query("UPDATE staff_users SET is_demo = true WHERE id = $1", [ronit.id]);
     expect((await post(ronit, "/groups", { name: "x", type: "event" }).expect(403)).body.code).toBe("DEMO_ACCOUNT");
   });
@@ -1040,9 +1252,10 @@ describe("the copy from Monday", () => {
       lastCopiedAt: "2026-11-02T08:00:00.000Z",
       // 09:00 UTC is 11:00 in Israel: the next copy is at 13:00 there.
       nextRunAt: "2026-11-02T11:00:00.000Z",
-      totals: { leads: 2, archivedLeads: 1, withoutPhone: 1, customers: 2, groups: 2 },
+      totals: { leads: 2, archivedLeads: 1, withoutPhone: 0, customers: 2, groups: 2 },
     });
-    expect(status.boards.map((b: { kind: string }) => b.kind)).toEqual(["crm", "flight", "challah", "crm-archive"]);
+    // The trip and challah boards only: the lead boards aren't copied any more.
+    expect(status.boards.map((b: { kind: string }) => b.kind)).toEqual(["flight", "challah"]);
 
     // The last copy started an hour ago (08:00 → 09:00).
     const run = (await post(ronit, "/imports/run").expect(202)).body.data;

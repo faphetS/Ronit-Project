@@ -12,6 +12,7 @@ import { LEAD_NOTE_MENTIONS } from "./011_lead_note_mentions.js";
 import { LEAD_NOTE_CATEGORIES } from "./012_lead_note_categories.js";
 import { WHATSAPP_PASSPORTS } from "./013_whatsapp_passports.js";
 import { CUSTOM_MESSAGES } from "./014_custom_messages.js";
+import { CRM_OWNED_LEADS } from "./015_crm_owned_leads.js";
 
 export interface Migration {
   /** Never rename or reorder: applied ids are recorded in schema_migrations. */
@@ -35,4 +36,5 @@ export const MIGRATIONS: Migration[] = [
   { id: "012_lead_note_categories", sql: LEAD_NOTE_CATEGORIES },
   { id: "013_whatsapp_passports", sql: WHATSAPP_PASSPORTS },
   { id: "014_custom_messages", sql: CUSTOM_MESSAGES },
+  { id: "015_crm_owned_leads", sql: CRM_OWNED_LEADS },
 ];

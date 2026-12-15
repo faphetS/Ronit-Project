@@ -4,8 +4,24 @@ vi.mock("../config/logger.js", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+import { PGlite, types } from "@electric-sql/pglite";
+import type { Db, Queryable } from "../config/pg.js";
 import { migrate } from "./migrate.js";
+import { MIGRATIONS } from "./migrations/index.js";
 import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "./test-db.js";
+
+/** A bare PGlite as a Db, for running only some of the migrations. */
+function asDb(pg: PGlite): Db {
+  const wrap = (q: Pick<PGlite, "query" | "exec">): Queryable => ({
+    async query<R>(text: string, values?: unknown[]) {
+      return { rows: (await q.query<R>(text, values)).rows };
+    },
+    async exec(sql: string) {
+      await q.exec(sql);
+    },
+  });
+  return { ...wrap(pg), transaction: (fn) => pg.transaction((tx) => fn(wrap(tx))) };
+}
 
 let db: TestDb;
 beforeAll(async () => {
@@ -103,5 +119,49 @@ describe("migrate", () => {
     await expect(
       db.query(`INSERT INTO whatsapp_templates (name, language, purpose, source_text, body, footer) VALUES ('m_2', 'he', 'custom', 'x', 'x', '${"א".repeat(61)}')`),
     ).rejects.toThrow();
+  });
+
+  it(
+    "clears the waiting board labels when 015 runs on a database with 001–014",
+    async () => {
+      const pg = await PGlite.create({ parsers: { [types.DATE]: (value: string) => value } });
+      const old = asDb(pg);
+      try {
+        await migrate(old, MIGRATIONS.slice(0, 14));
+        await old.query(
+          `INSERT INTO leads (monday_item_id, monday_board_id, monday_group, name, phone, status, source, created_at, updated_at,
+                              monday_label_pending, monday_sync_next_at)
+           VALUES ('m-1', 'b-1', 'g-1', 'דנה טסט', '972500000101', 'talking', 'instagram', now(), now(), 'בשיחה', now())`,
+        );
+        expect(await migrate(old)).toEqual(["015_crm_owned_leads"]);
+        const { rows } = await old.query("SELECT monday_label_pending, monday_sync_next_at, monday_item_id, phone FROM leads");
+        expect(rows).toEqual([{ monday_label_pending: null, monday_sync_next_at: null, monday_item_id: "m-1", phone: "972500000101" }]);
+      } finally {
+        await pg.close();
+      }
+    },
+    TEST_DB_TIMEOUT_MS,
+  );
+
+  it("takes leads with only a phone or only an Instagram id, the new source and the new note kinds", async () => {
+    await db.reset();
+    const insert = "INSERT INTO leads (name, phone, instagram_id, status, source) VALUES ($1, $2, $3, 'new', $4) RETURNING id";
+    const [withPhone] = (await db.query<{ id: string }>(insert, ["דנה טסט", "972500000101", null, "manual"])).rows;
+    await db.query(insert, ["test.user1", null, "ig-100", "instagram"]);
+    // Neither a phone nor an Instagram id; an Instagram id already on a live lead; an unknown source.
+    await expect(db.query(insert, ["אין פרטים", null, null, "manual"])).rejects.toThrow();
+    await expect(db.query(insert, ["שוב", null, "ig-100", "instagram"])).rejects.toThrow();
+    await expect(db.query(insert, ["מקור", "972500000102", null, "tiktok"])).rejects.toThrow();
+    // A removed lead frees her Instagram id.
+    await db.query("UPDATE leads SET removed_at = now() WHERE instagram_id = 'ig-100'");
+    await db.query(insert, ["test.user1", null, "ig-100", "instagram"]);
+
+    const note = "INSERT INTO lead_notes (lead_id, text, category, call_id) VALUES ($1, $2, $3, $4)";
+    await db.query(note, [withPhone.id, "שיחה יוצאת · 4:12", "call", "call-1"]);
+    await db.query(note, [withPhone.id, "פנתה שוב דרך האתר", "auto", null]);
+    await db.query(note, [withPhone.id, "עוד הערה", "auto", null]);
+    // One note per call, and only the five kinds.
+    await expect(db.query(note, [withPhone.id, "שיחה נכנסת · 0:30", "call", "call-1"])).rejects.toThrow();
+    await expect(db.query(note, [withPhone.id, "x", "summary", null])).rejects.toThrow();
   });
 });

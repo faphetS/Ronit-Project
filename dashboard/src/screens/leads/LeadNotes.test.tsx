@@ -261,3 +261,23 @@ describe("LeadGroups", () => {
     expect(screen.getByText("עוד לא בקבוצה")).toBeInTheDocument();
   });
 });
+
+describe("calls and automatic notes", () => {
+  it("marks a call with a phone and an automatic note in its line, and never offers to edit or delete them", async () => {
+    await setup("admin", {
+      notes: [
+        note({ id: "n-call", text: "שיחה יוצאת · 4:12 · מיכל לוי\n\nביקשה לשמוע על חדר יחיד", byUserId: null, category: "call" }),
+        note({ id: "n-auto", text: "התעניינה בטיסה חנוכה", byUserId: null, category: "auto" }),
+        note({ id: "n-plain", text: "התקשרתי" }),
+      ],
+    });
+    // An admin may edit every CRM note but these two: only the plain one offers it.
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "עריכה" })).toHaveLength(1));
+    expect(screen.getAllByRole("button", { name: "מחיקה" })).toHaveLength(1);
+    const call = screen.getByText(/ביקשה לשמוע על חדר יחיד/).closest("li") as HTMLElement;
+    expect(call.querySelector('[data-note-kind="call"] svg')).not.toBeNull();
+    const auto = screen.getByText("התעניינה בטיסה חנוכה").closest("li") as HTMLElement;
+    expect(within(auto).getByText(/· אוטומטי$/)).toBeInTheDocument();
+    expect(auto.querySelector("[data-note-kind]")).toBeNull();
+  });
+});

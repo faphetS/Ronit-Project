@@ -5,7 +5,8 @@ export type Role = "admin" | "office" | "sales";
 export type LeadStatus = "new" | "no-answer" | "talking" | "details-sent" | "registered" | "not-relevant";
 /** The statuses a person can give a lead: the board's five columns. "details-sent" stays Monday's own, under In progress. */
 export type SettableLeadStatus = Exclude<LeadStatus, "details-sent">;
-export type LeadSource = "landing-page" | "instagram" | "facebook" | "whatsapp" | "referral";
+/** Where a lead came from. "manual" is Add lead: someone who phoned or walked in. */
+export type LeadSource = "landing-page" | "instagram" | "facebook" | "whatsapp" | "referral" | "manual";
 /** What the lead asked about, from Monday's "שירות". Monday doesn't say which trip. */
 export type LeadService = "uman" | "challah";
 
@@ -24,15 +25,18 @@ export interface Session {
   signedInAt: string;
 }
 
-/** A note on a lead: in Monday, an "update" the team wrote or a call summary. */
-/** A lead note's kind: a plain note, a question, or an answer to one. */
-export type NoteCategory = "note" | "question" | "answer";
+/**
+ * A lead note's kind. The team writes plain notes, questions and answers. The CRM writes a call (its header line, then
+ * the call's summary) and an automatic note. Nobody edits or deletes those two.
+ */
+export type NoteCategory = "note" | "question" | "answer" | "call" | "auto";
 
+/** A note on a lead: written in the CRM by the team or by the CRM itself, or copied from Monday before. */
 export interface LeadEvent {
   id: string;
   at: string;
   text: string;
-  /** A dashboard user; null for notes written in Monday. */
+  /** A dashboard user; null for Monday's notes, calls and automatic notes. */
   byUserId: string | null;
   /** Who wrote it in Monday, as Monday names them. */
   author: string | null;
@@ -68,25 +72,20 @@ export interface MentionFeed {
   items: Mention[];
 }
 
-/**
- * A lead, as copied from Monday's CRM board. Read-only here: the team edits leads in Monday until
- * the switch-over, and every lead links back to its row there.
- */
+/** A lead: someone who asked about a trip or an evening. The CRM keeps her, and the team works her here. */
 export interface Lead {
   id: string;
   name: string;
-  phone: string;
+  /** Her number as the API keeps it ("0500000101"); null when she wrote only on Instagram. */
+  phone: string | null;
+  /** Her Instagram username, lowercase and without the "@"; null when it isn't known. */
+  instagramUsername: string | null;
   source: LeadSource;
   status: LeadStatus;
   service: LeadService | null;
   /** Empty for leads from Monday, which doesn't say which trip or which dashboard user. */
   groupId: string | null;
   assigneeId: string | null;
-  /** The Monday board and group the lead sits in, e.g. "פולואפ" or "לידים נווה" (often the agent's name). */
-  mondayBoard: string;
-  mondayGroup: string;
-  /** The lead's row in Monday. */
-  mondayUrl: string;
   createdAt: string;
   updatedAt: string;
   lastNote: string;
@@ -94,7 +93,7 @@ export interface Lead {
   lastNoteCategory: NoteCategory;
   /** Leads from the old CRM board: found by search, never in the pipeline. */
   archived: boolean;
-  /** Calls made, from Salestrail through Monday. */
+  /** Calls made, from Salestrail. */
   calls: number;
   lastCallOn: string | null;
   inquiryOn: string | null;
@@ -102,8 +101,6 @@ export interface Lead {
   lastMessage: string | null;
   /** Monday's "שלב הבא": what the team said comes next. */
   nextStep: string | null;
-  /** A status changed here whose label hasn't reached Monday yet. */
-  mondayPending: boolean;
   /** The customer card made for this lead once it joined a group. */
   customerId: string | null;
   /** The staff tagged in the lead's notes (their ids), each once, the most recently tagged first. Lists have it too. */
@@ -722,18 +719,19 @@ export interface CopiedBoard {
 }
 
 export interface CopyTotals {
-  /** Rows on the boards the copy reads. */
+  /** Rows on the trip and challah boards, the only boards the copy reads. */
   itemsFound: number;
-  /** Leads from the live CRM board, every status. */
+  /** Leads in the CRM that aren't archived, every status. */
   leads: number;
   archivedLeads: number;
-  /** CRM rows without a phone: Instagram chats that never left a number. */
+  /** Leads without a phone: Instagram chats that never left a number. */
   withoutPhone: number;
   customers: number;
   /** Trips and challah months. */
   groups: number;
   /** Rows that joined a customer already there (the same phone on another board). */
   duplicatesMerged: number;
+  /** Notes copied from the old lead boards, kept as history. */
   notes: number;
 }
 
