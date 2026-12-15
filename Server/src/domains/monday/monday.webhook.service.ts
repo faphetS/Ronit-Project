@@ -212,8 +212,9 @@ export async function moveClosedItem(
     },
   );
 
-  await followIntoTrip(itemId, create_item.id, targetBoardId);
   await deleteItem(String(itemId));
+  // Monday's move is done: her CRM lead follows it, never waited for, so the CRM can't hold up Monday (R1 I2).
+  void followIntoTrip(itemId, create_item.id, targetBoardId);
   deleteKnownSenderByItemId(String(itemId));
   deleteIgMessageMirror(String(itemId));
 
@@ -240,8 +241,8 @@ export async function moveClosedItem(
 
 /**
  * Her CRM lead leaves the closed row for the trip's new row, as registered, and keeps the old row as an earlier one,
- * so its notes still show and the copy never makes it a lead again (spec 2026-12-15). A CRM failure is logged and
- * never stops the move.
+ * so its notes still show and the copy never makes it a lead again (spec 2026-12-15). It runs once Monday's move is
+ * done, and nobody waits for it: a CRM failure (down, or a lock not free within seconds) is only logged. Never rejects.
  */
 async function followIntoTrip(sourceItemId: number, targetItemId: string, targetBoardId: string): Promise<void> {
   try {
@@ -250,7 +251,7 @@ async function followIntoTrip(sourceItemId: number, targetItemId: string, target
     const leadId = await followClosedRow(db, String(sourceItemId), targetItemId, targetBoardId);
     logger.info({ sourceItemId, targetItemId, leadId }, leadId ? "CRM lead follows the closed row into its trip" : "No CRM lead follows the closed row");
   } catch (err) {
-    logger.error({ err, sourceItemId, targetItemId }, "CRM lead couldn't follow the closed row; the move goes on");
+    logger.error({ err, sourceItemId, targetItemId }, "CRM lead couldn't follow the closed row; Monday's move is done");
   }
 }
 

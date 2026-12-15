@@ -85,7 +85,10 @@ async function historyOf(id: string): Promise<string[]> {
   return (await getLead(db, id)).history.map((event) => event.text);
 }
 
-/** The db, writing down what each transaction asks: "lock <key>", "write" (an INSERT, UPDATE or DELETE) or "read". */
+/**
+ * The db, writing down what each transaction asks: "lock <key>", a SET as written, "write" (an INSERT, UPDATE or
+ * DELETE) or "read".
+ */
 function watched(calls: string[]): Db {
   return {
     query: (text, values) => db.query(text, values),
@@ -95,6 +98,7 @@ function watched(calls: string[]): Db {
         fn({
           async query<R>(text: string, values?: unknown[]) {
             if (text.includes("pg_advisory_xact_lock")) calls.push(`lock ${String(values?.[0])}`);
+            else if (/^\s*SET\b/i.test(text)) calls.push(text.trim());
             else calls.push(/^\s*(INSERT|UPDATE|DELETE)\b/i.test(text) ? "write" : "read");
             return tx.query<R>(text, values);
           },
@@ -372,7 +376,7 @@ describe("the copy and the intake at the same moment", () => {
     expect(result).toEqual({ queued: false, leadId: rows[0].id, created: false });
   });
 
-  it("takes the intake's lock on each new row's phone, in the intake's order, before it writes anything", async () => {
+  it("takes the copy's own lock, then the intake's lock on each new row's phone in the intake's order, before it reads or writes anything", async () => {
     await copyFromMonday(deps(), "schedule");
     const intakeCalls: string[] = [];
     await receiveLead({ source: "landing-page", name: "דנה טסט", phone: "0500000101" }, { db: watched(intakeCalls) });
@@ -385,19 +389,32 @@ describe("the copy and the intake at the same moment", () => {
     await copyRecentLeads(deps({ db: watched(recent) }));
 
     const locks = recent.filter((call) => call.startsWith("lock "));
-    expect(locks).toEqual(["lock lead-phone:972500000100", "lock lead-phone:972500000101"]);
-    // The same key the intake locks for her phone.
+    expect(locks).toEqual(["lock monday-copy-leads", "lock lead-phone:972500000100", "lock lead-phone:972500000101"]);
+    // The copy's lock is the transaction's first step, before it reads the rows leads followed before.
+    expect(recent[0]).toBe("lock monday-copy-leads");
+    // The same key the intake locks for her phone; the intake never takes the copy's lock.
     expect(intakeCalls).toContain("lock lead-phone:972500000101");
-    expect(recent.indexOf("write")).toBeGreaterThan(recent.lastIndexOf(locks[1]));
+    expect(intakeCalls).not.toContain("lock monday-copy-leads");
+    expect(recent.indexOf("write")).toBeGreaterThan(recent.lastIndexOf(locks[2]));
 
-    // The full copy's transaction also writes boards, trips and notes: the lock still comes before all of them.
+    // The full copy's transaction also writes boards, trips and notes: the locks still come before all of them.
     addRow("106", "מיכל טסט", "0500000102", "2026-11-02T09:00:00Z");
     clock = new Date("2026-11-02T10:00:00Z");
     const full: string[] = [];
     expect((await copyFromMonday(deps({ db: watched(full) }), "schedule")).status).toBe("completed");
-    expect(full.filter((call) => call.startsWith("lock "))).toEqual(["lock lead-phone:972500000102"]);
+    expect(full.filter((call) => call.startsWith("lock "))).toEqual(["lock monday-copy-leads", "lock lead-phone:972500000102"]);
+    expect(full[0]).toBe("lock monday-copy-leads");
     expect(full.indexOf("write")).toBeGreaterThan(full.indexOf("lock lead-phone:972500000102"));
     expect(await withPhone("972500000102")).toEqual([expect.objectContaining({ monday_item_id: "106" })]);
+  });
+
+  it("makes the close flow's CRM write take the copy's lock alone, with short lock and statement timeouts", async () => {
+    await copyFromMonday(deps(), "schedule");
+    const close: string[] = [];
+
+    expect(await followClosedRow(watched(close), "101", "9001", FLIGHT)).toEqual(expect.any(String));
+
+    expect(close).toEqual(["SET LOCAL lock_timeout = '5s'", "SET LOCAL statement_timeout = '15s'", "lock monday-copy-leads", "write"]);
   });
 });
 
@@ -536,6 +553,22 @@ describe("a row that leaves the leads board", () => {
     expect((await getLead(db, yael.id)).status).toBe("registered");
     expect(await historyOf(yael.id)).toEqual(["שלחתי לה את המסלול", "אין מענה, לחזור מחר"]);
     expect((await db.query("SELECT removed_at IS NOT NULL AS hidden FROM groups WHERE monday_key = $1", [`board:${FLIGHT}`])).rows).toEqual([{ hidden: true }]);
+  });
+
+  it("brings her lead back, registered in her trip, when a full copy hid it between Monday's delete and the close flow's CRM write", async () => {
+    await copyFromMonday(deps(), "schedule");
+    const [yael] = await withPhone("972542212219");
+    // Monday's move made her trip row and deleted her row; a full copy runs before the CRM write, and nobody worked on her.
+    board(CRM).rows = board(CRM).rows.filter((row) => row.id !== "101");
+    clock = new Date("2026-11-02T10:00:00Z");
+    await copyFromMonday(deps(), "schedule");
+    expect(await withPhone("972542212219")).toEqual([{ ...yael, monday_board_id: null, removed: true }]);
+
+    expect(await followClosedRow(db, "101", "9001", FLIGHT)).toBe(yael.id);
+
+    expect(await withPhone("972542212219")).toEqual([
+      { ...yael, monday_item_id: "9001", monday_board_id: FLIGHT, earlier_monday_item_ids: ["101"], status: "registered", removed: false },
+    ]);
   });
 
   it("moves no lead when no lead follows the closed row", async () => {

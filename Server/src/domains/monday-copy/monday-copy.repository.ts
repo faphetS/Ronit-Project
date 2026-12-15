@@ -1,4 +1,4 @@
-import type { Queryable } from "../../config/pg.js";
+import type { Db, Queryable } from "../../config/pg.js";
 import { lockIntakeKeys, phoneLockKey } from "../leads-intake/lead-intake.repository.js";
 import {
   BOARD_SOURCES,
@@ -221,6 +221,19 @@ async function hideUnworked(tx: Queryable, leadIds: string[], now: Date): Promis
 
 // ---- One person, one lead (spec 2026-12-15, "The CRM follows the leads board") ----
 
+/** The key of the copy's lock on writing leads: not one of the intake's keys (lead-phone:…, lead-ig:…). */
+export const LEAD_WRITES_LOCK = "monday-copy-leads";
+
+/**
+ * "The copy is writing leads", until the transaction ends (R1 M2). Both copies take it first, before the intake's phone
+ * locks, and the close flow's CRM write takes it alone, so that write never lands between a copy's read of the rows
+ * leads followed before (withoutEarlierRows) and its insert, which would add a second lead for her closed row. The
+ * intake never takes it, so it never waits in a circle with the phone locks.
+ */
+export async function lockLeadWrites(tx: Queryable): Promise<void> {
+  await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [LEAD_WRITES_LOCK]);
+}
+
 /**
  * These rows without the ones a lead followed before (her old board row, or the row the close flow moved into a
  * trip): those are never a lead again. Run it after linkNewRows, which can make a row an earlier one.
@@ -312,16 +325,26 @@ export async function linkNewRows(
  * The close flow moved her row into a trip (a new row on the trip board; the old one is deleted): her lead follows
  * the new row, as registered, and keeps the old one as an earlier row, so its notes still show and it is never a lead
  * again. Returns her lead's id, or null when no lead follows the old row.
+ *
+ * It runs after Monday's delete, never waited for (monday.webhook.service.ts), so a full copy may have seen her row
+ * gone first and hidden her lead (hideUnworked): she's booked, so she comes back. It takes the copy's lock alone
+ * (lockLeadWrites), so it can't land between a copy's read of the earlier rows and its insert, and it gives up within
+ * seconds rather than hold a connection: a lock that isn't free in 5 s, or a statement that takes 15 s, fails it.
  */
-export async function followClosedRow(db: Queryable, fromItemId: string, toItemId: string, toBoardId: string): Promise<string | null> {
-  const { rows } = await db.query<{ id: string }>(
-    `UPDATE leads SET earlier_monday_item_ids = array_append(earlier_monday_item_ids, monday_item_id),
-            monday_item_id = $2, monday_board_id = $3, status = 'registered'
-     WHERE monday_item_id = $1
-     RETURNING id`,
-    [fromItemId, toItemId, toBoardId],
-  );
-  return rows[0]?.id ?? null;
+export async function followClosedRow(db: Db, fromItemId: string, toItemId: string, toBoardId: string): Promise<string | null> {
+  return db.transaction(async (tx) => {
+    await tx.query("SET LOCAL lock_timeout = '5s'");
+    await tx.query("SET LOCAL statement_timeout = '15s'");
+    await lockLeadWrites(tx);
+    const { rows } = await tx.query<{ id: string }>(
+      `UPDATE leads SET earlier_monday_item_ids = array_append(earlier_monday_item_ids, monday_item_id),
+              monday_item_id = $2, monday_board_id = $3, status = 'registered', removed_at = NULL
+       WHERE monday_item_id = $1
+       RETURNING id`,
+      [fromItemId, toItemId, toBoardId],
+    );
+    return rows[0]?.id ?? null;
+  });
 }
 
 /** Adds the notes that are on these rows, and returns them. A note already saved stays, or takes the new text with `overwrite`. */
