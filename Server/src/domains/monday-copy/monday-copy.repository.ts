@@ -205,18 +205,19 @@ export async function withoutEarlierRows(tx: Queryable, leads: LeadRecord[]): Pr
 /**
  * At linking, whether the office's status on her lead still counts for her new row: any change on a lead with no row
  * (the intake made her, and the row is the server's copy of the same arrival), but on a lead that followed a row
- * before (old board, or row gone) only a change made after the new row. A returning person's new row resets an older
- * one. $7 is the new row's created_at; column names are the lead's values before the UPDATE.
+ * before (old board, row gone, or a trip) only a change made after the new row. A returning person's new row resets an
+ * older one. $7 is the new row's created_at; column names are the lead's values before the UPDATE.
  */
 const OFFICE_STATUS_STAYS = `(status_changed_at IS NOT NULL AND (monday_item_id IS NULL OR status_changed_at > $7::timestamptz))`;
 
 /**
  * Joins each new row of the leads board (one no lead follows now or followed before) to the lead of the same person,
- * so the upsert updates her lead instead of adding a second one. Her lead is the newest live lead with the row's phone
- * and no row (the intake made her), else the newest whose row is gone (no board), else the newest on the old board;
- * the last two keep their old row as an earlier one. Otherwise nothing: the upsert adds a lead, as before. A lead that
- * follows another row of the leads board keeps it, so two rows there with one phone are two leads, and a lead in a
- * trip stays there: a booked customer who comes back is a new lead.
+ * so the upsert updates her lead instead of adding a second one. Her lead is a live lead with the row's phone that
+ * follows no row of the leads board, in this order: one with no row (the intake made her), one whose row is gone (no
+ * board), one on the old board, one in a trip (a booked customer who comes back, R1 I1). Within each, the intake's
+ * choice (lockLiveLeadByPhone): not archived first, then the one touched last (R1 M9). All but the first keep their
+ * old row as an earlier one. Otherwise nothing: the upsert adds a lead, as before. A lead that follows another row of
+ * the leads board keeps it, so two rows there with one phone are two leads.
  *
  * When the office's status stays (OFFICE_STATUS_STAYS), her row's group and label are copied onto her lead, so the
  * upsert keeps her status (UNCHANGED_SINCE_CRM) until either changes on the board. Otherwise her group is cleared, so
@@ -259,10 +260,9 @@ export async function linkNewRows(
          monday_item_id = $3, monday_board_id = $4
        WHERE id = (
          SELECT id FROM leads
-         WHERE phone = $1 AND removed_at IS NULL
-           AND (monday_item_id IS NULL OR monday_board_id IS NULL OR monday_board_id = $2)
-         ORDER BY CASE WHEN monday_item_id IS NULL THEN 0 WHEN monday_board_id IS NULL THEN 1 ELSE 2 END,
-                  created_at DESC, id DESC
+         WHERE phone = $1 AND removed_at IS NULL AND monday_board_id IS DISTINCT FROM $4
+         ORDER BY CASE WHEN monday_item_id IS NULL THEN 0 WHEN monday_board_id IS NULL THEN 1 WHEN monday_board_id = $2 THEN 2 ELSE 3 END,
+                  archived, updated_at DESC, id DESC
          LIMIT 1
        )
        RETURNING id`,

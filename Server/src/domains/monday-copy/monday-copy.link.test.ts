@@ -11,6 +11,7 @@ vi.mock("../whatsapp/uman-welcome.service.js", () => ({ maybeSendUmanWelcome: vi
 import type { Db } from "../../config/pg.js";
 import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.js";
 import { getLead, listLeads } from "../dashboard/leads.service.js";
+import { findLiveLeadId } from "../leads-intake/lead-intake.repository.js";
 import { receiveLead } from "../leads-intake/lead-intake.service.js";
 import type { ReceiveLeadInput, ReceiveLeadResult } from "../leads-intake/lead-intake.types.js";
 import { ARCHIVE, CRM, FLIGHT, fakeAccount, fakeMonday, type FakeMonday } from "./monday-copy.fake.js";
@@ -152,57 +153,68 @@ describe("a new row of the leads board joins her lead", () => {
     expect(await historyOf(old.id)).toEqual(["נסעה בטו באב"]);
   });
 
-  it("prefers the newest lead with no row, then the newest whose row is gone, then one on the old board", async () => {
+  it("prefers a lead with no row, then one whose row is gone, then one on the old board, then one in a trip; in each, the intake's choice", async () => {
     await copyFromMonday(deps(), "schedule");
     const [oldBoard] = await withPhone("972529998877");
-    const add = async (rowId: string | null, at: string) =>
+    const add = async (rowId: string | null, boardId: string | null, archived: boolean, created: string, updated: string) =>
       (
         await db.query<{ id: string }>(
-          `INSERT INTO leads (monday_item_id, name, phone, status, source, created_at, updated_at)
-           VALUES ($1, 'רחל לוי', '972529998877', 'new', 'manual', $2, $2) RETURNING id`,
-          [rowId, at],
+          `INSERT INTO leads (monday_item_id, monday_board_id, name, phone, status, source, archived, created_at, updated_at)
+           VALUES ($1, $2, 'רחל לוי', '972529998877', 'new', 'manual', $3, $4, $5) RETURNING id`,
+          [rowId, boardId, archived, created, updated],
         )
       ).rows[0].id;
+    // In each tier the order is the intake's (lockLiveLeadByPhone): not archived first, then the one touched last.
     const names = new Map([
-      [await add(null, "2026-11-01T08:00:00Z"), "no row, older"],
-      [await add(null, "2026-11-02T07:00:00Z"), "no row, newer"],
-      [await add("80", "2026-09-01T08:00:00Z"), "row gone, older"],
-      [await add("81", "2026-10-01T08:00:00Z"), "row gone, newer"],
+      [await add(null, null, false, "2026-11-01T08:00:00Z", "2026-11-02T07:30:00Z"), "no row, touched last"],
+      [await add(null, null, false, "2026-11-02T07:00:00Z", "2026-11-02T07:00:00Z"), "no row, made last"],
+      [await add(null, null, true, "2026-11-02T07:45:00Z", "2026-11-02T07:45:00Z"), "no row, archived"],
+      [await add("80", null, false, "2026-09-01T08:00:00Z", "2026-10-15T08:00:00Z"), "row gone, touched last"],
+      [await add("81", null, false, "2026-10-01T08:00:00Z", "2026-10-01T08:00:00Z"), "row gone, made last"],
       [oldBoard.id, "old board"],
+      [await add("9001", FLIGHT, false, "2026-08-01T08:00:00Z", "2026-08-02T08:00:00Z"), "in a trip"],
     ]);
-    for (const [n, id] of ["104", "105", "106", "107", "108", "109"].entries()) addRow(id, "רחל לוי", "0529998877", `2026-11-02T08:0${n + 1}:00Z`);
+    // The intake, given her phone now, finds the same lead the copy joins her first row to.
+    expect(names.get((await findLiveLeadId(db, { phone: "0529998877" }))!)).toBe("no row, touched last");
+    for (const [n, id] of ["104", "105", "106", "107", "108", "109", "110", "111"].entries()) {
+      addRow(id, "רחל לוי", "0529998877", `2026-11-02T08:0${n + 1}:00Z`);
+    }
     clock = new Date("2026-11-02T10:00:00Z");
 
     await copyFromMonday(deps(), "schedule");
 
     const rows = await withPhone("972529998877");
     expect(rows.map((row) => [names.get(row.id) ?? "a new lead", row.monday_item_id, row.monday_board_id, row.earlier_monday_item_ids])).toEqual([
-      ["no row, newer", "104", CRM, []],
-      ["no row, older", "105", CRM, []],
-      ["row gone, newer", "106", CRM, ["81"]],
-      ["row gone, older", "107", CRM, ["80"]],
-      ["old board", "108", CRM, ["91"]],
-      ["a new lead", "109", CRM, []],
+      ["no row, touched last", "104", CRM, []],
+      ["no row, made last", "105", CRM, []],
+      ["no row, archived", "106", CRM, []],
+      ["row gone, touched last", "107", CRM, ["80"]],
+      ["row gone, made last", "108", CRM, ["81"]],
+      ["old board", "109", CRM, ["91"]],
+      ["in a trip", "110", CRM, ["9001"]],
+      ["a new lead", "111", CRM, []],
     ]);
   });
 
-  it("leaves a booked customer's lead in her trip: a new row with her phone is a new lead, as before", async () => {
+  it("joins a booked customer who comes back to her lead in the trip, the lead the intake found: one lead", async () => {
     await copyFromMonday(deps(), "schedule");
     const [yael] = await withPhone("972542212219");
     await followClosedRow(db, "101", "9001", FLIGHT);
     board(CRM).rows = board(CRM).rows.filter((row) => row.id !== "101");
+    // She writes again: the intake finds her lead in the trip by her phone, and notes she's back.
+    expect(await intake({ source: "landing-page", name: "יעל פרץ", phone: "0542212219", inquiry: true })).toBe(yael.id);
+    // Her new row on the leads board.
     addRow("104", "יעל פרץ", "0542212219", "2026-11-02T08:09:00Z");
     clock = new Date("2026-11-02T08:10:00Z");
 
     await copyRecentLeads(deps());
+    const back = { ...yael, monday_item_id: "104", monday_board_id: CRM, earlier_monday_item_ids: ["101", "9001"], status: "new", archived: false };
+    expect(await withPhone("972542212219")).toEqual([back]);
     clock = new Date("2026-11-02T10:00:00Z");
     await copyFromMonday(deps(), "schedule");
 
-    const rows = await withPhone("972542212219");
-    expect(rows.map((row) => [row.id === yael.id, row.monday_item_id, row.monday_board_id, row.earlier_monday_item_ids, row.status])).toEqual([
-      [true, "9001", FLIGHT, ["101"], "registered"],
-      [false, "104", CRM, [], "new"],
-    ]);
+    expect(await withPhone("972542212219")).toEqual([back]);
+    expect(await historyOf(yael.id)).toEqual(["פנתה שוב דרך האתר", "שלחתי לה את המסלול", "אין מענה, לחזור מחר"]);
   });
 
   it("leaves a lead that follows another row of the leads board alone: a new row with her phone is a second lead, as before", async () => {
@@ -245,21 +257,27 @@ describe("the office's status when a new row joins her lead", () => {
   it.each([
     ["made before her new row gives her the row's status", "2026-11-02T10:05:00Z", "new"],
     ["made after her new row stays", "2026-11-02T10:12:00Z", "not-relevant"],
-  ])("on a lead on the old board or one whose row is gone, the office's change %s", async (_, changedAt, status) => {
+  ])("on a lead on the old board, one whose row is gone or one in a trip, the office's change %s", async (_, changedAt, status) => {
     await copyFromMonday(deps(), "schedule");
-    board(CRM).rows = board(CRM).rows.filter((row) => row.id !== "103");
+    await followClosedRow(db, "101", "9001", FLIGHT);
+    board(CRM).rows = board(CRM).rows.filter((row) => row.id !== "103" && row.id !== "101");
+    // Her lead was worked on, so it stays when her row goes (it loses its board).
+    await db.query("UPDATE leads SET status_changed_at = '2026-11-02T09:00:00Z' WHERE monday_item_id = '103'");
     clock = new Date("2026-11-02T10:00:00Z");
     await copyFromMonday(deps(), "schedule");
-    await db.query("UPDATE leads SET status = 'not-relevant', status_changed_at = $1 WHERE monday_item_id IN ('103', '91')", [changedAt]);
+    await db.query("UPDATE leads SET status = 'not-relevant', status_changed_at = $1 WHERE monday_item_id IN ('103', '91', '9001')", [changedAt]);
     addRow("104", "שירה כהן", "0501112233", "2026-11-02T10:10:00Z");
     addRow("105", "רחל לוי", "0529998877", "2026-11-02T10:10:00Z");
+    addRow("106", "יעל פרץ", "0542212219", "2026-11-02T10:10:00Z");
     clock = new Date("2026-11-02T10:15:00Z");
 
-    await copyRecentLeads(deps());
+    // Three new rows: the full copy reads them all (the recent copy reads the two changed last).
+    await copyFromMonday(deps(), "schedule");
 
     const of = async (phone: string) => (await withPhone(phone)).map((row) => [row.monday_item_id, row.earlier_monday_item_ids, row.status]);
     expect(await of("972501112233")).toEqual([["104", ["103"], status]]);
     expect(await of("972529998877")).toEqual([["105", ["91"], status]]);
+    expect(await of("972542212219")).toEqual([["106", ["101", "9001"], status]]);
   });
 
   it("gives the lead her row's status when the office never changed it", async () => {
