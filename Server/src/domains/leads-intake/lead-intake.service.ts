@@ -176,6 +176,16 @@ async function addNew(tx: Queryable, arrival: Arrival): Promise<Saved> {
 }
 
 /**
+ * An inquiry that arrives less than an hour after her lead was made, or before it (a retry, a late forms-sheet row), is
+ * the same first inquiry coming in by another way, such as a DM and then the form: no "פנתה שוב" for it.
+ */
+const SAME_INQUIRY_MS = 60 * 60_000;
+
+function comesBack(lead: IntakeLead, arrival: Arrival): boolean {
+  return arrival.inquiry && arrival.arrivedAt.getTime() - lead.created_at.getTime() >= SAME_INQUIRY_MS;
+}
+
+/**
  * Fills only her empty fields. Her status never changes, and she comes out of the archive. A different number is noted
  * as an extra one, including a number that belongs to another lead.
  */
@@ -207,7 +217,7 @@ async function updateFound(tx: Queryable, lead: IntakeLead, arrival: Arrival, ph
   );
   if (arrival.phone && arrival.phone !== phone) await addAutoNote(tx, lead.id, extraPhoneNote(arrival.phone));
   if (arrival.note) await addAutoNote(tx, lead.id, arrival.note);
-  if (arrival.inquiry) await addAutoNote(tx, lead.id, returningNote(arrival.source));
+  if (comesBack(lead, arrival)) await addAutoNote(tx, lead.id, returningNote(arrival.source));
   const welcome = service === "uman" && phone && (gainsPhone || gainsService) ? { phone, mondayItemId: lead.monday_item_id } : null;
   return { leadId: lead.id, created: false, welcome };
 }

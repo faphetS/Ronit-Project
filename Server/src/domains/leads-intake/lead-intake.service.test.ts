@@ -38,6 +38,8 @@ beforeEach(async () => {
 });
 
 const receive = (input: ReceiveLeadInput) => receiveLead(input, { db });
+/** A first arrival long enough ago that a new inquiry counts as her coming back. */
+const DAYS_AGO = new Date("2026-12-01T08:00:00Z");
 
 async function savedId(input: ReceiveLeadInput): Promise<string> {
   const result = await receive(input);
@@ -146,7 +148,7 @@ describe("receiveLead", () => {
   });
 
   it("fills only empty fields, replaces a placeholder name and notes a different number", async () => {
-    const id = await savedId({ source: "instagram", instagram: { id: "ig-100", username: "test.user1" } });
+    const id = await savedId({ source: "instagram", instagram: { id: "ig-100", username: "test.user1" }, arrivedAt: DAYS_AGO });
     await receive({
       source: "landing-page",
       name: "דנה טסט",
@@ -209,12 +211,25 @@ describe("receiveLead", () => {
   });
 
   it("says she came back only for a new inquiry", async () => {
-    const id = await savedId({ source: "instagram", instagram: { id: "ig-100", username: "test.user1" }, message: "שלום" });
+    const id = await savedId({ source: "instagram", instagram: { id: "ig-100", username: "test.user1" }, message: "שלום", arrivedAt: DAYS_AGO });
     await receive({ source: "instagram", instagram: { id: "ig-100" }, message: "עוד הודעה" });
     expect(await notes(id)).toEqual([]);
     expect(await lead(id)).toMatchObject({ last_message: "הודעה 1: עוד הודעה\nהודעה 2: שלום" });
     await receive({ source: "instagram", instagram: { id: "ig-100" }, inquiry: true });
     expect(await notes(id)).toEqual(["auto:פנתה שוב דרך אינסטגרם"]);
+  });
+
+  it("doesn't say she came back when her lead was made less than an hour before", async () => {
+    // A DM, then the form a few minutes later: one first inquiry, not a return (review 2, minor 5).
+    const madeAt = new Date("2026-12-14T08:00:00Z");
+    const minutes = (n: number) => new Date(madeAt.getTime() + n * 60_000);
+    const id = await savedId({ source: "instagram", instagram: { id: "ig-100", username: "test.user1" }, phone: "0500000101", arrivedAt: madeAt });
+    await receive({ source: "facebook", phone: "0500000101", arrivedAt: minutes(59), inquiry: true });
+    // A row older than her lead that comes in late (a retry, the forms sheet): not a return either.
+    await receive({ source: "landing-page", phone: "0500000101", arrivedAt: minutes(-30), inquiry: true });
+    expect(await notes(id)).toEqual([]);
+    await receive({ source: "facebook", phone: "0500000101", arrivedAt: minutes(61), inquiry: true });
+    expect(await notes(id)).toEqual(["auto:פנתה שוב דרך פייסבוק"]);
   });
 
   it("doesn't count a removed lead", async () => {
