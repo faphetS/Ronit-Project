@@ -177,8 +177,9 @@ function toLead(row: LeadRow): LeadDto {
 }
 
 // ---- A call summary Monday has too shows once (R2 I4) ----
-// A call's summary can also sit on her Monday row as an update, which the copy brings in. The CRM call note keeps its
-// own copy (the CRM's, for when Monday is down), so Monday's copy is left out of the panel and the card.
+// Main writes each call's summary into her Monday row's "שלב הבא" column (the copy's next step), and a summary can also
+// sit on the row as an update, which the copy brings in. The CRM call note keeps its own copy (the CRM's, for when
+// Monday is down), so Monday's copies are left out of the panel and the card.
 
 /** Main's label on a summary ("משתמש 1:"), or a name before a colon ("Ronit:"). */
 const LABEL = /^(?:משתמש\s*\d+|\p{L}[\p{L}\p{M}'’".\- ]{0,29})\s*:\s*/u;
@@ -206,7 +207,7 @@ function comparableText(text: string): string {
 /** A copy that holds a summary, or that a summary holds, counts from this length: a short note of hers is no copy. */
 const MIN_HELD = 30;
 
-/** Whether a Monday note repeats one of her call summaries (comparable texts): the same text, or one holds the other. */
+/** Whether a Monday text repeats one of her call summaries (comparable texts): the same text, or one holds the other. */
 function repeatsSummary(text: string, summaries: readonly string[]): boolean {
   if (summaries.length === 0) return false;
   const mine = comparableText(text);
@@ -245,13 +246,18 @@ async function callSummaries(db: Queryable, leadIds: string[]): Promise<Map<stri
 const PREVIEW_DEPTH = 50;
 
 /**
- * A card whose newest note is Monday's copy of one of her call summaries shows the newest note that isn't one (her
- * CRM call note is one such, so there always is). Changes the rows; summaries by lead, else read here.
+ * Leaves Monday's copies of her call summaries off these rows: a next step that is one goes, and a card whose newest
+ * note is one shows the newest note that isn't (her CRM call note is such a note, so there always is). Changes the
+ * rows; summaries by lead, else read here.
  */
 async function withoutRepeatedSummaries(db: Queryable, rows: LeadRow[], summaries?: Map<string, string[]>): Promise<void> {
   const fromMonday = rows.filter((row) => row.last_note_source === "monday" && row.last_note !== null);
-  if (fromMonday.length === 0) return;
-  const known = summaries ?? (await callSummaries(db, fromMonday.map((row) => row.id)));
+  const withNextStep = rows.filter((row) => row.next_step !== null);
+  if (fromMonday.length === 0 && withNextStep.length === 0) return;
+  const known = summaries ?? (await callSummaries(db, [...new Set([...fromMonday, ...withNextStep].map((row) => row.id))]));
+  for (const row of withNextStep) {
+    if (repeatsSummary(row.next_step ?? "", known.get(row.id) ?? [])) row.next_step = null;
+  }
   const repeated = fromMonday.filter((row) => repeatsSummary(row.last_note ?? "", known.get(row.id) ?? []));
   if (repeated.length === 0) return;
   const { rows: notes } = await db.query<{ lead_id: string; body: string; category: NoteCategory; source: "monday" | "crm" }>(

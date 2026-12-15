@@ -638,6 +638,21 @@ describe("a call summary Monday has too shows once", () => {
     expect((await open(other)).history.map((event: { text: string }) => event.text)).toEqual([`משתמש 1:\n${SUMMARY}`]);
     expect(await card(other)).toMatchObject({ lastNote: `משתמש 1:\n${SUMMARY}`, lastNoteCategory: "note" });
   });
+
+  it("leaves out Monday's next step when it is the summary of one of her calls (main writes them there), and keeps any other", async () => {
+    const id = await leadIdOf("101");
+    await callNote(id, `משתמש 1:\n${SUMMARY}`);
+    await db.query("UPDATE leads SET next_step = $1 WHERE monday_item_id IN ('101', '103')", [`משתמש 1:\n${SUMMARY}`]);
+
+    expect(await open(id)).toMatchObject({ nextStep: null, lastNote: `${HEADER}\n\nמשתמש 1:\n${SUMMARY}` });
+    expect(await card(id)).toMatchObject({ nextStep: null });
+    // Without that call in the CRM, the next step is all there is of it.
+    expect(await open(await leadIdOf("103"))).toMatchObject({ nextStep: `משתמש 1:\n${SUMMARY}` });
+
+    await db.query("UPDATE leads SET next_step = 'לחזור אליה ביום ראשון' WHERE id = $1", [id]);
+    expect(await open(id)).toMatchObject({ nextStep: "לחזור אליה ביום ראשון" });
+    expect(await card(id)).toMatchObject({ nextStep: "לחזור אליה ביום ראשון" });
+  });
 });
 
 describe("note mentions", () => {
