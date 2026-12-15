@@ -1,6 +1,7 @@
 import type { Queryable } from "../../config/pg.js";
 import { NotFoundError } from "../../lib/errors.js";
 import { isOptedOut } from "../greetings/opt-outs.js";
+import { NO_SUMMARY } from "../leads-intake/lead-intake.text.js";
 import type { LeadSource, LeadStatus, Service } from "../monday-copy/monday-copy.mapping.js";
 import { localPhone, phoneSearchDigits } from "./dashboard.format.js";
 import type { NoteCategory } from "./lead-notes.service.js";
@@ -110,6 +111,8 @@ interface LeadRow {
   updated_at: Date;
   last_note: string | null;
   last_note_category: NoteCategory | null;
+  /** Where the newest note is: a Monday update, or the CRM's own. */
+  last_note_source: "monday" | "crm" | null;
   customer_id: string | null;
   tagged: string[];
 }
@@ -131,7 +134,7 @@ const LEAD_SELECT = `
   SELECT l.id, l.monday_item_id, l.earlier_monday_item_ids, l.name, l.phone, l.instagram_username, l.source,
          l.status, l.service, l.calls, l.last_call_on, l.inquiry_on, l.last_message, l.next_step, l.archived,
          l.created_at, l.updated_at, l.customer_id,
-         ln.body AS last_note, ln.category AS last_note_category,
+         ln.body AS last_note, ln.category AS last_note_category, ln.source AS last_note_source,
          (SELECT coalesce(array_agg(t.user_id::text ORDER BY t.last_at DESC, t.user_id), '{}') FROM (
             SELECT m.user_id, max(m.created_at) AS last_at
             FROM lead_notes c JOIN lead_note_mentions m ON m.note_id = c.id
@@ -139,10 +142,10 @@ const LEAD_SELECT = `
           ) t) AS tagged
   FROM leads l
   LEFT JOIN LATERAL (
-    SELECT t.body, t.category FROM (
-      SELECT n.body, n.at, 'note'::text AS category FROM monday_notes n
+    SELECT t.body, t.category, t.source FROM (
+      SELECT n.body, n.at, 'note'::text AS category, 'monday'::text AS source FROM monday_notes n
       WHERE n.monday_item_id = ANY(array_prepend(l.monday_item_id, l.earlier_monday_item_ids))
-      UNION ALL SELECT c.text, c.at, c.category FROM lead_notes c WHERE c.lead_id = l.id
+      UNION ALL SELECT c.text, c.at, c.category, 'crm'::text FROM lead_notes c WHERE c.lead_id = l.id
     ) t ORDER BY t.at DESC LIMIT 1
   ) ln ON true`;
 
@@ -171,6 +174,105 @@ function toLead(row: LeadRow): LeadDto {
     tagged: row.tagged,
     history: [],
   };
+}
+
+// ---- A call summary Monday has too shows once (R2 I4) ----
+// A call's summary can also sit on her Monday row as an update, which the copy brings in. The CRM call note keeps its
+// own copy (the CRM's, for when Monday is down), so Monday's copy is left out of the panel and the card.
+
+/** Main's label on a summary ("משתמש 1:"), or a name before a colon ("Ronit:"). */
+const LABEL = /^(?:משתמש\s*\d+|\p{L}[\p{L}\p{M}'’".\- ]{0,29})\s*:\s*/u;
+
+/**
+ * A note's text as the summary check compares it: no HTML, spaces collapsed, no leading "name:" or "משתמש N:" label,
+ * and no "…" where the CRM cut a long note.
+ */
+function comparableText(text: string): string {
+  let plain = text
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;/gi, "'")
+    .replace(/&amp;/gi, "&")
+    .replace(/\s+/g, " ")
+    .trim();
+  // A name, then main's label.
+  for (let i = 0; i < 2; i += 1) plain = plain.replace(LABEL, "");
+  return plain.replace(/…$/u, "").trim();
+}
+
+/** A copy that holds a summary, or that a summary holds, counts from this length: a short note of hers is no copy. */
+const MIN_HELD = 30;
+
+/** Whether a Monday note repeats one of her call summaries (comparable texts): the same text, or one holds the other. */
+function repeatsSummary(text: string, summaries: readonly string[]): boolean {
+  if (summaries.length === 0) return false;
+  const mine = comparableText(text);
+  if (!mine) return false;
+  return summaries.some((summary) => {
+    if (mine === summary) return true;
+    const [shorter, longer] = mine.length <= summary.length ? [mine, summary] : [summary, mine];
+    return shorter.length >= MIN_HELD && longer.includes(shorter);
+  });
+}
+
+/** A call note's summary, comparable: what's under its header line. None yet, or "(ללא סיכום)", gives "". */
+function callSummary(note: string): string {
+  const cut = note.indexOf("\n");
+  if (cut < 0) return "";
+  const summary = comparableText(note.slice(cut + 1));
+  return summary === NO_SUMMARY ? "" : summary;
+}
+
+/** The summaries on these leads' CRM call notes, comparable, by lead. */
+async function callSummaries(db: Queryable, leadIds: string[]): Promise<Map<string, string[]>> {
+  const byLead = new Map<string, string[]>();
+  if (leadIds.length === 0) return byLead;
+  const { rows } = await db.query<{ lead_id: string; text: string }>(
+    "SELECT lead_id, text FROM lead_notes WHERE category = 'call' AND lead_id = ANY($1::uuid[])",
+    [leadIds],
+  );
+  for (const row of rows) {
+    const summary = callSummary(row.text);
+    if (summary) byLead.set(row.lead_id, [...(byLead.get(row.lead_id) ?? []), summary]);
+  }
+  return byLead;
+}
+
+/** How many of a lead's newest notes a card looks through for one that isn't Monday's copy of a summary. */
+const PREVIEW_DEPTH = 50;
+
+/**
+ * A card whose newest note is Monday's copy of one of her call summaries shows the newest note that isn't one (her
+ * CRM call note is one such, so there always is). Changes the rows; summaries by lead, else read here.
+ */
+async function withoutRepeatedSummaries(db: Queryable, rows: LeadRow[], summaries?: Map<string, string[]>): Promise<void> {
+  const fromMonday = rows.filter((row) => row.last_note_source === "monday" && row.last_note !== null);
+  if (fromMonday.length === 0) return;
+  const known = summaries ?? (await callSummaries(db, fromMonday.map((row) => row.id)));
+  const repeated = fromMonday.filter((row) => repeatsSummary(row.last_note ?? "", known.get(row.id) ?? []));
+  if (repeated.length === 0) return;
+  const { rows: notes } = await db.query<{ lead_id: string; body: string; category: NoteCategory; source: "monday" | "crm" }>(
+    `SELECT lead_id, body, category, source FROM (
+       SELECT t.lead_id, t.body, t.category, t.source, row_number() OVER (PARTITION BY t.lead_id ORDER BY t.at DESC) AS k FROM (
+         SELECT l.id AS lead_id, n.body, n.at, 'note'::text AS category, 'monday'::text AS source
+         FROM leads l JOIN monday_notes n ON n.monday_item_id = ANY(array_prepend(l.monday_item_id, l.earlier_monday_item_ids))
+         WHERE l.id = ANY($1::uuid[])
+         UNION ALL
+         SELECT c.lead_id, c.text, c.at, c.category, 'crm'::text FROM lead_notes c WHERE c.lead_id = ANY($1::uuid[])
+       ) t
+     ) r WHERE k <= ${PREVIEW_DEPTH} ORDER BY lead_id, k`,
+    [repeated.map((row) => row.id)],
+  );
+  for (const row of repeated) {
+    const mine = known.get(row.id) ?? [];
+    const shown = notes.find((note) => note.lead_id === row.id && (note.source === "crm" || !repeatsSummary(note.body, mine)));
+    row.last_note = shown?.body ?? null;
+    row.last_note_category = shown?.category ?? null;
+    row.last_note_source = shown?.source ?? null;
+  }
 }
 
 /** A list never runs away: the pipeline is a few hundred leads. */
@@ -214,6 +316,7 @@ export async function listLeads(db: Queryable, filters: LeadFilters = {}): Promi
     `${LEAD_SELECT} WHERE ${where.join(" AND ")} ORDER BY l.archived, l.updated_at DESC LIMIT ${LIST_LIMIT}`,
     values,
   );
+  await withoutRepeatedSummaries(db, rows);
   return rows.map(toLead);
 }
 
@@ -239,11 +342,16 @@ export async function leadDays(db: Queryable): Promise<LeadDayDto[]> {
   return rows;
 }
 
-/** A lead with its notes, newest first: the CRM's own, and the old board's for a lead copied from it. Archived leads too. */
+/**
+ * A lead with its notes, newest first: the CRM's own, and the old board's for a lead copied from it, without Monday's
+ * copies of her call summaries. Archived leads too.
+ */
 export async function getLead(db: Queryable, id: string): Promise<LeadDto> {
   const { rows } = await db.query<LeadRow>(`${LEAD_SELECT} WHERE l.id = $1 AND l.removed_at IS NULL`, [id]);
   const row = rows[0];
   if (!row) throw new NotFoundError("Lead");
+  const summaries = await callSummaries(db, [id]);
+  await withoutRepeatedSummaries(db, rows, summaries);
   const lead = toLead(row);
   // Her row's notes, and those of the rows she followed before, each with its own board (an old board row's, a trip's).
   const rowIds = [...(row.monday_item_id ? [row.monday_item_id] : []), ...row.earlier_monday_item_ids];
@@ -274,18 +382,20 @@ export async function getLead(db: Queryable, id: string): Promise<LeadDto> {
       mentions: tagged.get(note.id) ?? [],
       category: note.category,
     })),
-    ...old.rows.map((note) => ({
-      id: note.id,
-      at: note.at.toISOString(),
-      text: note.body,
-      source: "monday" as const,
-      byUserId: null,
-      author: note.author,
-      mondayBoard: note.board_name || null,
-      editedAt: null,
-      mentions: [],
-      category: "note" as const,
-    })),
+    ...old.rows
+      .filter((note) => !repeatsSummary(note.body, summaries.get(id) ?? []))
+      .map((note) => ({
+        id: note.id,
+        at: note.at.toISOString(),
+        text: note.body,
+        source: "monday" as const,
+        byUserId: null,
+        author: note.author,
+        mondayBoard: note.board_name || null,
+        editedAt: null,
+        mentions: [],
+        category: "note" as const,
+      })),
   ];
   lead.history = events.sort((x, y) => y.at.localeCompare(x.at));
   const groups = lead.customerId

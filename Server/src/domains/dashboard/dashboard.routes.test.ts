@@ -577,6 +577,69 @@ describe("lead notes", () => {
   });
 });
 
+describe("a call summary Monday has too shows once", () => {
+  const SUMMARY = "הלקוחה מעוניינת בטיסה לאומן בחנוכה, ביקשה מחירים ותאריכים ותחזור אלינו אחרי שתדבר עם בעלה.";
+  const HEADER = "שיחה יוצאת · 2:05 · test.agent";
+  const leadIdOf = async (itemId: string) => (await db.query<{ id: string }>("SELECT id FROM leads WHERE monday_item_id = $1", [itemId])).rows[0].id;
+  /** The CRM's call note once its summary came: the header, a blank line, the summary main made. */
+  const callNote = (leadId: string, summary: string) =>
+    db.query("INSERT INTO lead_notes (lead_id, by_user_id, at, text, category, call_id) VALUES ($1, NULL, '2026-11-02T08:30:00Z', $2, 'call', 'call-1')", [
+      leadId,
+      `${HEADER}\n\n${summary}`,
+    ]);
+  /** An update on a Monday row, as the copy brings it. */
+  const mondayNote = (id: string, itemId: string, at: string, body: string) =>
+    db.query("INSERT INTO monday_notes (id, monday_item_id, board_id, at, author, body) VALUES ($1, $2, $3, $4, 'Ronit', $5)", [id, itemId, CRM, at, body]);
+  const open = async (id: string) => (await get(moran, `/leads/${id}`).expect(200)).body.data;
+  const card = async (id: string) => (await get(moran, "/leads").expect(200)).body.data.find((lead: { id: string }) => lead.id === id);
+
+  it("keeps it on the CRM call note and hides Monday's copy, in the panel and on the card; her other Monday notes still show", async () => {
+    const id = await leadIdOf("101");
+    await callNote(id, `משתמש 1:\n${SUMMARY}`);
+    await mondayNote("n3", "101", "2026-11-02T08:31:00Z", `משתמש 1:\n${SUMMARY}`);
+    // A short note of hers that the summary happens to hold is still her note.
+    await mondayNote("n4", "101", "2026-11-01T10:00:00Z", "ביקשה מחירים");
+
+    const lead = await open(id);
+    expect(lead.history.map((event: { source: string; text: string }) => [event.source, event.text])).toEqual([
+      ["crm", `${HEADER}\n\nמשתמש 1:\n${SUMMARY}`],
+      ["monday", "ביקשה מחירים"],
+      ["monday", "שלחתי לה את המסלול"],
+      ["monday", "אין מענה, לחזור מחר"],
+    ]);
+    const call = { lastNote: `${HEADER}\n\nמשתמש 1:\n${SUMMARY}`, lastNoteCategory: "call" };
+    expect(lead).toMatchObject(call);
+    expect(await card(id)).toMatchObject(call);
+  });
+
+  it.each([
+    ["in HTML, under a name", `משתמש 1:\n${SUMMARY}`, `<p>Ronit: הלקוחה מעוניינת בטיסה לאומן בחנוכה,<br>ביקשה מחירים ותאריכים ותחזור אלינו אחרי שתדבר עם בעלה.</p>`],
+    ["with other lines and spaces, and another user's label", `משתמש 1:\n${SUMMARY}`, `משתמש 2:   ${SUMMARY.replace(/ /g, "\n")}`],
+    ["whole, where the CRM's note was cut", `משתמש 1:\n${SUMMARY.slice(0, 60)}…`, `משתמש 1:\n${SUMMARY}`],
+    ["in part, where Monday has less", `משתמש 1:\n${SUMMARY} היא תחזור אלינו ביום ראשון.`, SUMMARY],
+  ])("hides Monday's copy %s", async (_name, summary, copy) => {
+    const id = await leadIdOf("101");
+    await callNote(id, summary);
+    await mondayNote("n3", "101", "2026-11-02T08:31:00Z", copy);
+
+    expect((await open(id)).history.map((event: { text: string }) => event.text)).toEqual([
+      `${HEADER}\n\n${summary}`,
+      "שלחתי לה את המסלול",
+      "אין מענה, לחזור מחר",
+    ]);
+    expect(await card(id)).toMatchObject({ lastNote: `${HEADER}\n\n${summary}`, lastNoteCategory: "call" });
+  });
+
+  it("hides only her own call's copy: the same text on a lead without that call still shows", async () => {
+    await callNote(await leadIdOf("101"), `משתמש 1:\n${SUMMARY}`);
+    await mondayNote("n3", "103", "2026-11-02T08:31:00Z", `משתמש 1:\n${SUMMARY}`);
+    const other = await leadIdOf("103");
+
+    expect((await open(other)).history.map((event: { text: string }) => event.text)).toEqual([`משתמש 1:\n${SUMMARY}`]);
+    expect(await card(other)).toMatchObject({ lastNote: `משתמש 1:\n${SUMMARY}`, lastNoteCategory: "note" });
+  });
+});
+
 describe("note mentions", () => {
   const UNKNOWN = "00000000-0000-4000-8000-000000000000";
   const leadIdOf = async (itemId: string) => (await db.query<{ id: string }>("SELECT id FROM leads WHERE monday_item_id = $1", [itemId])).rows[0].id;
