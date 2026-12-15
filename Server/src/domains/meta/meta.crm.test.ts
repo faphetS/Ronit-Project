@@ -161,6 +161,7 @@ import { isBookedCustomer, receiveLead } from "../leads-intake/lead-intake.servi
 import * as monday from "../monday/monday.service.js";
 import * as webhook from "../monday/monday.webhook.service.js";
 import * as outbound from "./meta.outbound.service.js";
+import { fetchIgProfile } from "./meta.profile.service.js";
 import { handleIncomingMessage, recordTripCommentLead } from "./meta.service.js";
 
 const S = "ig-test-1";
@@ -210,6 +211,9 @@ beforeEach(() => {
 describe("an Instagram DM also goes into the CRM", () => {
   it("a new interested sender without a phone: the CRM gets her lead, and Monday gets nothing (she is held, as before)", async () => {
     const result = await say("אומן", uman);
+
+    // The event has no username: the CRM asks Instagram for her profile, and gives up after 10 seconds.
+    expect(fetchIgProfile).toHaveBeenCalledWith(S, { signal: expect.any(AbortSignal) });
 
     expect(receiveLead).toHaveBeenCalledTimes(1);
     expect(receiveLead).toHaveBeenCalledWith({
@@ -350,13 +354,15 @@ describe("a trip-word comment's lead also goes into the CRM", () => {
     await recordTripCommentLead({ senderId: S, senderUsername: "commenter_ig", commentText: "חנוכה", trip: "hanukkah" });
     await crmWritesSettled();
 
+    // The comment carries her username: the CRM doesn't ask Instagram for it.
+    expect(vi.mocked(fetchIgProfile).mock.calls.filter(([, opts]) => opts !== undefined)).toEqual([]);
     expect(receiveLead).toHaveBeenCalledTimes(1);
     expect(receiveLead).toHaveBeenCalledWith({
       source: "instagram",
-      name: "test_profile",
+      name: "commenter_ig",
       phone: null,
       service: "uman",
-      instagram: { id: S, username: "test_profile" },
+      instagram: { id: S, username: "commenter_ig" },
       message: "חנוכה",
       note: "התעניינה בטיסה חנוכה",
       inquiry: true,

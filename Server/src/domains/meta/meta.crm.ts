@@ -25,6 +25,9 @@ type Plan =
   | { kind: "tracked"; phone: string | null; stored: string | null }
   | { kind: "new"; service: IntakeService | null; phone: string | null; profile: Promise<IgProfile | null> | null };
 
+/** How long the CRM waits for her Instagram profile: a hung lookup must not hold her later writes. */
+const PROFILE_LOOKUP_MS = 10_000;
+
 /** Messages the CRM has, so one main handles again after a failure is written once. */
 const writtenMessages = new Set<string>();
 const WRITTEN_MESSAGES_KEPT = 5_000;
@@ -63,7 +66,12 @@ function plan(input: DmInput, classification: Classification, tripHint: Trip | u
   if (tracked) return { kind: "tracked", phone: numberForHerLead(classification, input.messageText, tracked.phone), stored: tracked.phone };
 
   const phone = classification.extractedPhone;
-  const profile = () => (senderId ? fetchIgProfile(senderId).catch(() => null) : null);
+  // Only when the event has no username: the comment paths carry it, and a lookup for someone who only commented
+  // usually fails anyway.
+  const profile = () =>
+    senderId && !input.senderUsername
+      ? fetchIgProfile(senderId, { signal: AbortSignal.timeout(PROFILE_LOOKUP_MS) }).catch(() => null)
+      : null;
   if (classification.interested) {
     // Only a trip's name (or the trip word she commented) says Uman by itself. A vague message from someone recently
     // sent the knife pitch is a knife order, not a lead.
