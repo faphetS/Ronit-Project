@@ -193,8 +193,9 @@ async function copyBoards(deps: CopyDeps, reader: MondayReader): Promise<number>
   );
   await db.transaction(async (tx) => {
     // Before anything is written: new rows of the leads board join the lead of the same person (spec 2026-12-15),
-    // her lead whose row went in this same copy too.
-    await linkNewRows(tx, leadsOf.get(deps.boards.crm) ?? [], deps.boards.archive, { wholeBoard: true });
+    // her lead whose row went in this same copy too. Leads whose row went that no row joined, and nobody worked on in
+    // the CRM, are hidden.
+    await linkNewRows(tx, leadsOf.get(deps.boards.crm) ?? [], deps.boards.archive, { wholeBoard: { at } });
     const listedIds = new Set(boards.map(({ info }) => info.id));
     for (const stored of known.values()) {
       if (!listedIds.has(stored.id) && stored.removedAt === null) await removeBoard(tx, stored.id, at);

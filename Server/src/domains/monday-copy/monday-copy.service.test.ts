@@ -108,10 +108,10 @@ describe("copyFromMonday", () => {
     expect(await leads()).toEqual([
       expect.objectContaining({ monday_item_id: "101", status: "no-answer", removed: false }),
       expect.objectContaining({ monday_item_id: "102", status: "new", source: "instagram", removed: false }),
-      expect.objectContaining({ monday_item_id: "103", removed: false }),
+      expect.objectContaining({ monday_item_id: "103", removed: true }),
       expect.objectContaining({ monday_item_id: "91", archived: true, removed: false }),
     ]);
-    // Row 103 is gone: its lead stays, and no longer follows the board.
+    // Row 103 is gone, and nobody worked on her lead in the CRM: it no longer follows the board, and is hidden.
     expect((await db.query("SELECT monday_board_id FROM leads WHERE monday_item_id = '103'")).rows).toEqual([{ monday_board_id: null }]);
     // מרים left the flight and has nothing of her own in the dashboard: gone.
     expect((await members()).map((m) => m.first_name)).toEqual(["שירה", "שירה"]);

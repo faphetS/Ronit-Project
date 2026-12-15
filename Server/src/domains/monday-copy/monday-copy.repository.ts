@@ -175,18 +175,47 @@ export async function upsertLeads(tx: Queryable, leads: LeadRecord[], now: Date)
 /**
  * Upserts every lead of a CRM board (but the rows leads followed before). A lead whose row is no longer on it (or has
  * no phone now) stops following the board: its board is cleared, and it keeps its row id, so its notes still show.
- * Nothing hides a lead any more but a whole board gone (spec 2026-12-15). Leads with no row are never touched.
+ * If nobody worked on her in the CRM, she is hidden too (hideUnworked). Leads with no row are never touched.
  */
 export async function saveLeads(tx: Queryable, boardId: string, leads: LeadRecord[], now: Date): Promise<void> {
   await upsertLeads(tx, await withoutEarlierRows(tx, leads), now);
-  await clearGoneRows(tx, boardId, leads);
+  await hideUnworked(tx, await clearGoneRows(tx, boardId, leads), now);
 }
 
-/** Leads whose row is not among these, every row of the board with a phone now, stop following the board. */
-async function clearGoneRows(tx: Queryable, boardId: string, leads: LeadRecord[]): Promise<void> {
-  await tx.query(
-    "UPDATE leads SET monday_board_id = NULL WHERE monday_board_id = $1 AND removed_at IS NULL AND monday_item_id <> ALL($2::text[])",
+/**
+ * Leads whose row is not among these, every row of the board with a phone now, stop following the board. Returns
+ * their ids.
+ */
+async function clearGoneRows(tx: Queryable, boardId: string, leads: LeadRecord[]): Promise<string[]> {
+  const { rows } = await tx.query<{ id: string }>(
+    "UPDATE leads SET monday_board_id = NULL WHERE monday_board_id = $1 AND removed_at IS NULL AND monday_item_id <> ALL($2::text[]) RETURNING id",
     [boardId, leads.map((lead) => lead.mondayItemId)],
+  );
+  return rows.map((row) => row.id);
+}
+
+/**
+ * Nobody worked on the lead in the CRM: no note a person wrote (call and automatic notes are the server's; a person's
+ * note keeps its kind when its writer's account is gone), no status set in the CRM, no group, and nothing the office
+ * did to her in the log (Add lead, a phone added). Whether the intake made her is kept nowhere once a row joined her,
+ * so that can't count.
+ */
+const NOBODY_WORKED_ON_IT = `(leads.status_changed_at IS NULL AND leads.customer_id IS NULL
+  AND NOT EXISTS (SELECT 1 FROM lead_notes n
+                  WHERE n.lead_id = leads.id AND (n.by_user_id IS NOT NULL OR n.category NOT IN ('auto', 'call')))
+  AND NOT EXISTS (SELECT 1 FROM audit_log a WHERE a.details->>'leadId' = leads.id::text))`;
+
+/**
+ * Of these leads, whose row just went, the ones still without a board (no new row of hers joined them) that nobody
+ * worked on in the CRM are hidden: the office deleted a junk, test or duplicate row on Monday, and it leaves the CRM
+ * too (R1 M5). A lead someone worked on stays, without a board. Her row coming back brings her back (the upsert).
+ */
+async function hideUnworked(tx: Queryable, leadIds: string[], now: Date): Promise<void> {
+  if (leadIds.length === 0) return;
+  await tx.query(
+    `UPDATE leads SET removed_at = $2
+     WHERE id = ANY($1::uuid[]) AND removed_at IS NULL AND monday_board_id IS NULL AND ${NOBODY_WORKED_ON_IT}`,
+    [leadIds, now],
   );
 }
 
@@ -230,15 +259,16 @@ const OFFICE_STATUS_STAYS = `(status_changed_at IS NOT NULL AND (monday_item_id 
  * Run it in the copy's transaction before anything else is written there. It first takes the intake's lock on every
  * new row's phone, all of them, in the intake's order (lead-intake.repository.ts). The intake takes the same lock
  * before any row lock, so an arrival at the same moment either is joined here or finds this lead, and the two never
- * wait on each other in a circle. `wholeBoard`: these are all the board's rows with a phone (the full copy), so leads
- * whose row went are cleared first, after the locks, and a new row of hers joins her lead in this same copy. The
- * recent copy can't see a row go; the next full copy clears it. Returns how many rows joined a lead.
+ * wait on each other in a circle. `wholeBoard`: these are all the board's rows with a phone (the full copy, which
+ * began reading at `at`), so leads whose row went are cleared first, after the locks, and a new row of hers joins her
+ * lead in this same copy; those no row joined are then hidden if nobody worked on them (hideUnworked). The recent copy
+ * can't see a row go; the next full copy clears it. Returns how many rows joined a lead.
  */
 export async function linkNewRows(
   tx: Queryable,
   rows: LeadRecord[],
   archiveBoardId: string,
-  { wholeBoard = false }: { wholeBoard?: boolean } = {},
+  { wholeBoard }: { wholeBoard?: { at: Date } } = {},
 ): Promise<number> {
   if (rows.length === 0) return 0;
   const { rows: known } = await tx.query<{ id: string }>(
@@ -252,7 +282,7 @@ export async function linkNewRows(
     .filter((row) => !followed.has(row.mondayItemId))
     .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.mondayItemId.localeCompare(b.mondayItemId));
   await lockIntakeKeys(tx, fresh.map((row) => phoneLockKey(row.phone)));
-  if (wholeBoard) await clearGoneRows(tx, rows[0].mondayBoardId, rows);
+  const gone = wholeBoard ? await clearGoneRows(tx, rows[0].mondayBoardId, rows) : [];
   let linked = 0;
   for (const row of fresh) {
     const { rows: joined } = await tx.query(
@@ -274,6 +304,7 @@ export async function linkNewRows(
     );
     linked += joined.length;
   }
+  if (wholeBoard) await hideUnworked(tx, gone, wholeBoard.at);
   return linked;
 }
 
