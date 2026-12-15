@@ -1,4 +1,5 @@
 import { keepPreviousData, useMutation, useQueries, useQuery, useQueryClient, type QueryClient, type QueryKey } from "@tanstack/react-query";
+import { useEffect, useRef } from "react";
 import { now } from "../lib/clock";
 import { settleEach } from "../lib/settle";
 import { MESSAGE_TOKENS } from "./messages";
@@ -398,6 +399,38 @@ export function useSetLeadStatus() {
       await client.invalidateQueries({ queryKey: ["overview"] });
     },
   });
+}
+
+/** How often an open dashboard asks whether leads came in. */
+const LEADS_POLL_MS = 60_000;
+
+/**
+ * Keeps the leads on an open page current: a lead that comes in shows within a minute, with no reload. It asks only for
+ * the counts, a few numbers, every minute and each time the window comes back into focus, and loads the lists, the chart
+ * and the overview again when one of them changed. While a status move is out it leaves the lists alone: the move
+ * refreshes them once it has settled. Asked only for people whose role opens leads (the API would refuse the others).
+ */
+export function useFreshLeads() {
+  const { leads } = useServices();
+  const client = useQueryClient();
+  const enabled = useCan("leads", "view");
+  const { data: counts } = useQuery({
+    queryKey: queryKeys.leadCounts,
+    queryFn: () => leads.counts(),
+    enabled,
+    refetchInterval: LEADS_POLL_MS,
+    refetchOnWindowFocus: "always",
+  });
+  const known = useRef(counts);
+  useEffect(() => {
+    // The cache hands back the same object while the numbers are the same.
+    const changed = counts !== undefined && known.current !== undefined && counts !== known.current;
+    known.current = counts;
+    if (!changed || client.isMutating({ mutationKey: setStatusKey }) > 0) return;
+    void client.invalidateQueries({ queryKey: ["leads", "list"] });
+    void client.invalidateQueries({ queryKey: queryKeys.leadDays });
+    void client.invalidateQueries({ queryKey: ["overview"] });
+  }, [client, counts]);
 }
 
 // ---- Customers and passports ----
