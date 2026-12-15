@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+// This file is about the CRM writes beside Monday: the real ones, not test-setup.ts's stand-ins.
+vi.unmock("../leads-intake/lead-intake.beside.js");
+
 // An "אומן" comment's lead also goes straight into the CRM, beside main's Monday bookkeeping. Main's own fakes
 // (meta.comment.service.test.ts); the CRM's intake is the only new one.
 

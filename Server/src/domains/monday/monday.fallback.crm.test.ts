@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Response } from "express";
 
+// This file is about the CRM writes beside Monday: the real ones, not test-setup.ts's stand-ins.
+vi.unmock("../leads-intake/lead-intake.beside.js");
+
 vi.mock("../../config/env.js", () => ({ env: { MONDAY_WEBHOOK_SECRET: "" } }));
 vi.mock("../../config/logger.js", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
 vi.mock("./monday.client.js", () => ({ gql: vi.fn() }));

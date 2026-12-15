@@ -1,5 +1,8 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+// This file is about the CRM writes beside Monday: the real ones, not test-setup.ts's stand-ins.
+vi.unmock("../leads-intake/lead-intake.beside.js");
+
 const { state } = vi.hoisted(() => ({
   state: {
     jobs: [] as Array<() => Promise<void>>,

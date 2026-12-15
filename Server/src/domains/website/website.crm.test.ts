@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+// This file is about the CRM writes beside Monday: the real ones, not test-setup.ts's stand-ins.
+vi.unmock("../leads-intake/lead-intake.beside.js");
+
 vi.mock("../../config/logger.js", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 // main's fakes for Monday and the server's memory (website.service.test.ts), and a stand-in for the CRM's intake.
 vi.mock("../../lib/dedup.js", () => ({

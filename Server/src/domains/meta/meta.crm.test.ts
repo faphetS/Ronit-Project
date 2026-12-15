@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+// This file is about the CRM writes beside Monday: the real ones, not test-setup.ts's stand-ins.
+vi.unmock("../leads-intake/lead-intake.beside.js");
+
 // Instagram DMs (and the lead a trip-word comment makes) also go straight into the CRM, beside main's Monday flow.
 // Main's own fakes (meta.service.save-with-phone.test.ts): in-memory stand-ins for the server's Instagram memory, so
 // what one message saves is what the next one finds. The CRM's intake is the only new fake.

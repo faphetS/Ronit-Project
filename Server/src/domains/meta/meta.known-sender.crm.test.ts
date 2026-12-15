@@ -1,5 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+// This file is about the CRM writes beside Monday: the real ones, not test-setup.ts's stand-ins.
+vi.unmock("../leads-intake/lead-intake.beside.js");
+
 // Someone main already knows by her number writes on Instagram again. Main's memory (the server's SQLite, in memory
 // here) and the CRM's intake (PGlite) are real; only the profile lookup and the welcome are stand-ins.
 
