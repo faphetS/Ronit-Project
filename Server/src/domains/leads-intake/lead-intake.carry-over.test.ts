@@ -218,4 +218,33 @@ describe("carryOverInstagramMemory", () => {
     ]);
     expect((await db.query("SELECT count(*)::int AS n FROM lead_notes")).rows).toEqual([{ n: 0 }]);
   });
+
+  it("a held lead whose later message fails half-way is not half saved: the next start saves her whole, once", async () => {
+    // Her first message makes her lead; the second one fails. One transaction per held lead (review 1 M4).
+    await db.exec(`
+      CREATE FUNCTION refuse_second_message() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.last_message LIKE '%מתי הטיסה?%' THEN RAISE EXCEPTION 'refused'; END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER refuse_second_message BEFORE UPDATE ON leads FOR EACH ROW EXECUTE FUNCTION refuse_second_message();
+    `);
+    try {
+      const first = await carryOverInstagramMemory(db);
+      expect(first.heldLeads).toEqual({ added: 1, found: 0, failed: 1 });
+      expect((await crmLeads()).map((row) => row.instagram_id)).toEqual(["ig-700"]);
+      expect(getSetting(CARRY_OVER_KEY)).toBeNull();
+    } finally {
+      await db.exec("DROP TRIGGER refuse_second_message ON leads; DROP FUNCTION refuse_second_message();");
+    }
+
+    const second = await carryOverInstagramMemory(db);
+
+    expect(second.heldLeads).toEqual({ added: 1, found: 0, failed: 0 });
+    expect((await crmLeads()).map((row) => [row.instagram_id, row.last_message])).toEqual([
+      ["ig-600", "הודעה 1: אשמח לפרטים\nהודעה 2: מתי הטיסה?\nהודעה 3: היי"],
+      ["ig-700", "הודעה 1: שלום"],
+    ]);
+    expect((await db.query("SELECT count(*)::int AS n FROM lead_notes")).rows).toEqual([{ n: 0 }]);
+  });
 });

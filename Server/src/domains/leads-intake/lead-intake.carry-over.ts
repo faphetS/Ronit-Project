@@ -2,6 +2,7 @@ import { getDb, getSetting, setSetting } from "../../config/db.js";
 import { logger } from "../../config/logger.js";
 import type { Db, Queryable } from "../../config/pg.js";
 import { isMessageProcessed, markMessageProcessed } from "../../lib/dedup.js";
+import { intakeTransaction } from "./lead-intake.repository.js";
 import type { IntakeService, ReceiveLeadInput } from "./lead-intake.types.js";
 
 /**
@@ -12,8 +13,8 @@ import type { IntakeService, ReceiveLeadInput } from "./lead-intake.types.js";
  *   person matches her CRM lead;
  * - the people main holds without a phone (held_leads), who are on no Monday row, as quiet CRM leads without a phone.
  *
- * Recorded in settings, so it runs once. A held lead that fails is tried again at the next start; each one goes through
- * the intake once. Logs counts only.
+ * Recorded in settings, so it runs once. Each held lead is saved in one transaction, all her messages or none, so one
+ * that fails is tried again whole at the next start and the ones saved are never saved twice. Logs counts only.
  *
  * db/startup.ts runs it, and the intake service imports startup, so the service is loaded only when a held lead needs it.
  */
@@ -152,12 +153,10 @@ async function carryOverHeldLeads(db: Db): Promise<CarryOverCounts["heldLeads"]>
     .all(INSTAGRAM) as HeldRow[];
   const waiting = rows.filter((row) => !isMessageProcessed(HELD_LEAD_MARK, row.sender_id));
   if (waiting.length === 0) return counts;
-  const { saveReceivedLead } = await import("./lead-intake.service.js");
+  const { saveReceivedLeadsTogether } = await import("./lead-intake.service.js");
   for (const row of waiting) {
     try {
-      const [first, ...later] = heldLeadInputs(row);
-      const { created } = await saveReceivedLead(db, first);
-      for (const input of later) await saveReceivedLead(db, input);
+      const { created } = await saveReceivedLeadsTogether(db, heldLeadInputs(row));
       markMessageProcessed(HELD_LEAD_MARK, row.sender_id);
       if (created) counts.added++;
       else counts.found++;
@@ -177,7 +176,7 @@ export async function carryOverInstagramMemory(db: Db): Promise<CarryOverCounts>
     .prepare("SELECT sender_id, sender_username, monday_item_id FROM known_senders WHERE platform = ? AND monday_item_id <> '' ORDER BY id")
     .all(INSTAGRAM) as SenderRow[];
   const leadByItem = await liveLeadsByItem(db, [...new Set(senders.map((row) => row.monday_item_id))]);
-  counts.instagramIds = await db.transaction((tx) => giveInstagramIds(tx, senders, leadByItem));
+  counts.instagramIds = await intakeTransaction(db, (tx) => giveInstagramIds(tx, senders, leadByItem));
 
   counts.heldLeads = await carryOverHeldLeads(db);
   if (counts.heldLeads.failed === 0) setSetting(CARRY_OVER_KEY, new Date().toISOString());

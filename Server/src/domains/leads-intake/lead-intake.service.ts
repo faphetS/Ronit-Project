@@ -119,11 +119,32 @@ export async function saveReceivedLead(db: Db, input: ReceiveLeadInput): Promise
   return saveArrival(db, toArrival(input));
 }
 
+/**
+ * Several arrivals of one person, oldest first, saved in one transaction: all of them or none (the carry-over's held
+ * lead, her first message and then each later one). Answers for the first. It throws instead of queueing.
+ */
+export async function saveReceivedLeadsTogether(db: Db, inputs: ReceiveLeadInput[]): Promise<{ leadId: string; created: boolean }> {
+  const arrivals = inputs.map(toArrival);
+  if (arrivals.length === 0) throw new ValidationError("Nothing to save");
+  return (await saveArrivals(db, arrivals))[0];
+}
+
 async function saveArrival(db: Db, arrival: Arrival): Promise<{ leadId: string; created: boolean }> {
-  const saved = await intakeTransaction(db, (tx) => findOrAdd(tx, arrival));
-  logger.info({ source: arrival.source, leadId: saved.leadId, created: saved.created }, "Lead received");
-  if (saved.welcome && !arrival.quiet) welcomeLater({ leadId: saved.leadId, ...saved.welcome });
-  return { leadId: saved.leadId, created: saved.created };
+  return (await saveArrivals(db, [arrival]))[0];
+}
+
+async function saveArrivals(db: Db, arrivals: Arrival[]): Promise<Array<{ leadId: string; created: boolean }>> {
+  const saved = await intakeTransaction(db, async (tx) => {
+    const each: Saved[] = [];
+    for (const arrival of arrivals) each.push(await findOrAdd(tx, arrival));
+    return each;
+  });
+  return saved.map((one, i) => {
+    const arrival = arrivals[i];
+    logger.info({ source: arrival.source, leadId: one.leadId, created: one.created }, "Lead received");
+    if (one.welcome && !arrival.quiet) welcomeLater({ leadId: one.leadId, ...one.welcome });
+    return { leadId: one.leadId, created: one.created };
+  });
 }
 
 function lockKeys(arrival: Arrival): string[] {
