@@ -189,3 +189,46 @@ describe("updateLastIgMessage — mirror-first read skip", () => {
     expect(mockSetIgMessageMirror).not.toHaveBeenCalled();
   });
 });
+
+describe("createLeadRow — one group for every lead", () => {
+  it("always creates in the new-leads group, with a phone or without", async () => {
+    await createLeadRow({ name: "With phone", phone: "0501234567", service: "uman", source: "instagram" });
+    await createLeadRow({ name: "No phone", phone: null, service: null, source: "n8n" });
+
+    for (const call of mockGql.mock.calls) {
+      const [, variables] = call as [unknown, Record<string, unknown>];
+      expect(variables.groupId).toBe(env.MONDAY_GROUP_NEW_LEADS_ID);
+    }
+    expect(mockGql).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("updateLastIgMessage — several messages at once (a held lead being saved)", () => {
+  it("writes them newest first in one call, numbered like single updates would", async () => {
+    mockGetIgMessageMirror.mockReturnValue("");
+    mockGql.mockResolvedValue({ change_multiple_column_values: { id: "item-1" } });
+
+    await updateLastIgMessage("item-1", ["אומן", "היי", "0501234567"]);
+
+    expect(mockGql).toHaveBeenCalledOnce();
+    const [, variables] = mockGql.mock.calls[0] as [unknown, Record<string, unknown>];
+    const columnValues = JSON.parse(variables.columnValues as string) as Record<string, unknown>;
+    const text = (columnValues[env.MONDAY_COL_LAST_IG_MESSAGE_ID] as { text: string }).text;
+    expect(text).toBe("הודעה 1: 0501234567\nהודעה 2: היי\nהודעה 3: אומן");
+    expect(mockSetIgMessageMirror).toHaveBeenCalledWith("item-1", text);
+  });
+
+  it("shows three at most, the newest", async () => {
+    mockGetIgMessageMirror.mockReturnValue("");
+    mockGql.mockResolvedValue({ change_multiple_column_values: { id: "item-1" } });
+
+    await updateLastIgMessage("item-1", ["a", "b", "c", "d"]);
+
+    const [, variables] = mockGql.mock.calls[0] as [unknown, Record<string, unknown>];
+    const columnValues = JSON.parse(variables.columnValues as string) as Record<string, unknown>;
+    expect((columnValues[env.MONDAY_COL_LAST_IG_MESSAGE_ID] as { text: string }).text).toBe(
+      "הודעה 1: d\nהודעה 2: c\nהודעה 3: b",
+    );
+  });
+});
+

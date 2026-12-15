@@ -38,7 +38,6 @@ const envSchema = z.object({
   // "רונית -CRM ישן" (ID-identical duplicate, so group/column IDs are unchanged).
   MONDAY_BOARD_CRM_ID: z.string().default("5101856136"),
   MONDAY_GROUP_NEW_LEADS_ID: z.string().default("new_group29179"),
-  MONDAY_GROUP_NO_PHONE_ID: z.string().default("group_mm469wrf"),
   MONDAY_COL_PHONE_ID: z.string().default("phone_mm2pf4nm"),
   MONDAY_COL_SERVICE_ID: z.string().default("dropdown_mm2p1nvf"),
   MONDAY_COL_NOTES_ID: z.string().default("long_text_mm2pqwp9"),
@@ -163,14 +162,13 @@ const envSchema = z.object({
 
   // Private-Reply DM sent to someone who comments "אומן" on a post, and — while trip replies
   // are paused (IG_TRIP_REPLIES_ENABLED=false) — the plain DM to a uman sender with no phone.
-  // The client's own wording (2026-12-06, per Shahar), kept verbatim on purpose ("או" without ר,
-  // the space in "ה טלפון", "יחזורו"); no {form_link}. It replaces the 2026-09 teaser that
-  // linked to the outdated orhazadik.online page.
+  // The client's corrected wording (2026-12), kept verbatim on purpose; no {form_link}. It
+  // replaces the 2026-09 teaser that linked to the outdated orhazadik.online page.
   IG_MSG_COMMENT_UMAN: z
     .string()
     .min(1)
     .default(
-      "תודה שפניתם למשרדי או הצדיק של הרבנית רונית ברש\nיש להשאיר את מספר ה טלפון ונציגנו יחזורו בהקדם 🫶",
+      "תודה שפנית למשרדי אור הצדיק של הרבנית רונית ברש\nיש להשאיר את מספר הטלפון ונחזור אלייך עם כל הפרטים בהקדם 🫶",
     ),
 
   // Sent when the lead NAMES a specific service (uman/challah). Neutral wording,

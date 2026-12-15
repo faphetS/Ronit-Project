@@ -4,6 +4,7 @@ import { mkdirSync } from "node:fs";
 import { env } from "./env.js";
 import { logger } from "./logger.js";
 import type { Trip } from "../lib/trip.js";
+import { appendLeadMessages, parseIgLeadPayload, stringifyIgLeadPayload } from "../lib/ig-lead-payload.js";
 
 let db: Database.Database | null = null;
 
@@ -156,6 +157,23 @@ CREATE TABLE IF NOT EXISTS monday_lead_queue (
   last_error TEXT,
   next_attempt_at TEXT NOT NULL DEFAULT (datetime('now')),
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(platform, sender_id)
+);
+
+-- An Instagram lead who is interested but has not given a phone number. Monday only gets her
+-- once she does (and the bot would not know her again if the no-phone group were deleted, as it
+-- was on 2026-12-06), so until then she lives here only. A row is removed whenever the sender is
+-- written to known_senders. messages is a JSON array of what she wrote, oldest first.
+CREATE TABLE IF NOT EXISTS held_leads (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  platform TEXT NOT NULL DEFAULT 'instagram',
+  sender_id TEXT NOT NULL,
+  sender_username TEXT,
+  display_name TEXT NOT NULL,
+  service TEXT,
+  messages TEXT NOT NULL,
+  first_contact_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
   UNIQUE(platform, sender_id)
 );
@@ -579,6 +597,39 @@ export function releaseUmanPhoneAsk(senderId: string): void {
     .run(UMAN_COMMENT_DM_SOURCE, senderId);
 }
 
+// Whether she was EVER sent the Uman text, however long ago: a bare phone number from someone
+// we have no record of is saved as an Uman lead only when she was.
+export function wasUmanTextEverSent(senderId: string): boolean {
+  const row = getDb()
+    .prepare("SELECT id FROM processed_webhooks WHERE source = ? AND external_id = ?")
+    .get(UMAN_COMMENT_DM_SOURCE, senderId);
+  return row !== undefined;
+}
+
+// A DM that hands over a phone number. For 7 days after it, an Uman message must not ask her for
+// the number she just gave. Only the DM side reads this; the comment flow never does.
+const PHONE_GIVEN_SOURCE = "ig_phone_given";
+
+export function markPhoneGivenByDm(senderId: string): void {
+  getDb()
+    .prepare(
+      `INSERT INTO processed_webhooks (source, external_id) VALUES (?, ?)
+       ON CONFLICT(source, external_id) DO UPDATE SET processed_at = datetime('now')`,
+    )
+    .run(PHONE_GIVEN_SOURCE, senderId);
+}
+
+export function wasPhoneGivenByDmRecently(senderId: string): boolean {
+  const row = getDb()
+    .prepare(
+      `SELECT id FROM processed_webhooks
+       WHERE source = ? AND external_id = ?
+         AND processed_at >= datetime('now','-7 days')`,
+    )
+    .get(PHONE_GIVEN_SOURCE, senderId);
+  return row !== undefined;
+}
+
 // One trip reply per person per trip per 24h — a double-tapped trigger word
 // ("כסלו" twice in a minute) must not send the flyer twice. The slot is held from
 // the moment it is claimed, so this is true while a reply is being sent too.
@@ -711,6 +762,23 @@ export interface EnqueueMondayLeadInput {
   payload?: string | null;
   openClarification?: boolean;
   openClarificationStage?: "service" | "trip";
+  // An Instagram lead's messages (oldest first, appended to any already queued) and the day she
+  // first wrote, kept in `payload` so the drain can create her row exactly as it would have been.
+  igMessages?: string[];
+  inquiryDate?: string;
+}
+
+function igPayloadFor(input: EnqueueMondayLeadInput): string | null {
+  if (!input.igMessages && !input.inquiryDate) return input.payload ?? null;
+  const queued = getDb()
+    .prepare("SELECT payload, message_text FROM monday_lead_queue WHERE platform = ? AND sender_id = ?")
+    .get(input.platform, input.senderId) as { payload: string | null; message_text: string } | undefined;
+  const before = parseIgLeadPayload(queued?.payload ?? null);
+  const earlier = before?.messages ?? (queued ? [queued.message_text] : []);
+  return stringifyIgLeadPayload({
+    messages: appendLeadMessages(earlier, input.igMessages ?? []),
+    inquiryDate: before?.inquiryDate ?? input.inquiryDate ?? null,
+  });
 }
 
 // Upsert on (platform, sender_id): a second message from an already-queued
@@ -742,7 +810,7 @@ export function enqueueMondayLead(input: EnqueueMondayLeadInput): void {
       input.service ?? null,
       input.messageText,
       input.source ?? "instagram",
-      input.payload ?? null,
+      igPayloadFor(input),
       input.openClarification ? 1 : 0,
       input.openClarificationStage ?? "service",
     );

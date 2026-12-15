@@ -7,8 +7,10 @@ import {
   expireOldQueuedLeads,
   type QueuedLead,
 } from "../../config/db.js";
-import { findKnownSender, upsertKnownSender, deleteKnownSenderByItemId } from "../../lib/dedup.js";
+import { findKnownSender, deleteKnownSenderByItemId } from "../../lib/dedup.js";
 import { upsertPendingClarification } from "../../lib/conversation.js";
+import { holdLead } from "../../lib/held-leads.js";
+import { parseIgLeadPayload } from "../../lib/ig-lead-payload.js";
 import { detectTrip } from "../../lib/trip.js";
 import {
   createLeadRow,
@@ -17,7 +19,7 @@ import {
   getItemBoardAndGroup,
   findLeadByPhone,
 } from "./monday.service.js";
-import { findLeadOnActiveServiceBoards } from "./monday.webhook.service.js";
+import { saveLeadWithPhone } from "./monday.lead.service.js";
 import { MondayRateLimitError } from "./monday.client.js";
 import { submitWebsiteLeadToMonday } from "../website/website.service.js";
 import type { WebsiteLead } from "../website/website.validator.js";
@@ -119,6 +121,35 @@ async function drainN8nRow(row: QueuedLead): Promise<void> {
   );
 }
 
+// Instagram rows are queued only with a phone now. A row without one was queued before leads
+// were held (a Monday failure while the no-phone group was missing): she is held instead, with
+// no Monday call, and is saved once she sends a number.
+function holdQueuedRow(row: QueuedLead): void {
+  holdLead({
+    platform: row.platform,
+    senderId: row.sender_id,
+    senderUsername: row.sender_username,
+    displayName: row.display_name,
+    service: row.service,
+    messages: parseIgLeadPayload(row.payload)?.messages ?? [row.message_text],
+    firstContactAt: row.created_at,
+  });
+  if (row.open_clarification) {
+    upsertPendingClarification({
+      platform: row.platform,
+      senderId: row.sender_id,
+      mondayItemId: "",
+      phone: null,
+      stage: row.open_clarification_stage,
+      trip: row.open_clarification_stage === "service" ? detectTrip(row.message_text) : null,
+    });
+  }
+  logger.info(
+    { id: row.id, senderId: row.sender_id, service: row.service },
+    "monday_lead_queue: Instagram row without a phone turned into a held lead — no Monday call",
+  );
+}
+
 async function drainIgRow(row: QueuedLead): Promise<void> {
   const known = findKnownSender(row.platform, row.sender_id);
 
@@ -164,36 +195,35 @@ async function drainIgRow(row: QueuedLead): Promise<void> {
     );
   }
 
-  // Paid board dedup — the lead may have been closed onto a service board
-  // during a long outage; a duplicate CRM row is worse than a couple of gql
-  // calls on this low-volume retry path.
-  if (row.service !== null) {
-    const searchName = row.sender_username ?? null;
-    const phones = row.phone ? [row.phone] : [];
-    const hit = await findLeadOnActiveServiceBoards(row.service, phones, searchName);
-    if (hit) {
-      logger.info(
-        { senderId: row.sender_id, boardId: hit.boardId, serviceItemId: hit.itemId, service: row.service },
-        "monday_lead_queue: lead already on active service board — dropping without create",
-      );
-      return;
-    }
+  if (!row.phone) {
+    holdQueuedRow(row);
+    return;
   }
 
-  const { itemId } = await createLeadRow({
-    name: row.display_name,
-    phone: row.phone,
-    service: row.service,
-    source: "instagram",
-  });
+  // The lead may have been closed onto a service board during a long outage; saveLeadWithPhone
+  // looks for her there before it creates anything.
+  const payload = parseIgLeadPayload(row.payload);
+  const outcome = await saveLeadWithPhone(
+    {
+      senderId: row.sender_id,
+      username: row.sender_username ?? undefined,
+      displayName: row.display_name,
+      phone: row.phone,
+      service: row.service,
+      messages: payload?.messages ?? [row.message_text],
+      inquiryDate: payload?.inquiryDate ?? undefined,
+    },
+    { onFailure: "throw" },
+  );
 
-  upsertKnownSender({
-    platform: row.platform,
-    senderId: row.sender_id,
-    senderUsername: row.sender_username ?? undefined,
-    mondayItemId: itemId,
-    phone: row.phone,
-  });
+  if (outcome.kind !== "created") {
+    logger.info(
+      { senderId: row.sender_id, service: row.service },
+      "monday_lead_queue: lead already on active service board — dropping without create",
+    );
+    return;
+  }
+  const { itemId } = outcome;
 
   // A deferred vague lead (service null → stage 'service') or a deferred uman
   // lead whose trip is still unknown (service 'uman' → stage 'trip') both need
@@ -211,12 +241,6 @@ async function drainIgRow(row: QueuedLead): Promise<void> {
       stage: row.open_clarification_stage,
       trip: row.open_clarification_stage === "service" ? detectTrip(row.message_text) : null,
     });
-  }
-
-  try {
-    await updateLastIgMessage(itemId, row.message_text);
-  } catch (err) {
-    logger.warn({ err, itemId }, "monday_lead_queue: best-effort updateLastIgMessage failed");
   }
 
   logger.info(

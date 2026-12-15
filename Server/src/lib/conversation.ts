@@ -64,6 +64,25 @@ export function upsertPendingClarification(input: {
     );
 }
 
+/**
+ * A held lead's question is stored with an empty `monday_item_id` (the column cannot be NULL).
+ * Once she is saved in Monday the same row points at her new item. Nothing else changes, so the
+ * re-ask counter and the time the question went out stay as they were.
+ */
+export function setPendingItemId(
+  platform: string,
+  senderId: string,
+  mondayItemId: string,
+  phone: string | null,
+): void {
+  getDb()
+    .prepare(
+      `UPDATE pending_clarifications SET monday_item_id = ?, phone = COALESCE(?, phone)
+       WHERE platform = ? AND sender_id = ?`,
+    )
+    .run(mondayItemId, phone, platform, senderId);
+}
+
 /** Bump the re-ask counter and return the new value. */
 export function incrementReaskCount(platform: string, senderId: string): number {
   const row = getDb()
@@ -101,6 +120,8 @@ export function clearPendingClarification(platform: string, senderId: string): v
 }
 
 export function deletePendingByItemId(mondayItemId: string): void {
+  // "" is every held lead's open question: it is not an item id to delete by.
+  if (!mondayItemId) return;
   getDb()
     .prepare("DELETE FROM pending_clarifications WHERE monday_item_id = ?")
     .run(mondayItemId);

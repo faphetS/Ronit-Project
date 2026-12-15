@@ -45,7 +45,11 @@ export function upsertKnownSender(input: {
   mondayItemId: string;
   phone?: string | null;
 }): void {
-  getDb()
+  const db = getDb();
+  // Whoever has a Monday row is no longer held. Every path that saves a lead ends here, so the
+  // two records of one person can never both exist.
+  db.prepare("DELETE FROM held_leads WHERE platform = ? AND sender_id = ?").run(input.platform, input.senderId);
+  db
     .prepare(
       `INSERT INTO known_senders (platform, sender_id, sender_username, monday_item_id, phone, updated_at)
        VALUES (?, ?, ?, ?, ?, datetime('now'))

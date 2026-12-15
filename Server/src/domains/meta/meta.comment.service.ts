@@ -5,9 +5,10 @@ import {
   isMessageProcessed,
   markMessageProcessed,
   findKnownSender,
-  upsertKnownSender,
   deleteKnownSenderByItemId,
 } from "../../lib/dedup.js";
+import { holdLead } from "../../lib/held-leads.js";
+import { runForSender } from "../../lib/sender-queue.js";
 import {
   enqueueComment,
   isCommentQueued,
@@ -17,6 +18,7 @@ import {
   countCommentDmsSentLastHour,
   expireOldQueuedComments,
   enqueueMondayLead,
+  findQueuedLeadBySender,
   markOwedCommentFlyer,
   getOwedCommentTrips,
   wasUmanCommentDmSentRecently,
@@ -24,15 +26,12 @@ import {
   type QueuedComment,
 } from "../../config/db.js";
 import {
-  createLeadRow,
   updateLastIgMessage,
   getItemBoardAndGroup,
-  leadGroupForPhone,
   moveItemToGroup,
   updateItemService,
 } from "../monday/monday.service.js";
-import { findLeadOnActiveServiceBoards } from "../monday/monday.webhook.service.js";
-import { MondayRateLimitError } from "../monday/monday.client.js";
+import { saveLeadWithPhone } from "../monday/monday.lead.service.js";
 import {
   sendCommentPrivateReply,
   postCommentReply,
@@ -291,21 +290,22 @@ async function recordTripLead(input: {
       trip,
     });
   } catch (err) {
+    // No phone, so nothing for the Monday queue: she is held here instead (unless she has a row,
+    // which this failure did not lose).
     logger.error(
       { err, commentId, commenterId, commenterUsername },
-      "IG trip comment DM sent but lead bookkeeping failed — deferred to monday_lead_queue",
+      "IG trip comment DM sent but lead bookkeeping failed — held locally",
     );
-    enqueueMondayLead({
-      platform: "instagram",
-      senderId: commenterId,
-      senderUsername: commenterUsername,
-      displayName: commenterUsername ?? "IG commenter",
-      phone: null,
-      service: "uman",
-      messageText: commentText,
-      source: "instagram",
-      openClarification: false,
-    });
+    if (!findKnownSender("instagram", commenterId)) {
+      holdLead({
+        platform: "instagram",
+        senderId: commenterId,
+        senderUsername: commenterUsername,
+        displayName: commenterUsername ?? "IG commenter",
+        service: "uman",
+        messages: [commentText],
+      });
+    }
   }
 }
 
@@ -371,7 +371,8 @@ interface LiveLead {
 
 /**
  * Bookkeeping for an "אומן" commenter who already has a live CRM row: record her comment,
- * re-file the row (phone → new-leads group, none → no-phone group) and fill a missing service.
+ * re-file the row into new-leads when we have her phone (a missing phone never moves it) and
+ * fill a missing service.
  * Each Monday call is best-effort on its own — the DM is already out, so nothing here may throw.
  */
 async function updateExistingLead(
@@ -388,8 +389,9 @@ async function updateExistingLead(
   }
 
   try {
-    const target = leadGroupForPhone(known.phone);
-    if (live.groupId !== target) await moveItemToGroup(itemId, target);
+    if (known.phone && live.groupId !== env.MONDAY_GROUP_NEW_LEADS_ID) {
+      await moveItemToGroup(itemId, env.MONDAY_GROUP_NEW_LEADS_ID);
+    }
   } catch (err) {
     logger.warn({ err, itemId }, "IG comment: moving the existing lead's row failed (non-fatal)");
   }
@@ -462,7 +464,7 @@ async function processQueuedComment(input: QueuedInput): Promise<ProcessResult> 
   // Already messaged inside the 7-day window → no second DM. Deliberately NOT marked as
   // processed: that mark counts as a sent DM toward the hourly cap, and nothing went out.
   if (wasUmanCommentDmSentRecently(commenterId)) {
-    await refreshExistingLead(commenterId, commentText);
+    await runForSender(commenterId, () => refreshExistingLead(commenterId, commentText));
     logger.info(
       { commentId, commenterId },
       "IG 'אומן' comment — she already got the message in the last 7 days, no second DM",
@@ -478,7 +480,7 @@ async function processQueuedComment(input: QueuedInput): Promise<ProcessResult> 
   markMessageProcessed(DEDUP_SOURCE, commentId);
   markUmanCommentDm(commenterId);
 
-  await recordUmanCommentLead(input);
+  await runForSender(commenterId, () => recordUmanCommentLead(input));
   return DONE;
 }
 
@@ -492,6 +494,7 @@ async function processQueuedComment(input: QueuedInput): Promise<ProcessResult> 
 async function recordUmanCommentLead(input: QueuedInput): Promise<void> {
   const { commentId, commentText, commenterId, commenterUsername } = input;
 
+  let stalePhone: string | null = null;
   const known = findKnownSender("instagram", commenterId);
   if (known) {
     let live: LiveLead | null;
@@ -516,83 +519,56 @@ async function recordUmanCommentLead(input: QueuedInput): Promise<void> {
 
     // Row deleted, archived or moved off the CRM board: the mapping is stale, she is new.
     deleteKnownSenderByItemId(known.monday_item_id);
+    stalePhone = known.phone;
   }
 
-  let booked = false;
-  try {
-    booked = (await findLeadOnActiveServiceBoards("uman", [], commenterUsername ?? null)) !== null;
-  } catch (err) {
-    logger.warn(
-      { err, commentId, commenterId },
-      "IG comment 'אומן': Uman-board lookup failed — creating her lead anyway (non-fatal)",
-    );
-  }
-  if (booked) {
-    logger.info(
-      { commentId, commenterId, commenterUsername },
-      "IG comment 'אומן' from someone already booked on the Uman board → DM sent, no CRM row",
-    );
-    return;
-  }
-
-  // Create the Uman lead (no phone yet → no-phone group). A failure here AFTER the DM is
-  // deferred to monday_lead_queue — one orphan DM beats a double DM.
-  let itemId: string;
-  try {
-    const created = await createLeadRow({
-      name: commenterUsername ?? "IG commenter",
-      phone: null,
-      service: "uman",
-      source: "instagram",
-    });
-    itemId = created.itemId;
-  } catch (err) {
-    // Any failure is deferred, not only a rate limit: her next message is usually a bare phone
-    // number, which is merged into this queue row when she is in it and lost when she is not.
+  // Someone whose lead is already waiting in the Monday queue: her comment joins it, so the row
+  // the queue creates is the only one.
+  if (findQueuedLeadBySender("instagram", commenterId)) {
     enqueueMondayLead({
       platform: "instagram",
       senderId: commenterId,
       senderUsername: commenterUsername,
       displayName: commenterUsername ?? "IG commenter",
-      phone: null,
       service: "uman",
       messageText: commentText,
       source: "instagram",
-      openClarification: false,
+      igMessages: [commentText],
     });
-    if (err instanceof MondayRateLimitError) {
-      logger.warn(
-        { err, commentId, commenterId, commenterUsername },
-        "IG comment DM sent but Monday row creation rate-limited — deferred to monday_lead_queue",
-      );
-    } else {
-      logger.error(
-        { err, commentId, commenterId, commenterUsername },
-        "IG comment DM sent but Monday row creation failed — deferred to monday_lead_queue",
-      );
-    }
+    logger.info({ commentId, commenterId }, "IG comment 'אומן' from a lead already queued for Monday — joined it");
     return;
   }
 
-  // Register the commenter so a later phone (DM reply or form submit) updates THIS row.
-  upsertKnownSender({
+  // A woman whose row is gone but whose phone we kept is a returning customer: she is saved again,
+  // with that phone. Everyone else has no phone, so she is held here with her comment and saved
+  // in Monday once she sends a number (no Monday call now, so no outage can lose her).
+  if (stalePhone) {
+    const outcome = await saveLeadWithPhone({
+      senderId: commenterId,
+      username: commenterUsername,
+      displayName: commenterUsername ?? "IG commenter",
+      phone: stalePhone,
+      service: "uman",
+      messages: [commentText],
+    });
+    logger.info(
+      { commentId, commenterId, commenterUsername, outcome: outcome.kind },
+      "IG comment 'אומן' from a returning lead → DM sent, saved with the phone we kept",
+    );
+    return;
+  }
+
+  holdLead({
     platform: "instagram",
     senderId: commenterId,
     senderUsername: commenterUsername,
-    mondayItemId: itemId,
-    phone: null,
+    displayName: commenterUsername ?? "IG commenter",
+    service: "uman",
+    messages: [commentText],
   });
-
-  // Record the comment text for context — best-effort (lead already exists).
-  try {
-    await updateLastIgMessage(itemId, commentText);
-  } catch (err) {
-    logger.warn({ err, itemId }, "IG comment: updateLastIgMessage failed (non-fatal)");
-  }
-
   logger.info(
-    { commentId, commenterId, commenterUsername, itemId },
-    "IG comment 'אומן' → DM sent + Uman lead created",
+    { commentId, commenterId, commenterUsername },
+    "IG comment 'אומן' → DM sent, lead held until she sends a phone (no Monday call)",
   );
 }
 

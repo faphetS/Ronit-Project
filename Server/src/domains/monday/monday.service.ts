@@ -63,11 +63,6 @@ export interface UpdateLeadInput extends FormFields {
   service?: "uman" | "challah";
 }
 
-/** A live CRM lead belongs in new-leads when we have a phone, else the no-phone group. */
-export function leadGroupForPhone(phone: string | null | undefined): string {
-  return phone ? env.MONDAY_GROUP_NEW_LEADS_ID : env.MONDAY_GROUP_NO_PHONE_ID;
-}
-
 function buildPhoneColumn(phone: string): Record<string, unknown> {
   const digits = phone.replace(/\D/g, "");
   const country = digits.startsWith("63") ? "PH" : "IL";
@@ -167,7 +162,7 @@ export async function createLeadRow(
 
   const data = await gql<CreateItemResponse>(mutation, {
     boardId: env.MONDAY_BOARD_CRM_ID,
-    groupId: leadGroupForPhone(input.phone),
+    groupId: env.MONDAY_GROUP_NEW_LEADS_ID,
     itemName: input.name,
     columnValues: JSON.stringify(columnValues),
   });
@@ -255,9 +250,13 @@ function formatIgMessages(messages: string[]): string {
     .join("\n");
 }
 
+/**
+ * Adds a message to the column, newest first. An array is a whole conversation written at once
+ * (a held lead being saved), oldest first, so the result is what one update per message would give.
+ */
 export async function updateLastIgMessage(
   itemId: string,
-  messageText: string,
+  messageText: string | string[],
 ): Promise<void> {
   // Mirror-first: this column is bot-owned (only this function writes it), so a
   // mirror hit skips the read-before-write gql entirely. A miss (mirror not yet
@@ -279,7 +278,8 @@ export async function updateLastIgMessage(
   }
 
   const previousMessages = parseIgMessages(existing);
-  const updated = formatIgMessages([messageText, ...previousMessages]);
+  const incoming = typeof messageText === "string" ? [messageText] : messageText;
+  const updated = formatIgMessages([...incoming.toReversed(), ...previousMessages]);
 
   const columnValues: Record<string, unknown> = {
     [env.MONDAY_COL_LAST_IG_MESSAGE_ID]: { text: updated },
@@ -300,7 +300,7 @@ export async function updateLastIgMessage(
   setIgMessageMirror(itemId, updated);
 
   logger.info(
-    { itemId, msgCount: Math.min(previousMessages.length + 1, MAX_IG_MESSAGES) },
+    { itemId, msgCount: Math.min(previousMessages.length + incoming.length, MAX_IG_MESSAGES) },
     "Monday last IG messages updated",
   );
 }
