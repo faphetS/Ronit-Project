@@ -42,7 +42,7 @@ import {
   findQueuedLeadBySender,
 } from "./db.js";
 import { findHeldLead, holdLead, deleteHeldLead, inquiryDateOf } from "../lib/held-leads.js";
-import { upsertKnownSender } from "../lib/dedup.js";
+import { upsertKnownSender, updateSenderPhone, findKnownSender } from "../lib/dedup.js";
 import {
   upsertPendingClarification,
   getPendingClarification,
@@ -218,6 +218,21 @@ describe("monday_lead_queue — an Instagram lead's messages and first day", () 
   });
 });
 
+describe("a replaced phone really overwrites", () => {
+  it("known_senders.phone and the queued row's phone take the new number", () => {
+    upsertKnownSender({ platform: "instagram", senderId: "s1", mondayItemId: "item-1", phone: "0501111111" });
+    expect(updateSenderPhone("instagram", "s1", "0522222222")).toBe("item-1");
+    expect(findKnownSender("instagram", "s1")?.phone).toBe("0522222222");
+
+    enqueueMondayLead({ platform: "instagram", senderId: "s1", displayName: "d", messageText: "x", phone: "0501111111" });
+    enqueueMondayLead({ platform: "instagram", senderId: "s1", displayName: "d", messageText: "y", phone: "0522222222" });
+    expect(findQueuedLeadBySender("instagram", "s1")?.phone).toBe("0522222222");
+
+    enqueueMondayLead({ platform: "instagram", senderId: "s1", displayName: "d", messageText: "z", phone: null });
+    expect(findQueuedLeadBySender("instagram", "s1")?.phone).toBe("0522222222");
+  });
+});
+
 describe("the schema", () => {
   it("creates held_leads (IF NOT EXISTS, so an existing production database picks it up on start)", () => {
     const row = getDb().prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'held_leads'").get();
@@ -240,6 +255,22 @@ describe("a held lead's open question (monday_item_id is empty)", () => {
       reask_count: 1,
       updated_at: "2026-12-01 08:00:00",
     });
+  });
+
+  it("another path saving her (the website form) points her open question at the new item", () => {
+    upsertPendingClarification({ platform: "instagram", senderId: "s1", mondayItemId: "", stage: "trip" });
+    upsertPendingClarification({ platform: "instagram", senderId: "s2", mondayItemId: "" });
+    upsertPendingClarification({ platform: "instagram", senderId: "s3", mondayItemId: "item-3" });
+    holdLead({ platform: "instagram", senderId: "s1", displayName: "a", service: "uman", messages: ["אומן"] });
+
+    upsertKnownSender({ platform: "instagram", senderId: "s1", mondayItemId: "item-9", phone: "0501234567" });
+    upsertKnownSender({ platform: "instagram", senderId: "s3", mondayItemId: "item-NEW" });
+
+    expect(getPendingClarification("instagram", "s1")).toMatchObject({ monday_item_id: "item-9", stage: "trip" });
+    expect(findHeldLead("instagram", "s1")).toBeNull();
+    // someone else's held question, and a question that already has an item, are left alone
+    expect(getPendingClarification("instagram", "s2")?.monday_item_id).toBe("");
+    expect(getPendingClarification("instagram", "s3")?.monday_item_id).toBe("item-3");
   });
 
   it("deleting by an empty item id removes nobody's question", () => {

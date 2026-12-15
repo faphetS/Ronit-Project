@@ -31,7 +31,7 @@ import {
 } from "../../lib/conversation.js";
 import { findHeldLead, holdLead, inquiryDateOf, type HeldLead } from "../../lib/held-leads.js";
 import { appendLeadMessages } from "../../lib/ig-lead-payload.js";
-import { isLittleMoreThanPhone, samePhone } from "../../lib/phone-only.js";
+import { hasEnoughDigits, isLittleMoreThanPhone, samePhone } from "../../lib/phone-only.js";
 import { runForSender } from "../../lib/sender-queue.js";
 import {
   createLeadRow,
@@ -319,30 +319,50 @@ async function sendFirstContactSequence(
   }).catch((err) => logger.error({ err }, "Uman welcome rejected unexpectedly"));
 }
 
-// Shared log-and-skip for a rate limit hit on an UPDATE to an already-existing
+// The number to write for this message: the first one she gives or, when the message is little
+// more than a number, a different one, which replaces the one on file (she was asked again and
+// answered with another). In a longer message a different number may be someone else's, so the
+// stored one stays.
+function phoneToWrite(
+  classification: Classification,
+  messageText: string,
+  storedPhone: string | null,
+): string | null {
+  const phone = classification.extractedPhone;
+  if (!phone) return null;
+  if (!storedPhone) return phone;
+  return !samePhone(storedPhone, phone) && isLittleMoreThanPhone(messageText) ? phone : null;
+}
+
+// Shared log-and-skip for a Monday failure on an UPDATE to an already-existing
 // Monday row (pending-clarification or known-sender branches). The row stays
 // where it is; if this message carried a phone or service answer that Monday
 // never received, durably retry just that write via the queue (merge-safe —
-// the upsert coalesces onto any row already queued for this sender).
-function handleUpdatePathRateLimit(
+// the upsert coalesces onto any row already queued for this sender). Callers pass any error
+// here only when the message carries a phone, which must survive whatever went wrong.
+function deferUpdatePathFailure(
   input: { senderId?: string; senderUsername?: string; messageText: string },
   classification: Classification,
   mondayItemId: string,
   currentPhone: string | null,
-  err: MondayRateLimitError,
+  err: unknown,
 ): { itemId: string | null; classification: Classification } {
-  logger.warn(
-    {
-      err,
-      senderId: input.senderId,
-      mondayItemId,
-      extractedPhone: classification.extractedPhone,
-    },
-    "Monday rate-limited on known-sender/pending update — log-and-skip (row already exists)",
-  );
+  const context = {
+    err,
+    senderId: input.senderId,
+    mondayItemId,
+    extractedPhone: classification.extractedPhone,
+  };
+  if (err instanceof MondayRateLimitError) {
+    logger.warn(context, "Monday rate-limited on known-sender/pending update — log-and-skip (row already exists)");
+  } else {
+    logger.error(context, "Monday failed on known-sender/pending update — phone deferred to monday_lead_queue");
+  }
 
   // Only with a phone: an Instagram lead is queued for Monday only once we have her number.
-  const phone = classification.extractedPhone ?? currentPhone;
+  // The number to write is the one phoneToWrite allows: a different number in a long message is
+  // not queued over the one on file.
+  const phone = phoneToWrite(classification, input.messageText, currentPhone) ?? currentPhone;
   if (input.senderId && phone && (classification.extractedPhone || classification.service !== null)) {
     enqueueMondayLead({
       platform: "instagram",
@@ -673,10 +693,14 @@ async function processClassifiedMessage(
 
     // Persist a newly-offered phone to SQLite BEFORE the first Monday await in
     // this branch, so it survives even if every Monday call below fails.
-    const capturedPhone =
-      classification.extractedPhone && !pending.phone ? classification.extractedPhone : null;
+    const capturedPhone = phoneToWrite(classification, input.messageText, pending.phone);
     if (capturedPhone) {
       updateSenderPhone("instagram", input.senderId!, capturedPhone);
+      // A replaced number: the question's own copy follows at once, so what the rest of the
+      // conversation reads is the new one. (A first number is written by the flows below.)
+      if (hasRow && pending.phone) {
+        setPendingItemId("instagram", input.senderId!, pending.monday_item_id, capturedPhone);
+      }
     }
     if (classification.extractedPhone) markPhoneGivenByDm(input.senderId!);
 
@@ -876,14 +900,8 @@ async function processClassifiedMessage(
         return await settle({ itemId: pending.monday_item_id, classification });
       }
     } catch (err) {
-      if (err instanceof MondayRateLimitError) {
-        return handleUpdatePathRateLimit(
-          input,
-          classification,
-          pending.monday_item_id,
-          pending.phone,
-          err,
-        );
+      if (err instanceof MondayRateLimitError || (hasRow && classification.extractedPhone)) {
+        return deferUpdatePathFailure(input, classification, pending.monday_item_id, pending.phone, err);
       }
       throw err;
     }
@@ -898,8 +916,7 @@ async function processClassifiedMessage(
 
     // Persist a newly-offered phone to SQLite BEFORE the first Monday await in
     // this branch, so it survives even if every Monday call below fails.
-    const capturedPhone =
-      classification.extractedPhone && !existing.phone ? classification.extractedPhone : null;
+    const capturedPhone = phoneToWrite(classification, input.messageText, existing.phone);
     if (capturedPhone) {
       updateSenderPhone("instagram", input.senderId!, capturedPhone);
     }
@@ -1002,8 +1019,8 @@ async function processClassifiedMessage(
         return { itemId: mondayItemId, classification };
       }
     } catch (err) {
-      if (err instanceof MondayRateLimitError) {
-        return handleUpdatePathRateLimit(input, classification, mondayItemId, existing.phone, err);
+      if (err instanceof MondayRateLimitError || classification.extractedPhone) {
+        return deferUpdatePathFailure(input, classification, mondayItemId, existing.phone, err);
       }
       throw err;
     }
@@ -1049,7 +1066,7 @@ async function processClassifiedMessage(
     // than a phone number: saved even though the classifier sees no interest in it.
     if (
       input.senderId &&
-      classification.extractedPhone &&
+      hasEnoughDigits(classification.extractedPhone) &&
       isLittleMoreThanPhone(input.messageText) &&
       !wasKnifeDmSentRecently(input.senderId)
     ) {
@@ -1196,6 +1213,36 @@ async function processClassifiedMessage(
   }
   await sendFirstContactSequence(senderId, effectiveService, trip, phone, phoneInMessage, itemId);
   return { itemId, classification };
+}
+
+// A lead reaches Monday only through the message that carries her number, so that message must not
+// depend on the classifier (OpenRouter was out of credit on 2026-10-28). When it fails and the text
+// holds a number, the message goes on as one the classifier saw no interest in, number attached:
+// the known, pending, held and bare-number rules then save her as usual. Without a number, the
+// error is thrown as before and the message is retried.
+async function classifyKeepingPhone(input: {
+  messageText: string;
+  senderUsername?: string;
+  senderId?: string;
+}): Promise<Classification> {
+  try {
+    return await classifyLead(input);
+  } catch (err) {
+    const phone = extractPhoneFallback(input.messageText);
+    if (phone === null) throw err;
+    logger.error(
+      { err, senderId: input.senderId },
+      "Classifier failed — continuing with the phone number found in the message",
+    );
+    return {
+      interested: false,
+      service: null,
+      extractedName: null,
+      extractedPhone: phone,
+      confidence: 0,
+      rawResponse: "classifier-unavailable",
+    };
+  }
 }
 
 // A bare trip word carries no signal the LLM can use (it judged "כסלו"
@@ -1390,7 +1437,7 @@ async function handleOneMessage(input: {
     return handleCommentFollowUp({ ...input, senderId }, owed, trip);
   }
 
-  const classification = trip ? triggerClassification(input.messageText) : await classifyLead(input);
+  const classification = trip ? triggerClassification(input.messageText) : await classifyKeepingPhone(input);
 
   if (input.messageId) {
     markMessageProcessed("meta", input.messageId);

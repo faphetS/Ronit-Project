@@ -2477,9 +2477,11 @@ describe("handleIncomingMessage — unmarkMessageProcessed on failure", () => {
   // A NEW sender's createLeadRow error no longer fails the message (it is queued, see the
   // "plain Monday error on a new lead" suite), so the rethrow is exercised through the
   // known-sender branch, whose Monday errors still propagate.
+  // Her message carries no phone: a plain Monday error with a phone is queued instead (see below).
   function knownSenderWhoseMondayRowReadFails(): void {
     vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: ITEM_ID, phone: null });
     vi.mocked(mondayService.getItemBoardAndGroup).mockRejectedValue(new Error("Monday down"));
+    vi.mocked(classify.classifyLead).mockResolvedValue({ ...interestedClassification, extractedPhone: null });
   }
 
   it("calls unmarkMessageProcessed when a Monday side-effect throws, and re-throws", async () => {
@@ -4161,12 +4163,12 @@ describe("handleIncomingMessage — her reply after a trip-word comment (owed fl
       expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
     });
 
-    it("a phone when one is ALREADY stored → still the flyer + one thank-you (any phone, not only a first one)", async () => {
+    it("a phone when one is ALREADY stored → still the flyer + one thank-you, and a bare different number replaces the stored one", async () => {
       knownLiveLead("0509999999", NEW_LEADS_GROUP);
 
       await handleIncomingMessage({ messageText: `המספר שלי ${PHONE}`, senderId: SENDER_ID, messageId: "fu-4" });
 
-      expect(mondayService.updateItemPhone).not.toHaveBeenCalled();
+      expect(mondayService.updateItemPhone).toHaveBeenCalledWith(ITEM_ID, PHONE);
       expect(outbound.sendFlyerImage).toHaveBeenCalledTimes(1);
       expect(outbound.sendFlyerImage).toHaveBeenCalledWith(SENDER_ID, "hanukkah");
       expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
@@ -4301,18 +4303,19 @@ describe("handleIncomingMessage — her reply after a trip-word comment (owed fl
       expect(classify.classifyLead).toHaveBeenCalledTimes(1);
     });
 
-    it("Monday errors → the flyer + thank-you still go out and the error propagates (message unmarked)", async () => {
+    it("a Monday error of any kind with her phone → the phone is queued, the flyer + thank-you still go out, nothing is unmarked", async () => {
       knownLiveLead();
       vi.mocked(mondayService.getItemBoardAndGroup).mockRejectedValue(new Error("Monday API 500"));
 
-      await expect(
-        handleIncomingMessage({ messageText: PHONE, senderId: SENDER_ID, messageId: "fu-err" }),
-      ).rejects.toThrow("Monday API 500");
+      await handleIncomingMessage({ messageText: PHONE, senderId: SENDER_ID, messageId: "fu-err" });
 
+      expect(db.enqueueMondayLead).toHaveBeenCalledWith(
+        expect.objectContaining({ senderId: SENDER_ID, phone: PHONE }),
+      );
       expect(outbound.sendFlyerImage).toHaveBeenCalledTimes(1);
       expect(outbound.sendFlyerImage).toHaveBeenCalledWith(SENDER_ID, "hanukkah");
       expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
-      expect(dedup.unmarkMessageProcessed).toHaveBeenCalledWith("meta", "fu-err");
+      expect(dedup.unmarkMessageProcessed).not.toHaveBeenCalled();
     });
 
     it("Monday rate-limits her row → the phone is queued, the flyer + thank-you still go out, nothing is unmarked", async () => {
@@ -4348,7 +4351,9 @@ describe("handleIncomingMessage — her reply after a trip-word comment (owed fl
 
     it("a bookkeeping error in the finally does not mask the path's own error", async () => {
       knownLiveLead();
-      vi.mocked(mondayService.getItemBoardAndGroup).mockRejectedValue(new Error("Monday API 500"));
+      vi.mocked(dedup.updateSenderPhone).mockImplementationOnce(() => {
+        throw new Error("Monday API 500");
+      });
       vi.mocked(db.consumeOwedCommentFlyer).mockImplementation(() => {
         throw new Error("SQLITE_BUSY");
       });

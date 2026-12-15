@@ -1,5 +1,10 @@
 import { describe, it, expect } from "vitest";
-import { isLittleMoreThanPhone, textWithoutPhone, PHONE_ONLY_MAX_EXTRA_CHARS } from "./phone-only.js";
+import {
+  hasEnoughDigits,
+  isLittleMoreThanPhone,
+  textWithoutPhone,
+  PHONE_ONLY_MAX_EXTRA_CHARS,
+} from "./phone-only.js";
 
 describe("isLittleMoreThanPhone — the real messages that must be saved", () => {
   it.each([
@@ -48,5 +53,20 @@ describe("textWithoutPhone", () => {
 
   it("leaves text without a number alone", () => {
     expect(textWithoutPhone("אומן")).toBe("אומן");
+  });
+});
+
+describe("hasEnoughDigits — what the classifier calls a phone must look like one", () => {
+  it("accepts nine digits or more, however they are written", () => {
+    expect(hasEnoughDigits("0501234567")).toBe(true);
+    expect(hasEnoughDigits("+972 50-123-4567")).toBe(true);
+    expect(hasEnoughDigits("501234567")).toBe(true);
+  });
+
+  it("refuses an order number, a code, or nothing", () => {
+    expect(hasEnoughDigits("12345678")).toBe(false);
+    expect(hasEnoughDigits("4521")).toBe(false);
+    expect(hasEnoughDigits("")).toBe(false);
+    expect(hasEnoughDigits(null)).toBe(false);
   });
 });

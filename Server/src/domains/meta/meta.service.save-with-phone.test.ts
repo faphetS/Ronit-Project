@@ -35,7 +35,7 @@ vi.mock("../../lib/dedup.js", () => ({
   }),
   updateSenderPhone: vi.fn((_p: string, id: string, phone: string) => {
     const k = state.known.get(id);
-    if (k) k.phone = phone;
+    if (k) state.known.set(id, { ...k, phone });
     return k?.monday_item_id ?? null;
   }),
   deleteKnownSenderByItemId: vi.fn((item: string) => {
@@ -157,6 +157,7 @@ import * as monday from "../monday/monday.service.js";
 import * as webhook from "../monday/monday.webhook.service.js";
 import * as db from "../../config/db.js";
 import * as outbound from "./meta.outbound.service.js";
+import { logger } from "../../config/logger.js";
 
 const S = "ig_dina";
 const PHONE = "0501234567";
@@ -201,6 +202,8 @@ beforeEach(() => {
   });
   vi.mocked(monday.getItemBoardAndGroup).mockImplementation(async (id) => state.rows.get(id) ?? null);
   vi.mocked(webhook.findLeadOnActiveServiceBoards).mockResolvedValue(null);
+  vi.mocked(db.getOwedCommentTrips).mockReturnValue([]);
+  vi.mocked(db.consumeOwedCommentFlyer).mockReturnValue(false);
 });
 
 describe("A1 — interested, no phone: held, no Monday call", () => {
@@ -626,5 +629,146 @@ describe("C — a trip-word comment, then her phone (the owed flyer)", () => {
     expect(outbound.sendFlyerImage).toHaveBeenCalledWith(S, "hanukkah");
     expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
     expect(state.held.has(S)).toBe(false);
+  });
+});
+
+describe("a new number reaches Monday", () => {
+  const NEW_PHONE = "0522222222";
+  const ROW = "row-1";
+
+  beforeEach(() => {
+    state.known.set(S, { monday_item_id: ROW, phone: PHONE });
+    state.rows.set(ROW, { boardId: env.MONDAY_BOARD_CRM_ID, groupId: NEW_LEADS, service: "טיסה לאומן" });
+  });
+
+  it("a bare different number replaces the stored one everywhere, and she is thanked", async () => {
+    await say(NEW_PHONE, cls({ interested: false, extractedPhone: NEW_PHONE }));
+
+    expect(state.known.get(S)?.phone).toBe(NEW_PHONE);
+    expect(monday.updateItemPhone).toHaveBeenCalledWith(ROW, NEW_PHONE);
+    expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
+  });
+
+  it("a longer message with a different number leaves the stored one alone (it may be someone else's)", async () => {
+    const text = `${"אחותי מעוניינת גם, אפשר לחזור אליה במספר שלה בבקשה? תודה רבה ".repeat(2)}${NEW_PHONE}`;
+    await say(text, cls({ extractedPhone: NEW_PHONE, service: "uman" }));
+
+    expect(state.known.get(S)?.phone).toBe(PHONE);
+    expect(monday.updateItemPhone).not.toHaveBeenCalled();
+  });
+
+  it("the same number written another way is not a change", async () => {
+    await say("+972501234567", cls({ interested: false, extractedPhone: "972501234567" }));
+
+    expect(monday.updateItemPhone).not.toHaveBeenCalled();
+    expect(state.known.get(S)?.phone).toBe(PHONE);
+  });
+
+  it("with an open question on her row: the known sender, the question and Monday all take the new number", async () => {
+    state.pending.set(S, {
+      monday_item_id: ROW, phone: PHONE, reask_count: 0, stage: "service", trip: null, updated_at: "2026-01-01 00:00:00",
+    });
+    await say(`אומן ${NEW_PHONE}`, cls({ service: "uman", extractedPhone: NEW_PHONE }));
+
+    expect(state.known.get(S)?.phone).toBe(NEW_PHONE);
+    expect(monday.updateItemPhone).toHaveBeenCalledWith(ROW, NEW_PHONE);
+    expect(vi.mocked((await import("../../lib/conversation.js")).setPendingItemId)).toHaveBeenCalledWith(
+      "instagram", S, ROW, NEW_PHONE,
+    );
+  });
+});
+
+describe("a phone survives any Monday error", () => {
+  const ROW = "row-1";
+  let errorLog: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    state.known.set(S, { monday_item_id: ROW, phone: null });
+    vi.mocked(monday.getItemBoardAndGroup).mockRejectedValue(new Error("HTTP 401"));
+    errorLog = vi.spyOn(logger, "error").mockImplementation(() => undefined);
+  });
+
+  it("known sender, message with a phone: queued like a rate limit, logged at error level, nothing thrown or unmarked", async () => {
+    await expect(say(PHONE, justPhone)).resolves.toMatchObject({ itemId: ROW });
+
+    expect(db.enqueueMondayLead).toHaveBeenCalledWith(expect.objectContaining({ senderId: S, phone: PHONE }));
+    expect(errorLog).toHaveBeenCalledWith(expect.objectContaining({ senderId: S }), expect.stringContaining("phone deferred"));
+    expect(state.known.get(S)?.phone).toBe(PHONE);
+  });
+
+  it("known sender, no phone in the message: the error is thrown as before and nothing is queued", async () => {
+    await expect(say("אומן", uman)).rejects.toThrow("HTTP 401");
+    expect(db.enqueueMondayLead).not.toHaveBeenCalled();
+  });
+
+  it("a question open on her row, message with a phone: queued too", async () => {
+    state.pending.set(S, {
+      monday_item_id: ROW, phone: null, reask_count: 0, stage: "service", trip: null, updated_at: "2026-01-01 00:00:00",
+    });
+
+    await expect(say(PHONE, justPhone)).resolves.toBeDefined();
+
+    expect(db.enqueueMondayLead).toHaveBeenCalledWith(expect.objectContaining({ senderId: S, phone: PHONE }));
+    expect(errorLog).toHaveBeenCalled();
+  });
+
+  it("a question open on her row, no phone: still thrown", async () => {
+    state.pending.set(S, {
+      monday_item_id: ROW, phone: null, reask_count: 0, stage: "service", trip: null, updated_at: "2026-01-01 00:00:00",
+    });
+    await expect(say("אומן", uman)).rejects.toThrow("HTTP 401");
+  });
+});
+
+describe("A4 trusts the classifier's number only when it looks like one", () => {
+  it("an order number or code (fewer than 9 digits) never becomes a lead", async () => {
+    await say("12345678", cls({ interested: false, extractedPhone: "12345678" }));
+
+    noMondayCalls();
+    expect(outbound.sendPhoneThanks).not.toHaveBeenCalled();
+  });
+
+  it("nine digits are enough", async () => {
+    await say("501234567", cls({ interested: false, extractedPhone: "501234567" }));
+    expect(monday.createLeadRow).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the classifier is down (OpenRouter out of credit)", () => {
+  let errorLog: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    errorLog = vi.spyOn(logger, "error").mockImplementation(() => undefined);
+    vi.mocked(classify.classifyLead).mockReset().mockRejectedValue(new Error("OpenRouter 402"));
+  });
+
+  it("a held lead's number is still saved: the row, the held messages and the thank-you", async () => {
+    state.held.set(S, {
+      sender_id: S, sender_username: "dina_ig", display_name: "dina_ig", service: "uman",
+      messages: ["אומן"], first_contact_at: "2026-12-14 22:30:00",
+    });
+
+    const result = await handleIncomingMessage({ messageText: PHONE, senderId: S, messageId: "down-1" });
+
+    expect(result.itemId).toBe("item-1");
+    expect(monday.createLeadRow).toHaveBeenCalledWith(expect.objectContaining({ phone: PHONE, service: "uman" }));
+    expect(monday.updateLastIgMessage).toHaveBeenCalledWith("item-1", ["אומן", PHONE]);
+    expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
+    expect(errorLog).toHaveBeenCalledWith(expect.objectContaining({ senderId: S }), expect.stringContaining("Classifier failed"));
+  });
+
+  it("an unknown sender's bare number is still saved", async () => {
+    const result = await handleIncomingMessage({ messageText: `0527515761 טליה`, senderId: S, messageId: "down-2" });
+
+    expect(result.itemId).toBe("item-1");
+    expect(monday.createLeadRow).toHaveBeenCalledWith(expect.objectContaining({ phone: "0527515761" }));
+    expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
+  });
+
+  it("without a number in the message the error is thrown as before and the message is not marked done", async () => {
+    await expect(handleIncomingMessage({ messageText: "אומן", senderId: S, messageId: "down-3" })).rejects.toThrow(
+      "OpenRouter 402",
+    );
+    expect(state.held.size).toBe(0);
   });
 });

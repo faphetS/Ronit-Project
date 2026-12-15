@@ -18,6 +18,14 @@ export function samePhone(a: string, b: string): boolean {
   return normal(a) === normal(b);
 }
 
+// What the classifier calls a phone number is its own guess: an order number or a code must never
+// become a lead, so a bare number is saved only when it has at least this many digits.
+export const MIN_PHONE_DIGITS = 9;
+
+export function hasEnoughDigits(phone: string | null): phone is string {
+  return phone !== null && phone.replace(/\D/g, "").length >= MIN_PHONE_DIGITS;
+}
+
 export function isLittleMoreThanPhone(text: string): boolean {
   return [...textWithoutPhone(text)].length <= PHONE_ONLY_MAX_EXTRA_CHARS;
 }

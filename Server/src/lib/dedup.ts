@@ -49,6 +49,11 @@ export function upsertKnownSender(input: {
   // Whoever has a Monday row is no longer held. Every path that saves a lead ends here, so the
   // two records of one person can never both exist.
   db.prepare("DELETE FROM held_leads WHERE platform = ? AND sender_id = ?").run(input.platform, input.senderId);
+  // The question she was asked while held has no item yet ("" in a NOT NULL column). Another path
+  // (the website form) saving her must not leave it behind, or her next DM would create a second row.
+  db.prepare(
+    "UPDATE pending_clarifications SET monday_item_id = ? WHERE platform = ? AND sender_id = ? AND monday_item_id = ''",
+  ).run(input.mondayItemId, input.platform, input.senderId);
   db
     .prepare(
       `INSERT INTO known_senders (platform, sender_id, sender_username, monday_item_id, phone, updated_at)
