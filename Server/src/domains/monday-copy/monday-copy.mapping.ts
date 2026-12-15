@@ -161,6 +161,12 @@ export function leadStatus(groupTitle: string, contactStatus: string): LeadStatu
   return "new";
 }
 
+/**
+ * The sources leadSource gives. A lead with any other (Add lead, WhatsApp, a referral) got it in the CRM, and keeps it
+ * when a row joins her.
+ */
+export const BOARD_SOURCES: readonly LeadSource[] = ["facebook", "instagram", "landing-page"];
+
 /** Paid ads (ממומן) come from Facebook; a row with an Instagram message came from Instagram; the rest from the website. */
 export function leadSource(sourceLabel: string, instagramMessage: string): LeadSource {
   if (sourceLabel.trim() === "ממומן") return "facebook";

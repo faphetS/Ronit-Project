@@ -34,6 +34,7 @@ const CRM_COLUMNS = [
   { id: "ig", title: "הודעה אחרונה באינסטגרם" },
   { id: "contact", title: "נוצר קשר" },
   { id: "source", title: "מקור ליד" },
+  { id: "email", title: "מייל" },
 ];
 
 export function fakeAccount(): FakeBoard[] {

@@ -1,6 +1,7 @@
 import type { Queryable } from "../../config/pg.js";
 import { lockIntakeKeys, phoneLockKey } from "../leads-intake/lead-intake.repository.js";
 import {
+  BOARD_SOURCES,
   splitName,
   type BoardKind,
   type LeadRecord,
@@ -111,7 +112,11 @@ const UNCHANGED_SINCE_CRM = `(leads.status_changed_at IS NOT NULL
   AND leads.monday_group = EXCLUDED.monday_group
   AND leads.contact_status IS NOT DISTINCT FROM EXCLUDED.contact_status)`;
 
-/** Adds these leads, or updates them. Every other lead stays as it is. `now` is when the copy began reading. */
+/**
+ * Adds these leads, or updates them. Every other lead stays as it is. `now` is when the copy began reading. A lead keeps
+ * what the CRM knows and her row doesn't (R1 M1): her email and last message while her row has none, and a source the
+ * board never gives (BOARD_SOURCES), which the intake or Add lead gave her.
+ */
 export async function upsertLeads(tx: Queryable, leads: LeadRecord[], now: Date): Promise<void> {
   const rows = leads.map((lead) => ({
     monday_item_id: lead.mondayItemId,
@@ -150,14 +155,15 @@ export async function upsertLeads(tx: Queryable, leads: LeadRecord[], now: Date)
          monday_board_id = EXCLUDED.monday_board_id,
          monday_group = CASE WHEN ${CRM_CHANGE_IN_FLIGHT} THEN leads.monday_group ELSE EXCLUDED.monday_group END,
          name = EXCLUDED.name,
-         phone = EXCLUDED.phone, email = EXCLUDED.email, service = EXCLUDED.service,
+         phone = EXCLUDED.phone, email = COALESCE(EXCLUDED.email, leads.email), service = EXCLUDED.service,
          status = CASE WHEN ${CRM_CHANGE_IN_FLIGHT} OR ${UNCHANGED_SINCE_CRM} THEN leads.status ELSE EXCLUDED.status END,
          contact_status = CASE WHEN ${CRM_CHANGE_IN_FLIGHT} THEN leads.contact_status ELSE EXCLUDED.contact_status END,
-         source = EXCLUDED.source, calls = EXCLUDED.calls,
-         last_call_on = EXCLUDED.last_call_on, inquiry_on = EXCLUDED.inquiry_on, last_message = EXCLUDED.last_message,
+         source = CASE WHEN leads.source = ANY($3::text[]) THEN EXCLUDED.source ELSE leads.source END, calls = EXCLUDED.calls,
+         last_call_on = EXCLUDED.last_call_on, inquiry_on = EXCLUDED.inquiry_on,
+         last_message = COALESCE(EXCLUDED.last_message, leads.last_message),
          next_step = EXCLUDED.next_step, archived = EXCLUDED.archived, created_at = EXCLUDED.created_at,
          updated_at = EXCLUDED.updated_at, removed_at = NULL, copied_at = EXCLUDED.copied_at`,
-      [JSON.stringify(rows), now],
+      [JSON.stringify(rows), now, BOARD_SOURCES],
     );
   }
 }

@@ -275,6 +275,36 @@ describe("the office's status when a new row joins her lead", () => {
   });
 });
 
+describe("what her lead keeps when her row joins it", () => {
+  const fields = async (id: string) =>
+    (await db.query<{ email: string | null; last_message: string | null; source: string }>("SELECT email, last_message, source FROM leads WHERE id = $1", [id]))
+      .rows[0];
+
+  it("keeps the intake's email, last message and a source the board can't give, until her row has its own", async () => {
+    await copyFromMonday(deps(), "schedule");
+    const dana = await intake({ source: "whatsapp", name: "דנה טסט", phone: "0500000101", email: "test1@example.com", message: "אפשר פרטים על הטיסה?" });
+    const noa = await intake({ source: "facebook", name: "נועה טסט", phone: "0500000102", email: "test2@example.com" });
+    addRow("104", "דנה טסט", "0500000101", "2026-11-02T08:08:00Z");
+    addRow("105", "נועה טסט", "0500000102", "2026-11-02T08:09:00Z");
+    clock = new Date("2026-11-02T08:10:00Z");
+
+    await copyRecentLeads(deps());
+
+    // Her row has no email and no Instagram message; the board says "landing-page" for both.
+    expect(await fields(dana)).toEqual({ email: "test1@example.com", last_message: "הודעה 1: אפשר פרטים על הטיסה?", source: "whatsapp" });
+    // Facebook is a source the board gives: her row's wins.
+    expect(await fields(noa)).toEqual({ email: "test2@example.com", last_message: null, source: "landing-page" });
+
+    // Her row gets its own email and an Instagram message: they win.
+    const row = board(CRM).rows.find((candidate) => candidate.id === "104")!;
+    Object.assign(row.values, { email: "test3@example.com", ig: "היי" });
+    row.updated = "2026-11-02T09:00:00Z";
+    clock = new Date("2026-11-02T10:00:00Z");
+    await copyFromMonday(deps(), "schedule");
+    expect(await fields(dana)).toEqual({ email: "test3@example.com", last_message: "היי", source: "whatsapp" });
+  });
+});
+
 describe("the copy and the intake at the same moment", () => {
   it("make one lead when the intake saves her first", async () => {
     await copyFromMonday(deps(), "schedule");
