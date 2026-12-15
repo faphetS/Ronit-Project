@@ -458,13 +458,25 @@ describe("drainCommentQueue — paced send", () => {
     expect(db.deleteQueuedComment).toHaveBeenCalledWith(1);
   });
 
-  it("row creation fails with a NON-rate-limit error → manual recovery logged, NOT enqueued, still dequeued (F6)", async () => {
+  it("row creation fails with a NON-rate-limit error → deferred to monday_lead_queue too, DM not repeated, item done (F6)", async () => {
     vi.mocked(db.getQueuedComments).mockReturnValue([queued()]);
     vi.mocked(monday.createLeadRow).mockRejectedValue(new Error("monday down"));
     await drainCommentQueue();
+    expect(outbound.sendCommentPrivateReply).toHaveBeenCalledTimes(1);
     expect(dedup.markMessageProcessed).toHaveBeenCalledWith("ig_comment", "c-1");
-    expect(db.enqueueMondayLead).not.toHaveBeenCalled();
+    expect(db.markUmanCommentDm).toHaveBeenCalledWith("commenter-1");
+    expect(db.enqueueMondayLead).toHaveBeenCalledTimes(1);
+    expect(db.enqueueMondayLead).toHaveBeenCalledWith(
+      expect.objectContaining({
+        platform: "instagram",
+        senderId: "commenter-1",
+        service: "uman",
+        phone: null,
+        openClarification: false,
+      }),
+    );
     expect(dedup.upsertKnownSender).not.toHaveBeenCalled();
+    expect(db.bumpQueuedComment).not.toHaveBeenCalled();
     expect(db.deleteQueuedComment).toHaveBeenCalledWith(1);
   });
 
