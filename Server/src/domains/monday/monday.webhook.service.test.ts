@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } from "vitest";
 
 const mockGql = vi.hoisted(() => vi.fn());
 vi.mock("./monday.client.js", () => ({ gql: mockGql }));
@@ -8,14 +8,26 @@ const mockSetSetting = vi.hoisted(() => vi.fn());
 vi.mock("../../config/db.js", () => ({
   getSetting: mockGetSetting,
   setSetting: mockSetSetting,
+  deleteIgMessageMirror: vi.fn(),
 }));
+vi.mock("../../lib/dedup.js", () => ({ deleteKnownSenderByItemId: vi.fn() }));
+vi.mock("../../config/logger.js", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
+
+/** The CRM database the close flow finds: the test's PGlite, or none. */
+const crm = vi.hoisted(() => ({ db: null as unknown }));
+vi.mock("../../db/startup.js", () => ({ crmDatabase: vi.fn(async () => crm.db) }));
 
 import {
   getCurrentUmanBoardState,
   invalidateUmanStateCache,
   findLeadOnActiveServiceBoards,
+  moveClosedItem,
 } from "./monday.webhook.service.js";
 import { env } from "../../config/env.js";
+import { logger } from "../../config/logger.js";
+import type { Queryable } from "../../config/pg.js";
+import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.js";
+import { getLead } from "../dashboard/leads.service.js";
 
 function boardResponse(dates: string[] = []) {
   return {
@@ -115,5 +127,112 @@ describe("findLeadOnActiveServiceBoards (F11 — shared dedup policy)", () => {
     const result = await findLeadOnActiveServiceBoards("uman", ["0501234567"], null);
 
     expect(result).toBeNull();
+  });
+});
+
+describe("moveClosedItem: her CRM lead follows the row into the trip (spec 2026-12-15)", () => {
+  let db: TestDb;
+  /** What Monday was asked to do, in order; at the delete, the row her lead followed then. */
+  let steps: string[];
+
+  beforeAll(async () => {
+    db = await createTestDb();
+  }, TEST_DB_TIMEOUT_MS);
+  afterAll(async () => {
+    crm.db = null;
+    await db.close();
+  });
+  beforeEach(async () => {
+    await db.reset();
+    crm.db = db;
+    steps = [];
+    // A closed Uman row on the leads board, an active Uman board, and the two writes: the new row, then the delete.
+    mockGql.mockImplementation(async (query: string, variables: Record<string, unknown> = {}) => {
+      if (query.includes("create_item")) {
+        steps.push("create_item");
+        return { create_item: { id: "9001" } };
+      }
+      if (query.includes("delete_item")) {
+        const { rows } = await db.query<{ monday_item_id: string }>("SELECT monday_item_id FROM leads WHERE name = 'דנה טסט'");
+        steps.push(`delete_item ${String(variables.itemId)}, her lead on ${rows[0]?.monday_item_id}`);
+        return { delete_item: { id: String(variables.itemId) } };
+      }
+      if (query.includes("items_page")) return boardResponse();
+      if (query.includes("columns { id title }")) return { boards: [{ columns: [{ id: "phone", title: "מספר טלפון" }] }] };
+      if (query.includes("items(ids:")) {
+        return {
+          items: [
+            {
+              id: "7001",
+              name: "דנה טסט",
+              column_values: [
+                { id: "dropdown_mm2p1nvf", value: JSON.stringify({ ids: [1] }) },
+                { id: "phone", value: JSON.stringify({ phone: "0500000101" }) },
+              ],
+            },
+          ],
+        };
+      }
+      throw new Error(`unexpected query: ${query}`);
+    });
+  });
+
+  /** Her lead on row 7001 of the leads board, with a note written in the CRM and a note copied from the row. */
+  async function seedLead(): Promise<string> {
+    const { rows } = await db.query<{ id: string }>(
+      `INSERT INTO leads (monday_item_id, monday_board_id, monday_group, name, phone, status, source, created_at, updated_at)
+       VALUES ('7001', $1, 'לידים חדשים', 'דנה טסט', '972500000101', 'talking', 'landing-page', '2026-12-01T08:00:00Z', '2026-12-01T08:00:00Z')
+       RETURNING id`,
+      [env.MONDAY_BOARD_CRM_ID],
+    );
+    await db.query("INSERT INTO lead_notes (lead_id, at, text, category) VALUES ($1, '2026-12-03T08:00:00Z', 'נרשמה לטיסה', 'note')", [rows[0].id]);
+    await db.query(
+      "INSERT INTO monday_notes (id, monday_item_id, board_id, at, author, body) VALUES ('n1', '7001', $1, '2026-12-02T08:00:00Z', 'Ronit', 'שלחתי לה את המסלול')",
+      [env.MONDAY_BOARD_CRM_ID],
+    );
+    return rows[0].id;
+  }
+
+  it("keeps her lead in the CRM, registered, on the trip's new row, with her notes, and moves the row as before", async () => {
+    const id = await seedLead();
+
+    const result = await moveClosedItem(7001);
+
+    expect(result).toEqual({ moved: true, sourceItemId: 7001, targetItemId: "9001", targetBoardId: env.MONDAY_BOARD_UMAN_ID });
+    // Her lead moved right after the new row was made, before the old one was deleted.
+    expect(steps).toEqual(["create_item", "delete_item 7001, her lead on 9001"]);
+    const { rows } = await db.query("SELECT monday_item_id, monday_board_id, earlier_monday_item_ids, status, removed_at FROM leads WHERE id = $1", [id]);
+    expect(rows).toEqual([
+      { monday_item_id: "9001", monday_board_id: env.MONDAY_BOARD_UMAN_ID, earlier_monday_item_ids: ["7001"], status: "registered", removed_at: null },
+    ]);
+    const lead = await getLead(db, id);
+    expect(lead.status).toBe("registered");
+    expect(lead.history.map((event) => [event.source, event.text])).toEqual([
+      ["crm", "נרשמה לטיסה"],
+      ["monday", "שלחתי לה את המסלול"],
+    ]);
+  });
+
+  it("moves the row when the CRM fails, and logs it", async () => {
+    await seedLead();
+    const failing: Queryable = {
+      query: async () => {
+        throw new Error("connection refused");
+      },
+      exec: async () => undefined,
+    };
+    crm.db = failing;
+
+    expect(await moveClosedItem(7001)).toMatchObject({ moved: true, targetItemId: "9001" });
+
+    expect(steps).toEqual(["create_item", "delete_item 7001, her lead on 7001"]);
+    expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({ sourceItemId: 7001, targetItemId: "9001" }), expect.stringContaining("CRM"));
+  });
+
+  it("moves the row when the CRM is off", async () => {
+    crm.db = null;
+    expect(await moveClosedItem(7001)).toMatchObject({ moved: true, targetItemId: "9001" });
+    expect(steps[0]).toBe("create_item");
+    expect(steps[1]).toMatch(/^delete_item 7001/);
   });
 });
