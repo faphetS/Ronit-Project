@@ -22,7 +22,7 @@ import { fetchIgProfile, type IgProfile } from "./meta.profile.service.js";
 type DmInput = { messageText: string; senderId?: string; senderUsername?: string; messageId?: string };
 
 type Plan =
-  | { kind: "tracked"; phone: string | null }
+  | { kind: "tracked"; phone: string | null; stored: string | null }
   | { kind: "new"; service: IntakeService | null; phone: string | null; profile: Promise<IgProfile | null> | null };
 
 /** Messages the CRM has, so one main handles again after a failure is written once. */
@@ -60,7 +60,7 @@ function numberForHerLead(classification: Classification, messageText: string, s
 function plan(input: DmInput, classification: Classification, tripHint: Trip | undefined): Plan | null {
   const { senderId } = input;
   const tracked = senderId ? trackedPhone(senderId) : null;
-  if (tracked) return { kind: "tracked", phone: numberForHerLead(classification, input.messageText, tracked.phone) };
+  if (tracked) return { kind: "tracked", phone: numberForHerLead(classification, input.messageText, tracked.phone), stored: tracked.phone };
 
   const phone = classification.extractedPhone;
   const profile = () => (senderId ? fetchIgProfile(senderId).catch(() => null) : null);
@@ -88,7 +88,9 @@ async function write(input: DmInput, classification: Classification, planned: Pl
     await receiveLead({
       source: "instagram",
       instagram: { id: senderId!, username: input.senderUsername ?? null },
-      phone: planned.phone,
+      // The number main keeps for her when this message has none (or one that may be someone else's): the copy of her
+      // Monday row has it but no Instagram id, so the intake finds her by it.
+      phone: planned.phone ?? planned.stored,
       service: classification.interested ? classification.service : null,
       message: input.messageText,
       note,

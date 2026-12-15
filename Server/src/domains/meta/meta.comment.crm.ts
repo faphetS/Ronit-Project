@@ -32,6 +32,8 @@ export function copyUmanCommentToCrm(input: Comment): void {
       await receiveLead({
         source: "instagram",
         name: commenterUsername ?? null,
+        // The number main keeps for her: the copy of her Monday row has it but no Instagram id.
+        phone,
         instagram: { id: commenterId, username: commenterUsername ?? null },
         service: "uman",
         message: commentText,

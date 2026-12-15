@@ -265,6 +265,23 @@ describe("an Instagram DM also goes into the CRM", () => {
     }));
   });
 
+  it("a message without a number from a lead main knows by her number: the CRM gets that number", async () => {
+    liveRow("item-7", PHONE);
+
+    await say("מתי הטיסה?", uman);
+
+    expect(receiveLead).toHaveBeenCalledWith(expect.objectContaining({ instagram: { id: S, username: null }, phone: PHONE, inquiry: false }));
+  });
+
+  it("a longer message with another number: the CRM gets the number main keeps, not that one", async () => {
+    liveRow("item-7", PHONE);
+
+    // More than a number (main's isLittleMoreThanPhone): main leaves the new number out, as someone else's.
+    await say("שלום, רציתי לשאול לגבי הטיסה הקרובה לאומן, אפשר לחזור לאחותי במספר 0500000199 בבקשה, תודה רבה", cls({ service: "uman", extractedPhone: "0500000199" }));
+
+    expect(receiveLead).toHaveBeenCalledWith(expect.objectContaining({ phone: PHONE }));
+  });
+
   it("a CRM failure doesn't touch Monday's write", async () => {
     vi.mocked(receiveLead).mockRejectedValue(new Error("CRM bug"));
 

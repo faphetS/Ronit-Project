@@ -128,6 +128,7 @@ describe("an אומן comment's lead also goes into the CRM", () => {
     expect(receiveLead).toHaveBeenCalledWith({
       source: "instagram",
       name: "tester",
+      phone: null,
       instagram: { id: "commenter-1", username: "tester" },
       service: "uman",
       message: "אומן",
@@ -156,6 +157,16 @@ describe("an אומן comment's lead also goes into the CRM", () => {
     expect(monday.updateItemService).toHaveBeenCalledWith("item-9", "uman");
     expect(receiveLead).toHaveBeenCalledTimes(1);
     expect(receiveLead).toHaveBeenCalledWith(expect.objectContaining({ instagram: { id: "commenter-1", username: "tester" }, inquiry: true }));
+  });
+
+  it("someone main knows by her number: the CRM gets that number too, so her copied lead is found", async () => {
+    knownLead("0500000101");
+
+    await drain();
+
+    expect(receiveLead).toHaveBeenCalledWith(
+      expect.objectContaining({ phone: "0500000101", instagram: { id: "commenter-1", username: "tester" }, inquiry: true }),
+    );
   });
 
   it("someone already booked on an upcoming trip (by the number the server kept) gets no CRM lead", async () => {
