@@ -7,6 +7,11 @@ import { startPassportCrons } from "../domains/passports/passports.cron.js";
 import { migrate } from "./migrate.js";
 
 let ready: Promise<Db | null> | null = null;
+/** When the CRM last couldn't be reached or a migration failed; null otherwise. */
+let failedAt: number | null = null;
+
+/** After a failure, the first call this long after it tries the CRM again, so a CRM that's down at boot isn't off until a restart. */
+export const CRM_RETRY_AFTER_MS = 60_000;
 
 /**
  * The one-time carry-over (lead-intake.carry-over.ts): Instagram ids onto CRM leads, and the held Instagram leads into
@@ -25,9 +30,14 @@ async function carryOverOnce(db: Db): Promise<void> {
  * The CRM database once its migrations are applied and the carry-over has run, or null when DATABASE_URL is not set,
  * the database is down or a migration failed. Never rejects. Both run once per process; anything that needs the CRM
  * tables (the crons, sign-in, the lead intake) waits on the same promise, so no lead is read or written before the
- * carry-over is done.
+ * carry-over is done. When the database was down or a migration failed, the first call a minute later tries again
+ * (without DATABASE_URL it stays off).
  */
 export function crmDatabase(): Promise<Db | null> {
+  if (failedAt !== null && Date.now() - failedAt >= CRM_RETRY_AFTER_MS) {
+    failedAt = null;
+    ready = null;
+  }
   ready ??= (async () => {
     const db = getCrmDb();
     if (!db) {
@@ -38,7 +48,11 @@ export function crmDatabase(): Promise<Db | null> {
       const applied = await migrate(db);
       logger.info({ applied }, "CRM database ready");
     } catch (err) {
-      logger.error({ err }, "CRM database unavailable or a migration failed — passports, greetings and sign-in stay off");
+      logger.error(
+        { err },
+        "CRM database unavailable or a migration failed — tried again in a minute; the passport, greeting and copy crons wait for a restart",
+      );
+      failedAt = Date.now();
       return null;
     }
     await carryOverOnce(db);
@@ -52,6 +66,7 @@ export function crmDatabase(): Promise<Db | null> {
  * PGlite. Call it before anything asks crmDatabase() for the database. The carry-over runs here too.
  */
 export function useCrmDatabase(db: Db): void {
+  failedAt = null;
   ready = migrate(db).then(
     async () => {
       await carryOverOnce(db);
