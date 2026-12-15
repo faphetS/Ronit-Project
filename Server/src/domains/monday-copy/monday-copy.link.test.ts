@@ -157,6 +157,22 @@ describe("a new row of the leads board joins her lead", () => {
     expect(await historyOf(old.id)).toEqual(["נסעה בטו באב"]);
   });
 
+  it("says on each of her notes the board it was written on: her old row's and her new row's", async () => {
+    board(ARCHIVE).notes.push({ id: "n9", item_id: "91", created_at: "2026-07-01T10:00:00Z", text_body: "נסעה בטו באב", creator: { name: "Ronit" } });
+    await copyFromMonday(deps(), "schedule");
+    const [old] = await withPhone("972529998877");
+    addRow("104", "רחל לוי", "0529998877", "2026-11-02T08:09:00Z");
+    board(CRM).notes.unshift({ id: "n10", item_id: "104", created_at: "2026-11-02T08:30:00Z", text_body: "רוצה לחזור לאומן", creator: { name: "Ronit" } });
+    clock = new Date("2026-11-02T10:00:00Z");
+
+    expect((await copyFromMonday(deps(), "schedule")).status).toBe("completed");
+
+    expect((await getLead(db, old.id)).history.map((event) => [event.text, event.mondayBoard])).toEqual([
+      ["רוצה לחזור לאומן", "רונית  - CRM"],
+      ["נסעה בטו באב", "רונית -CRM ישן"],
+    ]);
+  });
+
   it("prefers a lead with no row, then one whose row is gone, then one on the old board, then one in a trip; in each, the intake's choice", async () => {
     await copyFromMonday(deps(), "schedule");
     const [oldBoard] = await withPhone("972529998877");
@@ -553,6 +569,18 @@ describe("a row that leaves the leads board", () => {
     expect((await getLead(db, yael.id)).status).toBe("registered");
     expect(await historyOf(yael.id)).toEqual(["שלחתי לה את המסלול", "אין מענה, לחזור מחר"]);
     expect((await db.query("SELECT removed_at IS NOT NULL AS hidden FROM groups WHERE monday_key = $1", [`board:${FLIGHT}`])).rows).toEqual([{ hidden: true }]);
+  });
+
+  it("still says the leads board on her old row's notes once her lead follows her trip's row", async () => {
+    await copyFromMonday(deps(), "schedule");
+    const [yael] = await withPhone("972542212219");
+
+    await followClosedRow(db, "101", "9001", FLIGHT);
+
+    expect((await getLead(db, yael.id)).history.map((event) => [event.text, event.mondayBoard])).toEqual([
+      ["שלחתי לה את המסלול", "רונית  - CRM"],
+      ["אין מענה, לחזור מחר", "רונית  - CRM"],
+    ]);
   });
 
   it("brings her lead back, registered in her trip, when a full copy hid it between Monday's delete and the close flow's CRM write", async () => {
