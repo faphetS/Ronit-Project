@@ -85,10 +85,14 @@ export async function saveBoard(tx: Queryable, update: BoardUpdate, now: Date): 
   );
 }
 
-/** A board gone from the account: its leads and trips are hidden. */
+/**
+ * A board gone from the account (archived, deleted, or past the first 200 boards): its trips are hidden, and its
+ * leads stop following it but stay, as when their row goes (R1 M3). A past flight archived on Monday keeps its
+ * customers' leads, registered, with their notes. If the board returns, the copy gives them their board again.
+ */
 export async function removeBoard(tx: Queryable, boardId: string, now: Date): Promise<void> {
   await tx.query("UPDATE monday_boards SET removed_at = $2 WHERE id = $1 AND removed_at IS NULL", [boardId, now]);
-  await tx.query("UPDATE leads SET removed_at = $2 WHERE monday_board_id = $1 AND removed_at IS NULL", [boardId, now]);
+  await tx.query("UPDATE leads SET monday_board_id = NULL WHERE monday_board_id = $1 AND removed_at IS NULL", [boardId]);
   await removeTripsExcept(tx, boardId, [], now);
 }
 

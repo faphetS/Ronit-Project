@@ -460,6 +460,24 @@ describe("a row that leaves the leads board", () => {
     expect(await historyOf(yael.id)).toEqual(["שלחתי לה את המסלול", "אין מענה, לחזור מחר"]);
   });
 
+  it("keeps her lead, registered, when her trip's board is archived on Monday: no board, her notes, and the trip hidden", async () => {
+    await copyFromMonday(deps(), "schedule");
+    const [yael] = await withPhone("972542212219");
+    await followClosedRow(db, "101", "9001", FLIGHT);
+    board(CRM).rows = board(CRM).rows.filter((row) => row.id !== "101");
+    monday.boards = monday.boards.filter((candidate) => candidate.id !== FLIGHT);
+    clock = new Date("2026-11-02T10:00:00Z");
+
+    expect((await copyFromMonday(deps(), "schedule")).status).toBe("completed");
+
+    expect(await withPhone("972542212219")).toEqual([
+      { ...yael, monday_item_id: "9001", monday_board_id: null, earlier_monday_item_ids: ["101"], status: "registered" },
+    ]);
+    expect((await getLead(db, yael.id)).status).toBe("registered");
+    expect(await historyOf(yael.id)).toEqual(["שלחתי לה את המסלול", "אין מענה, לחזור מחר"]);
+    expect((await db.query("SELECT removed_at IS NOT NULL AS hidden FROM groups WHERE monday_key = $1", [`board:${FLIGHT}`])).rows).toEqual([{ hidden: true }]);
+  });
+
   it("moves no lead when no lead follows the closed row", async () => {
     await copyFromMonday(deps(), "schedule");
     expect(await followClosedRow(db, "555", "9001", FLIGHT)).toBeNull();
