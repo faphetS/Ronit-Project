@@ -18,6 +18,37 @@ vi.mock("../../lib/conversation.js", () => ({
   clearPendingClarification: vi.fn(),
   deletePendingByItemId: vi.fn(),
   advanceToTripStage: vi.fn(),
+  setPendingItemId: vi.fn(),
+}));
+
+// An in-memory held-lead store, so what a test saves is what the next message finds.
+const heldStore = new Map<string, HeldLead>();
+vi.mock("../../lib/held-leads.js", () => ({
+  findHeldLead: vi.fn((_platform: string, senderId: string) => heldStore.get(senderId) ?? null),
+  holdLead: vi.fn((input: {
+    senderId: string;
+    senderUsername?: string | null;
+    displayName: string;
+    service: "uman" | "challah" | null;
+    messages: string[];
+    firstContactAt?: string;
+  }) => {
+    const before = heldStore.get(input.senderId);
+    const held: HeldLead = {
+      sender_id: input.senderId,
+      sender_username: before?.sender_username ?? input.senderUsername ?? null,
+      display_name: before?.display_name ?? input.displayName,
+      service: before?.service ?? input.service,
+      messages: [...(before?.messages ?? []), ...input.messages].slice(-3),
+      first_contact_at: before?.first_contact_at ?? input.firstContactAt ?? "2026-12-14 22:30:00",
+    };
+    heldStore.set(input.senderId, held);
+    return held;
+  }),
+  deleteHeldLead: vi.fn((_platform: string, senderId: string) => {
+    heldStore.delete(senderId);
+  }),
+  inquiryDateOf: vi.fn((firstContactAt: string) => (firstContactAt.startsWith("2026-12-14 22") ? "2026-12-15" : firstContactAt.slice(0, 10))),
 }));
 
 // Only the LLM call is stubbed; extractPhoneFallback stays real (the trip-trigger
@@ -40,10 +71,6 @@ vi.mock("../monday/monday.service.js", () => ({
   updateLastIgMessage: vi.fn().mockResolvedValue(undefined),
   getItemBoardAndGroup: vi.fn(),
   moveItemToGroup: vi.fn().mockResolvedValue(undefined),
-  // Real two-branch logic so phone-routing assertions work without stubbing every case.
-  leadGroupForPhone: vi.fn((phone: string | null | undefined) =>
-    phone ? "new_group29179" : "group_mm469wrf",
-  ),
   mapItemServiceToKey: vi.fn((label: string | null | undefined) =>
     !label ? null : label.includes("אומן") ? "uman" : label.includes("חלה") ? "challah" : null,
   ),
@@ -62,6 +89,9 @@ vi.mock("../../config/db.js", () => ({
   releaseTripReply: vi.fn(),
   claimUmanPhoneAsk: vi.fn().mockReturnValue(true),
   releaseUmanPhoneAsk: vi.fn(),
+  markPhoneGivenByDm: vi.fn(),
+  wasPhoneGivenByDmRecently: vi.fn().mockReturnValue(false),
+  wasUmanTextEverSent: vi.fn().mockReturnValue(false),
   getOwedCommentTrips: vi.fn().mockReturnValue([]),
   consumeOwedCommentFlyer: vi.fn().mockReturnValue(false),
 }));
@@ -91,6 +121,7 @@ import { logger } from "../../config/logger.js";
 import * as dedup from "../../lib/dedup.js";
 import * as conversation from "../../lib/conversation.js";
 import type { PendingClarification } from "../../lib/conversation.js";
+import type { HeldLead } from "../../lib/held-leads.js";
 import * as classify from "../../lib/classify.js";
 import * as tripAnswer from "../../lib/trip-answer.js";
 import type { TripVerdict } from "../../lib/trip-answer.js";
@@ -106,7 +137,9 @@ import { MondayRateLimitError } from "../monday/monday.client.js";
 const SENDER_ID = "ig_sender_001";
 const ITEM_ID = "crm-item-456";
 const NEW_LEADS_GROUP = env.MONDAY_GROUP_NEW_LEADS_ID;
-const NO_PHONE_GROUP = env.MONDAY_GROUP_NO_PHONE_ID;
+// Where the ~950 older rows without a phone still sit. The bot no longer sends anyone there, but it
+// must leave a row that is already in some other group where it is.
+const OLD_ROWS_GROUP = "group_mm469wrf";
 const CRM_BOARD = env.MONDAY_BOARD_CRM_ID;
 
 // pending_clarifications.updated_at is SQLite datetime('now'): UTC, "YYYY-MM-DD HH:MM:SS".
@@ -157,6 +190,9 @@ const phoneAsksClaimed = new Set<string>();
 
 beforeEach(() => {
   vi.clearAllMocks();
+  heldStore.clear();
+  vi.mocked(db.wasPhoneGivenByDmRecently).mockReturnValue(false);
+  vi.mocked(db.wasUmanTextEverSent).mockReturnValue(false);
   env.IG_TRIP_REPLIES_ENABLED = true;
   env.IG_UMAN_PHONE_ASK_ENABLED = true;
   tripRepliesSent.clear();
@@ -442,15 +478,13 @@ describe("handleIncomingMessage — new lead names uman AND a trip (skips both q
       messageId: "entryA-trip-2",
     });
 
-    expect(mondayService.createLeadRow).toHaveBeenCalledWith(
-      expect.objectContaining({ service: "uman" }),
-    );
+    expectHeld("uman");
     expect(outbound.sendTripReply).toHaveBeenCalledWith(SENDER_ID, {
       trip: "kislev",
       hasPhone: false,
     });
     expect(conversation.upsertPendingClarification).not.toHaveBeenCalled();
-    expect(result.itemId).toBe("new-item-123");
+    expect(result.itemId).toBeNull();
   });
 
   // @shelidanan, 21 Oct: autocorrect wrote "רומן" for "אומן" and the classifier called it
@@ -467,9 +501,7 @@ describe("handleIncomingMessage — new lead names uman AND a trip (skips both q
       messageId: "entryA-trip-typo",
     });
 
-    expect(mondayService.createLeadRow).toHaveBeenCalledWith(
-      expect.objectContaining({ service: "uman" }),
-    );
+    expectHeld("uman");
     expect(outbound.sendTripReply).toHaveBeenCalledWith(SENDER_ID, {
       trip: "hanukkah",
       hasPhone: false,
@@ -489,15 +521,13 @@ describe("handleIncomingMessage — new vague lead (Entry B step 1)", () => {
       messageId: "vague1",
     });
 
-    expect(mondayService.createLeadRow).toHaveBeenCalledWith(
-      expect.objectContaining({ service: null }),
-    );
+    expectHeld(null);
     expect(conversation.upsertPendingClarification).toHaveBeenCalledWith(
-      expect.objectContaining({ senderId: SENDER_ID, mondayItemId: "new-item-123" }),
+      expect.objectContaining({ senderId: SENDER_ID, mondayItemId: "" }),
     );
     expect(outbound.sendServiceQuestion).toHaveBeenCalledWith(SENDER_ID);
     expect(outbound.sendReplyDM).not.toHaveBeenCalled();
-    expect(result.itemId).toBe("new-item-123");
+    expect(result.itemId).toBeNull();
   });
 });
 
@@ -506,6 +536,12 @@ describe("handleIncomingMessage — new vague lead (Entry B step 1)", () => {
 // trip's NAME (or a commented trip word) means uman by itself; a date or a month waits for the
 // "challah or uman?" question and is remembered for her answer.
 // ---------------------------------------------------------------------------
+
+// A lead without a phone is not in Monday: she is held, with her service, until she sends a number.
+function expectHeld(service: "uman" | "challah" | null): void {
+  expect(mondayService.createLeadRow).not.toHaveBeenCalled();
+  expect(heldStore.get(SENDER_ID)).toMatchObject({ service });
+}
 
 function lastPendingUpsert(): Parameters<typeof conversation.upsertPendingClarification>[0] {
   const call = vi.mocked(conversation.upsertPendingClarification).mock.calls.at(-1);
@@ -526,19 +562,19 @@ describe("handleIncomingMessage — new sender asks about a DATE only (no servic
 
     const result = await handleIncomingMessage({ messageText, senderId: SENDER_ID, messageId: "date-1" });
 
-    expect(mondayService.createLeadRow).toHaveBeenCalledWith(expect.objectContaining({ service: null }));
+    expectHeld(null);
     expect(outbound.sendServiceQuestion).toHaveBeenCalledWith(SENDER_ID);
     expect(conversation.upsertPendingClarification).toHaveBeenCalledTimes(1);
     expect(lastPendingUpsert()).toMatchObject({
       senderId: SENDER_ID,
-      mondayItemId: "new-item-123",
+      mondayItemId: "",
       trip: "hanukkah",
     });
     expect(lastPendingUpsert().stage ?? "service").toBe("service");
     expect(outbound.sendTripReply).not.toHaveBeenCalled();
     expect(outbound.sendTripAsk).not.toHaveBeenCalled();
     expect(outbound.sendReplyDM).not.toHaveBeenCalled();
-    expect(result.itemId).toBe("new-item-123");
+    expect(result.itemId).toBeNull();
   });
 
   it('"היי אשמח לדעת אם פנויה ב30/11" (a day outside both trips) → the service question, nothing remembered', async () => {
@@ -547,7 +583,7 @@ describe("handleIncomingMessage — new sender asks about a DATE only (no servic
 
     await handleIncomingMessage({ messageText, senderId: SENDER_ID, messageId: "date-2" });
 
-    expect(mondayService.createLeadRow).toHaveBeenCalledWith(expect.objectContaining({ service: null }));
+    expectHeld(null);
     expect(outbound.sendServiceQuestion).toHaveBeenCalledWith(SENDER_ID);
     expect(lastPendingUpsert().trip ?? null).toBeNull();
     expect(outbound.sendTripReply).not.toHaveBeenCalled();
@@ -561,7 +597,7 @@ describe("handleIncomingMessage — new sender asks about a DATE only (no servic
 
     await handleIncomingMessage({ messageText, senderId: SENDER_ID, messageId: "date-3" });
 
-    expect(mondayService.createLeadRow).toHaveBeenCalledWith(expect.objectContaining({ service: null }));
+    expectHeld(null);
     expect(outbound.sendServiceQuestion).toHaveBeenCalledWith(SENDER_ID);
     expect(lastPendingUpsert()).toMatchObject({ senderId: SENDER_ID, trip: "kislev" });
     expect(outbound.sendTripReply).not.toHaveBeenCalled();
@@ -578,7 +614,7 @@ describe("handleIncomingMessage — new sender asks about a DATE only (no servic
 
     await handleIncomingMessage({ messageText, senderId: SENDER_ID, messageId: `date-each-${trip}` });
 
-    expect(mondayService.createLeadRow).toHaveBeenCalledWith(expect.objectContaining({ service: null }));
+    expectHeld(null);
     expect(outbound.sendServiceQuestion).toHaveBeenCalledWith(SENDER_ID);
     expect(lastPendingUpsert()).toMatchObject({ trip });
     expect(outbound.sendTripReply).not.toHaveBeenCalled();
@@ -609,13 +645,13 @@ describe("handleIncomingMessage — new sender asks about a DATE only (no servic
 
     const result = await handleIncomingMessage({ messageText, senderId: SENDER_ID, messageId: "date-birthday" });
 
-    expect(mondayService.createLeadRow).toHaveBeenCalledWith(expect.objectContaining({ service: null }));
+    expectHeld(null);
     expect(outbound.sendServiceQuestion).toHaveBeenCalledWith(SENDER_ID);
     expect(outbound.sendTripReply).not.toHaveBeenCalled();
     expect(outbound.sendTripAsk).not.toHaveBeenCalled();
     expect(outbound.sendReplyDM).not.toHaveBeenCalled();
     expect(lastPendingUpsert().stage ?? "service").toBe("service");
-    expect(result.itemId).toBe("new-item-123");
+    expect(result.itemId).toBeNull();
   });
 
   it("uman named explicitly + a date → the trip reply goes out directly, no question, no pending (unchanged)", async () => {
@@ -627,7 +663,7 @@ describe("handleIncomingMessage — new sender asks about a DATE only (no servic
 
     await handleIncomingMessage({ messageText: "אומן 11-15/11", senderId: SENDER_ID, messageId: "date-uman" });
 
-    expect(mondayService.createLeadRow).toHaveBeenCalledWith(expect.objectContaining({ service: "uman" }));
+    expectHeld("uman");
     expect(outbound.sendTripReply).toHaveBeenCalledWith(SENDER_ID, { trip: "kislev", hasPhone: false });
     expect(outbound.sendTripAsk).not.toHaveBeenCalled();
     expect(outbound.sendServiceQuestion).not.toHaveBeenCalled();
@@ -647,7 +683,7 @@ describe("handleIncomingMessage — new sender asks about a DATE only (no servic
       messageId: "date-challah",
     });
 
-    expect(mondayService.createLeadRow).toHaveBeenCalledWith(expect.objectContaining({ service: "challah" }));
+    expectHeld("challah");
     expect(outbound.sendReplyDM).toHaveBeenCalledWith(SENDER_ID, {
       service: "challah",
       hasPhone: false,
@@ -687,10 +723,8 @@ describe("handleIncomingMessage — knife-DM recipient suppression", () => {
     });
 
     expect(outbound.sendServiceQuestion).toHaveBeenCalledWith(SENDER_ID);
-    expect(mondayService.createLeadRow).toHaveBeenCalledWith(
-      expect.objectContaining({ service: null }),
-    );
-    expect(result.itemId).toBe("new-item-123");
+    expectHeld(null);
+    expect(result.itemId).toBeNull();
   });
 
   it("explicit uman message WITH the mark → still processed normally (not suppressed)", async () => {
@@ -879,7 +913,7 @@ function givenServiceStage(overrides: Partial<PendingClarification> = {}): void 
   });
   vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
     boardId: CRM_BOARD,
-    groupId: NO_PHONE_GROUP,
+    groupId: OLD_ROWS_GROUP,
     service: null,
   });
 }
@@ -1131,7 +1165,7 @@ describe("handleIncomingMessage — trip stage, she names a trip", () => {
     });
     vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
       boardId: CRM_BOARD,
-      groupId: NO_PHONE_GROUP,
+      groupId: OLD_ROWS_GROUP,
       service: "טיסה לאומן",
     });
     vi.mocked(classify.classifyLead).mockResolvedValue({
@@ -1195,7 +1229,7 @@ describe("handleIncomingMessage — trip stage, unclear answer (no trip named)",
     });
     vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
       boardId: CRM_BOARD,
-      groupId: NO_PHONE_GROUP,
+      groupId: OLD_ROWS_GROUP,
       service: "טיסה לאומן",
     });
     vi.mocked(classify.classifyLead).mockResolvedValue(vagueClassification);
@@ -1223,7 +1257,7 @@ describe("handleIncomingMessage — trip stage, unclear answer (no trip named)",
     });
     vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
       boardId: CRM_BOARD,
-      groupId: NO_PHONE_GROUP,
+      groupId: OLD_ROWS_GROUP,
       service: "טיסה לאומן",
     });
     vi.mocked(classify.classifyLead).mockResolvedValue(vagueClassification);
@@ -1252,7 +1286,7 @@ describe("handleIncomingMessage — trip stage, unclear answer (no trip named)",
     });
     vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
       boardId: CRM_BOARD,
-      groupId: NO_PHONE_GROUP,
+      groupId: OLD_ROWS_GROUP,
       service: "טיסה לאומן",
     });
     vi.mocked(classify.classifyLead).mockResolvedValue(notInterestedClassification);
@@ -1298,7 +1332,7 @@ function givenTripStage(overrides: Partial<PendingClarification> = {}): void {
   });
   vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
     boardId: CRM_BOARD,
-    groupId: NO_PHONE_GROUP,
+    groupId: OLD_ROWS_GROUP,
     service: "טיסה לאומן",
   });
 }
@@ -1619,7 +1653,7 @@ describe("handleIncomingMessage — trip stage, answers the keywords cannot sett
         });
         vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
           boardId: CRM_BOARD,
-          groupId: NO_PHONE_GROUP,
+          groupId: OLD_ROWS_GROUP,
           service: null,
         });
         vi.mocked(classify.classifyLead).mockResolvedValue(restatedUman);
@@ -1861,7 +1895,7 @@ describe("handleIncomingMessage — trip stage, answers the keywords cannot sett
       });
       vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
         boardId: CRM_BOARD,
-        groupId: NO_PHONE_GROUP,
+        groupId: OLD_ROWS_GROUP,
         service: null,
       });
       vi.mocked(classify.classifyLead).mockResolvedValue({ ...interestedClassification, extractedPhone: null });
@@ -2228,8 +2262,8 @@ describe("handleIncomingMessage — pending takes precedence over known-sender b
 // No-phone group routing
 // ---------------------------------------------------------------------------
 
-describe("handleIncomingMessage — new interested lead with NO phone → no-phone group", () => {
-  it("calls createLeadRow with phone: null; createLeadRow receives null so group is no-phone", async () => {
+describe("handleIncomingMessage — new interested lead with NO phone → held, not saved", () => {
+  it("makes no Monday call at all: she is remembered locally until she sends a number", async () => {
     vi.mocked(classify.classifyLead).mockResolvedValue({
       interested: true,
       service: "uman" as const,
@@ -2245,9 +2279,11 @@ describe("handleIncomingMessage — new interested lead with NO phone → no-pho
       messageId: "nophone1",
     });
 
-    expect(mondayService.createLeadRow).toHaveBeenCalledWith(
-      expect.objectContaining({ phone: null }),
-    );
+    expectHeld("uman");
+    expect(heldStore.get(SENDER_ID)?.messages).toEqual(["אני רוצה לטוס לאומן"]);
+    expect(mondayService.getItemBoardAndGroup).not.toHaveBeenCalled();
+    expect(mondayWebhookService.findLeadOnActiveServiceBoards).not.toHaveBeenCalled();
+    expect(db.enqueueMondayLead).not.toHaveBeenCalled();
   });
 });
 
@@ -2259,7 +2295,7 @@ describe("handleIncomingMessage — known no-phone sender sends phone → moves 
     });
     vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
       boardId: CRM_BOARD,
-      groupId: NO_PHONE_GROUP,
+      groupId: OLD_ROWS_GROUP,
       service: null,
     });
     vi.mocked(classify.classifyLead).mockResolvedValue({
@@ -2290,7 +2326,7 @@ describe("handleIncomingMessage — known no-phone lead sends phone in a NOT-int
     });
     vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
       boardId: CRM_BOARD,
-      groupId: NO_PHONE_GROUP,
+      groupId: OLD_ROWS_GROUP,
       service: null,
     });
     vi.mocked(classify.classifyLead).mockResolvedValue({
@@ -2350,7 +2386,7 @@ describe("handleIncomingMessage — pending lead names service, still no phone �
     });
     vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
       boardId: CRM_BOARD,
-      groupId: NO_PHONE_GROUP,
+      groupId: OLD_ROWS_GROUP,
       service: null,
     });
     vi.mocked(classify.classifyLead).mockResolvedValue({
@@ -2395,7 +2431,7 @@ describe("handleIncomingMessage — WhatsApp uman welcome trigger", () => {
     vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: ITEM_ID, phone: null });
     vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
       boardId: CRM_BOARD,
-      groupId: NO_PHONE_GROUP,
+      groupId: OLD_ROWS_GROUP,
       service: "טיסות לאומן", // stored uman (lead was classified interested earlier)
     });
     vi.mocked(classify.classifyLead).mockResolvedValue({
@@ -2441,9 +2477,11 @@ describe("handleIncomingMessage — unmarkMessageProcessed on failure", () => {
   // A NEW sender's createLeadRow error no longer fails the message (it is queued, see the
   // "plain Monday error on a new lead" suite), so the rethrow is exercised through the
   // known-sender branch, whose Monday errors still propagate.
+  // Her message carries no phone: a plain Monday error with a phone is queued instead (see below).
   function knownSenderWhoseMondayRowReadFails(): void {
     vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: ITEM_ID, phone: null });
     vi.mocked(mondayService.getItemBoardAndGroup).mockRejectedValue(new Error("Monday down"));
+    vi.mocked(classify.classifyLead).mockResolvedValue({ ...interestedClassification, extractedPhone: null });
   }
 
   it("calls unmarkMessageProcessed when a Monday side-effect throws, and re-throws", async () => {
@@ -2516,7 +2554,7 @@ describe("handleIncomingMessage — DM send failure is non-fatal", () => {
     expect(dedup.unmarkMessageProcessed).not.toHaveBeenCalled();
   });
 
-  it("resolves and creates lead even when sendServiceQuestion throws", async () => {
+  it("holds the lead even when sendServiceQuestion throws", async () => {
     vi.mocked(classify.classifyLead).mockResolvedValue(vagueClassification);
     vi.mocked(outbound.sendServiceQuestion).mockRejectedValue(new Error("IG 429"));
 
@@ -2526,8 +2564,8 @@ describe("handleIncomingMessage — DM send failure is non-fatal", () => {
       messageId: "dm-fail-2",
     });
 
-    expect(mondayService.createLeadRow).toHaveBeenCalled();
-    expect(result.itemId).toBe("new-item-123");
+    expectHeld(null);
+    expect(result.itemId).toBeNull();
     expect(dedup.unmarkMessageProcessed).not.toHaveBeenCalled();
   });
 });
@@ -2571,13 +2609,13 @@ describe("handleIncomingMessage — createLeadRow rate-limited (daily)", () => {
   });
 
   it("service null + a date only → deferred WITH a service-stage clarification (a date is not a trip name), the service question still goes out", async () => {
-    vi.mocked(classify.classifyLead).mockResolvedValue(vagueClassification);
+    vi.mocked(classify.classifyLead).mockResolvedValue({ ...vagueClassification, extractedPhone: "0501234567" });
     vi.mocked(mondayService.createLeadRow).mockRejectedValue(
       new MondayRateLimitError("daily", 9000, "daily cap"),
     );
 
     const result = await handleIncomingMessage({
-      messageText: "יהיה בסוף דצמבר?",
+      messageText: "יהיה בסוף דצמבר? 0501234567",
       senderId: SENDER_ID,
       messageId: "ratelimit-date-1",
     });
@@ -2588,7 +2626,8 @@ describe("handleIncomingMessage — createLeadRow rate-limited (daily)", () => {
         platform: "instagram",
         senderId: SENDER_ID,
         service: null,
-        messageText: "יהיה בסוף דצמבר?",
+        phone: "0501234567",
+        messageText: "יהיה בסוף דצמבר? 0501234567",
         openClarification: true,
         openClarificationStage: "service",
       }),
@@ -2894,7 +2933,8 @@ describe("handleIncomingMessage — phone thank-you ack (uman only)", () => {
     expect(outbound.sendPhoneThanks).not.toHaveBeenCalled();
   });
 
-  it("phone already stored → no re-fire on a second phone message", async () => {
+  it("the same number sent twice in a row → thanked once (she gave it by DM a moment ago)", async () => {
+    vi.mocked(db.wasPhoneGivenByDmRecently).mockReturnValue(true);
     vi.mocked(dedup.findKnownSender).mockReturnValue({
       monday_item_id: ITEM_ID,
       phone: "0501234567",
@@ -3014,19 +3054,15 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
       });
 
       expect(classify.classifyLead).not.toHaveBeenCalled();
-      expect(mondayService.createLeadRow).toHaveBeenCalledWith(
-        expect.objectContaining({ service: "uman", phone: null }),
-      );
-      expect(dedup.upsertKnownSender).toHaveBeenCalledWith(
-        expect.objectContaining({ senderId: SENDER_ID, mondayItemId: "new-item-123" }),
-      );
+      expectHeld("uman");
+      expect(dedup.upsertKnownSender).not.toHaveBeenCalled();
       expect(conversation.upsertPendingClarification).not.toHaveBeenCalled();
       expect(outbound.sendTripReply).toHaveBeenCalledTimes(1);
       expect(outbound.sendTripReply).toHaveBeenCalledWith(SENDER_ID, { trip: "kislev", hasPhone: false });
       expect(outbound.sendTripAsk).not.toHaveBeenCalled();
       expect(outbound.sendServiceQuestion).not.toHaveBeenCalled();
       expect(dedup.markMessageProcessed).toHaveBeenCalledWith("meta", "trig-new-1");
-      expect(result.itemId).toBe("new-item-123");
+      expect(result.itemId).toBeNull();
       expect(result.classification).toMatchObject({ interested: true, service: "uman" });
     });
 
@@ -3066,7 +3102,7 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
       });
 
       const result = await handleIncomingMessage({
-        messageText: "חנוכה",
+        messageText: "חנוכה 0501234567",
         senderId: SENDER_ID,
         messageId: "trig-board-1",
       });
@@ -3075,7 +3111,7 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
       expect(mondayWebhookService.findLeadOnActiveServiceBoards).toHaveBeenCalled();
       expect(mondayService.createLeadRow).not.toHaveBeenCalled();
       expect(outbound.sendTripReply).toHaveBeenCalledTimes(1);
-      expect(outbound.sendTripReply).toHaveBeenCalledWith(SENDER_ID, { trip: "hanukkah", hasPhone: false });
+      expect(outbound.sendTripReply).toHaveBeenCalledWith(SENDER_ID, { trip: "hanukkah", hasPhone: true });
       expect(result.itemId).toBeNull();
     });
 
@@ -3083,7 +3119,7 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
       vi.mocked(mondayService.createLeadRow).mockRejectedValue(new Error("Monday down"));
 
       const result = await handleIncomingMessage({
-        messageText: "כסלו",
+        messageText: "כסלו 0501234567",
         senderId: SENDER_ID,
         messageId: "trig-err-1",
       });
@@ -3094,7 +3130,7 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
         expect.objectContaining({ senderId: SENDER_ID, service: "uman", openClarification: false }),
       );
       expect(outbound.sendTripReply).toHaveBeenCalledTimes(1);
-      expect(outbound.sendTripReply).toHaveBeenCalledWith(SENDER_ID, { trip: "kislev", hasPhone: false });
+      expect(outbound.sendTripReply).toHaveBeenCalledWith(SENDER_ID, { trip: "kislev", hasPhone: true });
       expect(dedup.unmarkMessageProcessed).not.toHaveBeenCalled();
     });
 
@@ -3218,8 +3254,8 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
 
       expect(classify.classifyLead).not.toHaveBeenCalled();
       expect(mondayService.updateLastIgMessage).toHaveBeenCalledWith(ITEM_ID, "חנוכה");
-      // interested + no phone → the no-phone group (same as any interested message from a returning lead)
-      expect(mondayService.moveItemToGroup).toHaveBeenCalledWith(ITEM_ID, NO_PHONE_GROUP);
+      // interested + no phone → her row stays where it is: a missing phone never moves a lead
+      expect(mondayService.moveItemToGroup).not.toHaveBeenCalled();
       expect(mondayService.createLeadRow).not.toHaveBeenCalled();
       expect(outbound.sendTripReply).toHaveBeenCalledTimes(1);
       expect(outbound.sendTripReply).toHaveBeenCalledWith(SENDER_ID, { trip: "hanukkah", hasPhone: false });
@@ -3231,7 +3267,7 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
       vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: ITEM_ID, phone: "0501234567" });
       vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
         boardId: CRM_BOARD,
-        groupId: NO_PHONE_GROUP,
+        groupId: OLD_ROWS_GROUP,
         service: null,
       });
 
@@ -3248,7 +3284,7 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
       vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: ITEM_ID, phone: null });
       vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
         boardId: CRM_BOARD,
-        groupId: NO_PHONE_GROUP,
+        groupId: OLD_ROWS_GROUP,
         service: "טיסה לאומן",
       });
 
@@ -3272,7 +3308,7 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
       vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: ITEM_ID, phone: null });
       vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
         boardId: CRM_BOARD,
-        groupId: NO_PHONE_GROUP,
+        groupId: OLD_ROWS_GROUP,
         service: "טיסה לאומן",
       });
 
@@ -3294,7 +3330,7 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
       vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: ITEM_ID, phone: null });
       vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
         boardId: CRM_BOARD,
-        groupId: NO_PHONE_GROUP,
+        groupId: OLD_ROWS_GROUP,
         service: "טיסה לאומן",
       });
 
@@ -3349,7 +3385,7 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
       });
       vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
         boardId: CRM_BOARD,
-        groupId: NO_PHONE_GROUP,
+        groupId: OLD_ROWS_GROUP,
         service: null,
       });
 
@@ -3434,7 +3470,7 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
       vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: "new-item-123", phone: null });
       vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
         boardId: CRM_BOARD,
-        groupId: NO_PHONE_GROUP,
+        groupId: OLD_ROWS_GROUP,
         service: "טיסה לאומן",
       });
 
@@ -3442,7 +3478,7 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
 
       expect(classify.classifyLead).not.toHaveBeenCalled();
       expect(outbound.sendTripReply).toHaveBeenCalledTimes(1);
-      expect(mondayService.createLeadRow).toHaveBeenCalledTimes(1);
+      expect(mondayService.createLeadRow).not.toHaveBeenCalled();
       // Three attempts across the two taps (path, finally, finally) — exactly one won.
       expect(claimsWon()).toBe(1);
       expect(db.releaseTripReply).not.toHaveBeenCalled();
@@ -3508,7 +3544,7 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
       expect(db.wasTripReplySentRecently(SENDER_ID, "kislev")).toBe(true);
     });
 
-    it("sendTripReply throws → never propagates, the claim is released, lead still created", async () => {
+    it("sendTripReply throws → never propagates, the claim is released, lead still held", async () => {
       vi.mocked(outbound.sendTripReply).mockRejectedValue(new Error("IG API 503"));
 
       const result = await handleIncomingMessage({
@@ -3517,7 +3553,8 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
         messageId: "trig-throw-1",
       });
 
-      expect(result.itemId).toBe("new-item-123");
+      expect(result.itemId).toBeNull();
+      expectHeld("uman");
       expect(db.releaseTripReply).toHaveBeenCalledWith(SENDER_ID, "kislev");
       expect(db.wasTripReplySentRecently(SENDER_ID, "kislev")).toBe(false);
       expect(dedup.unmarkMessageProcessed).not.toHaveBeenCalled();
@@ -3544,7 +3581,7 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
         vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: ITEM_ID, phone: null });
         vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
           boardId: CRM_BOARD,
-          groupId: NO_PHONE_GROUP,
+          groupId: OLD_ROWS_GROUP,
           service: "טיסה לאומן",
         });
 
@@ -3591,7 +3628,7 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
     });
 
     describe("the claim bookkeeping can never throw out of the finally", () => {
-      it("claimTripReply throwing (DB error) → no propagation, lead still created, she just isn't DMed", async () => {
+      it("claimTripReply throwing (DB error) → no propagation, lead still held, she just isn't DMed", async () => {
         vi.mocked(db.claimTripReply).mockImplementation(() => {
           throw new Error("SQLITE_BUSY");
         });
@@ -3604,7 +3641,7 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
 
         expect(db.claimTripReply).toHaveBeenCalled();
         expect(outbound.sendTripReply).not.toHaveBeenCalled();
-        expect(result.itemId).toBe("new-item-123");
+        expect(result.itemId).toBeNull();
         expect(dedup.unmarkMessageProcessed).not.toHaveBeenCalled();
       });
 
@@ -3621,7 +3658,7 @@ describe("handleIncomingMessage — trip trigger word (story CTA)", () => {
         });
 
         expect(db.releaseTripReply).toHaveBeenCalled();
-        expect(result.itemId).toBe("new-item-123");
+        expect(result.itemId).toBeNull();
       });
 
       it("a bookkeeping error in the finally does not mask the path's own error", async () => {
@@ -3737,7 +3774,7 @@ function seedOwed(senderId: string, ...trips: Trip[]): void {
   owedMarks.set(senderId, new Set(trips));
 }
 
-function knownLiveLead(phone: string | null = null, groupId: string = NO_PHONE_GROUP): void {
+function knownLiveLead(phone: string | null = null, groupId: string = OLD_ROWS_GROUP): void {
   vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: ITEM_ID, phone });
   vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
     boardId: CRM_BOARD,
@@ -3776,32 +3813,27 @@ describe("recordTripCommentLead — comment-origin lead bookkeeping, every DM su
     vi.mocked(mondayService.moveItemToGroup).mockResolvedValue(undefined);
   });
 
-  it("new commenter → uman CRM row with no phone + known sender + her comment as the last message; no pending, nothing sent", async () => {
+  it("new commenter → held as an uman lead with her comment, no Monday call at all; no pending, nothing sent", async () => {
     await recordTripCommentLead(COMMENT);
 
     expect(classify.classifyLead).not.toHaveBeenCalled();
-    expect(mondayService.createLeadRow).toHaveBeenCalledTimes(1);
-    expect(mondayService.createLeadRow).toHaveBeenCalledWith(
-      expect.objectContaining({ service: "uman", phone: null, source: "instagram" }),
-    );
-    expect(dedup.upsertKnownSender).toHaveBeenCalledWith(
-      expect.objectContaining({
-        platform: "instagram",
-        senderId: SENDER_ID,
-        mondayItemId: "new-item-123",
-        phone: null,
-      }),
-    );
-    expect(mondayService.updateLastIgMessage).toHaveBeenCalledWith("new-item-123", "חנוכה");
+    expectHeld("uman");
+    expect(heldStore.get(SENDER_ID)?.messages).toEqual(["חנוכה"]);
+    expect(dedup.upsertKnownSender).not.toHaveBeenCalled();
+    expect(mondayService.updateLastIgMessage).not.toHaveBeenCalled();
     expect(conversation.upsertPendingClarification).not.toHaveBeenCalled();
     expectNoOutbound();
   });
 
   it("the WhatsApp welcome is NOT suppressed (only Instagram DMs are) — it still gets its chance", async () => {
+    // A returning customer whose row is gone but whose phone we kept: the one comment lead that is saved now.
+    vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: "gone-item", phone: "0501234567" });
+    vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue(null);
+
     await recordTripCommentLead(COMMENT);
 
     expect(umanWelcome.maybeSendUmanWelcome).toHaveBeenCalledWith(
-      expect.objectContaining({ senderId: SENDER_ID, mondayItemId: "new-item-123", service: "uman", phone: null }),
+      expect.objectContaining({ senderId: SENDER_ID, mondayItemId: "new-item-123", service: "uman", phone: "0501234567" }),
     );
   });
 
@@ -3824,12 +3856,12 @@ describe("recordTripCommentLead — comment-origin lead bookkeeping, every DM su
     expectNoOutbound();
   });
 
-  it("known live lead with no phone → re-filed to the no-phone group, nothing sent", async () => {
+  it("known live lead with no phone → her row stays where it is (a missing phone never moves it), nothing sent", async () => {
     knownLiveLead(null, "followup_group");
 
     await recordTripCommentLead(COMMENT);
 
-    expect(mondayService.moveItemToGroup).toHaveBeenCalledWith(ITEM_ID, NO_PHONE_GROUP);
+    expect(mondayService.moveItemToGroup).not.toHaveBeenCalled();
     expect(mondayService.createLeadRow).not.toHaveBeenCalled();
     expectNoOutbound();
   });
@@ -3845,7 +3877,7 @@ describe("recordTripCommentLead — comment-origin lead bookkeeping, every DM su
     });
     vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
       boardId: CRM_BOARD,
-      groupId: NO_PHONE_GROUP,
+      groupId: OLD_ROWS_GROUP,
       service: null,
     });
 
@@ -3867,7 +3899,7 @@ describe("recordTripCommentLead — comment-origin lead bookkeeping, every DM su
     });
     vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
       boardId: CRM_BOARD,
-      groupId: NO_PHONE_GROUP,
+      groupId: OLD_ROWS_GROUP,
       service: "טיסה לאומן",
     });
 
@@ -3902,37 +3934,46 @@ describe("recordTripCommentLead — comment-origin lead bookkeeping, every DM su
     expectNoOutbound();
   });
 
-  it("stale mapping → treated as new: a fresh row, nothing sent", async () => {
+  it("stale mapping without a phone → treated as new: held, no Monday call, nothing sent", async () => {
     vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: "stale-item-id", phone: null });
     vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue(null);
 
     await recordTripCommentLead(COMMENT);
 
     expect(dedup.deleteKnownSenderByItemId).toHaveBeenCalledWith("stale-item-id");
+    expectHeld("uman");
+    expectNoOutbound();
+  });
+
+  it("stale mapping with the phone we kept → a fresh row with that phone, nothing sent", async () => {
+    vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: "stale-item-id", phone: "0501234567" });
+    vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue(null);
+
+    await recordTripCommentLead(COMMENT);
+
     expect(mondayService.createLeadRow).toHaveBeenCalledTimes(1);
-    expectNoOutbound();
-  });
-
-  it("Monday rate-limits the create → deferred to the queue with no clarification, nothing sent", async () => {
-    vi.mocked(mondayService.createLeadRow).mockRejectedValue(new MondayRateLimitError("daily", 9000, "daily cap"));
-
-    await expect(recordTripCommentLead(COMMENT)).resolves.toBeUndefined();
-
-    expect(db.enqueueMondayLead).toHaveBeenCalledWith(
-      expect.objectContaining({ senderId: SENDER_ID, service: "uman", phone: null, openClarification: false }),
+    expect(mondayService.createLeadRow).toHaveBeenCalledWith(
+      expect.objectContaining({ phone: "0501234567", service: "uman" }),
     );
     expectNoOutbound();
   });
 
-  it("a plain Monday error on the create is deferred to the queue too, nothing sent", async () => {
-    vi.mocked(mondayService.createLeadRow).mockRejectedValue(new Error("Monday down"));
+  describe.each([
+    ["Monday rate-limits the create", new MondayRateLimitError("daily", 9000, "daily cap")],
+    ["a plain Monday error on the create", new Error("Monday down")],
+  ])("%s", (_name, failure) => {
+    it("→ deferred to the queue with her phone and no clarification, nothing sent", async () => {
+      vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: "stale-item-id", phone: "0501234567" });
+      vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue(null);
+      vi.mocked(mondayService.createLeadRow).mockRejectedValue(failure);
 
-    await expect(recordTripCommentLead(COMMENT)).resolves.toBeUndefined();
+      await expect(recordTripCommentLead(COMMENT)).resolves.toBeUndefined();
 
-    expect(db.enqueueMondayLead).toHaveBeenCalledWith(
-      expect.objectContaining({ senderId: SENDER_ID, service: "uman", phone: null, openClarification: false }),
-    );
-    expectNoOutbound();
+      expect(db.enqueueMondayLead).toHaveBeenCalledWith(
+        expect.objectContaining({ senderId: SENDER_ID, service: "uman", phone: "0501234567", openClarification: false }),
+      );
+      expectNoOutbound();
+    });
   });
 
   it("a Monday error on her existing row's read still propagates (the caller defers it) and sent nothing", async () => {
@@ -4018,9 +4059,8 @@ describe("new-sender display name", () => {
       trip: "kislev",
     });
 
-    expect(mondayService.createLeadRow).toHaveBeenCalledWith(
-      expect.objectContaining({ name: "commenter_handle" }),
-    );
+    expect(mondayService.createLeadRow).not.toHaveBeenCalled();
+    expect(heldStore.get(SENDER_ID)).toMatchObject({ display_name: "commenter_handle", sender_username: "commenter_handle" });
   });
 
   it("the deferred (rate-limited) create carries the same fallback name into the queue", async () => {
@@ -4123,12 +4163,12 @@ describe("handleIncomingMessage — her reply after a trip-word comment (owed fl
       expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
     });
 
-    it("a phone when one is ALREADY stored → still the flyer + one thank-you (any phone, not only a first one)", async () => {
+    it("a phone when one is ALREADY stored → still the flyer + one thank-you, and a bare different number replaces the stored one", async () => {
       knownLiveLead("0509999999", NEW_LEADS_GROUP);
 
       await handleIncomingMessage({ messageText: `המספר שלי ${PHONE}`, senderId: SENDER_ID, messageId: "fu-4" });
 
-      expect(mondayService.updateItemPhone).not.toHaveBeenCalled();
+      expect(mondayService.updateItemPhone).toHaveBeenCalledWith(ITEM_ID, PHONE);
       expect(outbound.sendFlyerImage).toHaveBeenCalledTimes(1);
       expect(outbound.sendFlyerImage).toHaveBeenCalledWith(SENDER_ID, "hanukkah");
       expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
@@ -4188,7 +4228,7 @@ describe("handleIncomingMessage — her reply after a trip-word comment (owed fl
       });
       vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
         boardId: CRM_BOARD,
-        groupId: NO_PHONE_GROUP,
+        groupId: OLD_ROWS_GROUP,
         service: "טיסה לאומן",
       });
 
@@ -4211,7 +4251,7 @@ describe("handleIncomingMessage — her reply after a trip-word comment (owed fl
       });
       vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
         boardId: CRM_BOARD,
-        groupId: NO_PHONE_GROUP,
+        groupId: OLD_ROWS_GROUP,
         service: null,
       });
 
@@ -4238,8 +4278,15 @@ describe("handleIncomingMessage — her reply after a trip-word comment (owed fl
       expect(db.getOwedCommentTrips(SENDER_ID)).toEqual([]);
     });
 
-    it("two phone messages started together → the flyer and the thank-you go out once", async () => {
+    it("two phone messages started together → handled one after the other: the flyer and the thank-you go out once", async () => {
       knownLiveLead();
+      // By the time the second one runs the first has saved her number, and it is the second
+      // message's turn to be an ordinary one (the owed flyer is spent).
+      vi.mocked(dedup.findKnownSender)
+        .mockReturnValueOnce({ monday_item_id: ITEM_ID, phone: null })
+        .mockReturnValue({ monday_item_id: ITEM_ID, phone: PHONE });
+      vi.mocked(db.wasPhoneGivenByDmRecently).mockReturnValueOnce(false).mockReturnValue(true);
+      vi.mocked(classify.classifyLead).mockResolvedValue({ ...notInterestedClassification, extractedPhone: PHONE });
       // A send that takes a macrotask guarantees the second message reaches its
       // consume while the first one is still mid-send.
       vi.mocked(outbound.sendFlyerImage).mockImplementation(
@@ -4253,21 +4300,22 @@ describe("handleIncomingMessage — her reply after a trip-word comment (owed fl
 
       expect(outbound.sendFlyerImage).toHaveBeenCalledTimes(1);
       expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
-      expect(classify.classifyLead).not.toHaveBeenCalled();
+      expect(classify.classifyLead).toHaveBeenCalledTimes(1);
     });
 
-    it("Monday errors → the flyer + thank-you still go out and the error propagates (message unmarked)", async () => {
+    it("a Monday error of any kind with her phone → the phone is queued, the flyer + thank-you still go out, nothing is unmarked", async () => {
       knownLiveLead();
       vi.mocked(mondayService.getItemBoardAndGroup).mockRejectedValue(new Error("Monday API 500"));
 
-      await expect(
-        handleIncomingMessage({ messageText: PHONE, senderId: SENDER_ID, messageId: "fu-err" }),
-      ).rejects.toThrow("Monday API 500");
+      await handleIncomingMessage({ messageText: PHONE, senderId: SENDER_ID, messageId: "fu-err" });
 
+      expect(db.enqueueMondayLead).toHaveBeenCalledWith(
+        expect.objectContaining({ senderId: SENDER_ID, phone: PHONE }),
+      );
       expect(outbound.sendFlyerImage).toHaveBeenCalledTimes(1);
       expect(outbound.sendFlyerImage).toHaveBeenCalledWith(SENDER_ID, "hanukkah");
       expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
-      expect(dedup.unmarkMessageProcessed).toHaveBeenCalledWith("meta", "fu-err");
+      expect(dedup.unmarkMessageProcessed).not.toHaveBeenCalled();
     });
 
     it("Monday rate-limits her row → the phone is queued, the flyer + thank-you still go out, nothing is unmarked", async () => {
@@ -4303,7 +4351,9 @@ describe("handleIncomingMessage — her reply after a trip-word comment (owed fl
 
     it("a bookkeeping error in the finally does not mask the path's own error", async () => {
       knownLiveLead();
-      vi.mocked(mondayService.getItemBoardAndGroup).mockRejectedValue(new Error("Monday API 500"));
+      vi.mocked(dedup.updateSenderPhone).mockImplementationOnce(() => {
+        throw new Error("Monday API 500");
+      });
       vi.mocked(db.consumeOwedCommentFlyer).mockImplementation(() => {
         throw new Error("SQLITE_BUSY");
       });
@@ -4418,7 +4468,7 @@ describe("IG_TRIP_REPLIES_ENABLED=false (paused between trips)", () => {
     });
     vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
       boardId: CRM_BOARD,
-      groupId: NO_PHONE_GROUP,
+      groupId: OLD_ROWS_GROUP,
       service: null,
     });
   }
@@ -4578,7 +4628,7 @@ describe("IG_TRIP_REPLIES_ENABLED=false (paused between trips)", () => {
 
     await handleIncomingMessage({ messageText: "מעוניינת בפרטים", senderId: SENDER_ID, messageId: "paused-9" });
 
-    expect(mondayService.createLeadRow).toHaveBeenCalled();
+    expectHeld(null);
     expect(outbound.sendServiceQuestion).toHaveBeenCalledWith(SENDER_ID);
     expect(outbound.sendTripAsk).not.toHaveBeenCalled();
   });
@@ -4644,14 +4694,14 @@ describe("paused trip replies — the uman phone ask", () => {
     it("אומן with no phone → the row is created, the phone ask goes out once, no trip question, reply or flyer", async () => {
       const result = await handleIncomingMessage({ messageText: "אומן", senderId: SENDER_ID, messageId: "ask-a1" });
 
-      expect(mondayService.createLeadRow).toHaveBeenCalledWith(expect.objectContaining({ service: "uman", phone: null }));
+      expectHeld("uman");
       expect(outbound.sendUmanPhoneAsk).toHaveBeenCalledTimes(1);
       expect(outbound.sendUmanPhoneAsk).toHaveBeenCalledWith(SENDER_ID);
       expect(db.claimUmanPhoneAsk).toHaveBeenCalledWith(SENDER_ID);
       expect(outbound.sendPhoneThanks).not.toHaveBeenCalled();
       expectNoTripMessages();
       expect(conversation.upsertPendingClarification).not.toHaveBeenCalled();
-      expect(result.itemId).toBe("new-item-123");
+      expect(result.itemId).toBeNull();
     });
 
     it("uman with a phone → the plain thank-you, no ask", async () => {
@@ -4669,7 +4719,7 @@ describe("paused trip replies — the uman phone ask", () => {
       await handleIncomingMessage({ messageText: "חנוכה", senderId: SENDER_ID, messageId: "ask-a3" });
 
       expect(classify.classifyLead).not.toHaveBeenCalled();
-      expect(mondayService.createLeadRow).toHaveBeenCalledWith(expect.objectContaining({ service: "uman", phone: null }));
+      expectHeld("uman");
       expect(outbound.sendUmanPhoneAsk).toHaveBeenCalledTimes(1);
       expect(outbound.sendUmanPhoneAsk).toHaveBeenCalledWith(SENDER_ID);
       expectNoTripMessages();
@@ -4695,16 +4745,46 @@ describe("paused trip replies — the uman phone ask", () => {
       expect(db.claimUmanPhoneAsk).not.toHaveBeenCalled();
     });
 
-    it("someone already on the active Uman board → no row and no ask", async () => {
+    it("already on the active Uman board, giving her number → no row, and she is thanked like everyone", async () => {
+      vi.mocked(mondayWebhookService.findLeadOnActiveServiceBoards).mockResolvedValue({
+        itemId: "service-item-222",
+        boardId: "service-board-111",
+      });
+      vi.mocked(classify.classifyLead).mockResolvedValue({ ...umanNoPhone, extractedPhone: ASK_PHONE });
+
+      await handleIncomingMessage({ messageText: `אומן ${ASK_PHONE}`, senderId: SENDER_ID, messageId: "ask-a7" });
+
+      expect(mondayService.createLeadRow).not.toHaveBeenCalled();
+      expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
+      expect(outbound.sendUmanPhoneAsk).not.toHaveBeenCalled();
+    });
+
+    it("a returning customer (her row is gone, her phone kept) already booked on the board → no row, but she gets the Uman text", async () => {
+      vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: "gone", phone: ASK_PHONE });
+      vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue(null);
       vi.mocked(mondayWebhookService.findLeadOnActiveServiceBoards).mockResolvedValue({
         itemId: "service-item-222",
         boardId: "service-board-111",
       });
 
-      await handleIncomingMessage({ messageText: "אומן", senderId: SENDER_ID, messageId: "ask-a7" });
+      await handleIncomingMessage({ messageText: "אומן", senderId: SENDER_ID, messageId: "ask-a7b" });
 
+      expect(mondayWebhookService.findLeadOnActiveServiceBoards).toHaveBeenCalledWith("uman", [ASK_PHONE], "test_user");
       expect(mondayService.createLeadRow).not.toHaveBeenCalled();
-      expect(outbound.sendUmanPhoneAsk).not.toHaveBeenCalled();
+      expect(outbound.sendUmanPhoneAsk).toHaveBeenCalledTimes(1);
+      expect(outbound.sendPhoneThanks).not.toHaveBeenCalled();
+    });
+
+    it("a returning customer whose row is gone but whose phone we kept → a new row with that phone and the Uman text, not the thank-you", async () => {
+      vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: "gone", phone: ASK_PHONE });
+      vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue(null);
+
+      const result = await handleIncomingMessage({ messageText: "אומן", senderId: SENDER_ID, messageId: "ask-a7c" });
+
+      expect(mondayService.createLeadRow).toHaveBeenCalledWith(expect.objectContaining({ phone: ASK_PHONE, service: "uman" }));
+      expect(result.itemId).toBe("new-item-123");
+      expect(outbound.sendUmanPhoneAsk).toHaveBeenCalledTimes(1);
+      expect(outbound.sendPhoneThanks).not.toHaveBeenCalled();
     });
 
     it("a sender already in the lead queue is merged silently: no ask", async () => {
@@ -4733,7 +4813,7 @@ describe("paused trip replies — the uman phone ask", () => {
 
       expect(outbound.sendUmanPhoneAsk).not.toHaveBeenCalled();
       expect(db.releaseUmanPhoneAsk).not.toHaveBeenCalled();
-      expect(mondayService.createLeadRow).toHaveBeenCalled();
+      expectHeld("uman");
     });
 
     it("the claim is taken before the send goes out", async () => {
@@ -4758,7 +4838,7 @@ describe("paused trip replies — the uman phone ask", () => {
       const result = await handleIncomingMessage({ messageText: "אומן", senderId: SENDER_ID, messageId: "ask-c7" });
 
       expect(db.releaseUmanPhoneAsk).toHaveBeenCalledWith(SENDER_ID);
-      expect(result.itemId).toBe("new-item-123");
+      expect(result.itemId).toBeNull();
       expect(dedup.unmarkMessageProcessed).not.toHaveBeenCalled();
     });
 
@@ -4770,7 +4850,7 @@ describe("paused trip replies — the uman phone ask", () => {
       const result = await handleIncomingMessage({ messageText: "אומן", senderId: SENDER_ID, messageId: "ask-c8" });
 
       expect(outbound.sendUmanPhoneAsk).not.toHaveBeenCalled();
-      expect(result.itemId).toBe("new-item-123");
+      expect(result.itemId).toBeNull();
     });
 
     it("a comment-origin lead (every DM suppressed) neither asks nor burns the claim", async () => {
@@ -4787,7 +4867,7 @@ describe("paused trip replies — the uman phone ask", () => {
 
       const result = await handleIncomingMessage({ messageText: "אומן", senderId: SENDER_ID, messageId: "ask-s1" });
 
-      expect(result.itemId).toBe("new-item-123");
+      expect(result.itemId).toBeNull();
       expect(db.claimUmanPhoneAsk).not.toHaveBeenCalled();
       expect(outbound.sendUmanPhoneAsk).not.toHaveBeenCalled();
       expectNoOutbound();
@@ -4834,7 +4914,7 @@ describe("paused trip replies — the uman phone ask", () => {
       });
       vi.mocked(mondayService.getItemBoardAndGroup).mockResolvedValue({
         boardId: CRM_BOARD,
-        groupId: phone ? NEW_LEADS_GROUP : NO_PHONE_GROUP,
+        groupId: phone ? NEW_LEADS_GROUP : OLD_ROWS_GROUP,
         service: null,
       });
     }
@@ -4865,11 +4945,33 @@ describe("paused trip replies — the uman phone ask", () => {
 
     it("her number was already on the pending (given with the first vague message) → thank-you, no ask", async () => {
       givenPendingService(ASK_PHONE);
+      vi.mocked(db.wasPhoneGivenByDmRecently).mockReturnValue(true);
 
       await handleIncomingMessage({ messageText: "אומן", senderId: SENDER_ID, messageId: "ask-b3" });
 
       expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
       expect(outbound.sendUmanPhoneAsk).not.toHaveBeenCalled();
+    });
+
+    it("a number that came from somewhere else (not her DM) is a returning customer: the Uman text, no thank-you", async () => {
+      givenPendingService(ASK_PHONE);
+
+      await handleIncomingMessage({ messageText: "אומן", senderId: SENDER_ID, messageId: "ask-b3b" });
+
+      expect(outbound.sendUmanPhoneAsk).toHaveBeenCalledTimes(1);
+      expect(outbound.sendPhoneThanks).not.toHaveBeenCalled();
+    });
+
+    it("she answers אומן together with the number already on the pending → thanked (not a silent answer)", async () => {
+      givenPendingService(ASK_PHONE);
+      vi.mocked(db.wasPhoneGivenByDmRecently).mockReturnValue(true);
+      vi.mocked(classify.classifyLead).mockResolvedValue({ ...umanNoPhone, extractedPhone: ASK_PHONE });
+
+      await handleIncomingMessage({ messageText: `אומן ${ASK_PHONE}`, senderId: SENDER_ID, messageId: "ask-b3c" });
+
+      expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
+      expect(outbound.sendUmanPhoneAsk).not.toHaveBeenCalled();
+      expectNoTripMessages();
     });
 
     it("answering challah is unchanged: the challah reply, no ask", async () => {
@@ -4917,10 +5019,21 @@ describe("paused trip replies — the uman phone ask", () => {
       expectNoOutbound();
     });
 
-    it("interested but her phone is already on the pending → silent (nothing to ask or thank for)", async () => {
+    it("interested, her phone already on the pending from elsewhere → she is a returning customer: the Uman text", async () => {
       givenTripStage({ phone: ASK_PHONE });
 
       await handleIncomingMessage({ messageText: "כמה זה עולה?", senderId: SENDER_ID, messageId: "ask-d4" });
+
+      expect(conversation.clearPendingClarification).toHaveBeenCalledWith("instagram", SENDER_ID);
+      expect(outbound.sendUmanPhoneAsk).toHaveBeenCalledTimes(1);
+      expect(outbound.sendPhoneThanks).not.toHaveBeenCalled();
+    });
+
+    it("interested, she gave her number by DM in the last 7 days → silent (we would ask for what she gave)", async () => {
+      givenTripStage({ phone: ASK_PHONE });
+      vi.mocked(db.wasPhoneGivenByDmRecently).mockReturnValue(true);
+
+      await handleIncomingMessage({ messageText: "כמה זה עולה?", senderId: SENDER_ID, messageId: "ask-d4b" });
 
       expect(conversation.clearPendingClarification).toHaveBeenCalledWith("instagram", SENDER_ID);
       expectNoOutbound();
@@ -4939,12 +5052,54 @@ describe("paused trip replies — the uman phone ask", () => {
       expect(outbound.sendPhoneThanks).not.toHaveBeenCalled();
     });
 
-    it("her phone is already on file → nothing", async () => {
+    it("her phone is already on file (a returning customer) → she still gets the Uman text", async () => {
       knownLiveLead(ASK_PHONE, NEW_LEADS_GROUP);
 
       await handleIncomingMessage({ messageText: "אומן", senderId: SENDER_ID, messageId: "ask-k2" });
 
+      expect(outbound.sendUmanPhoneAsk).toHaveBeenCalledTimes(1);
+      expect(outbound.sendPhoneThanks).not.toHaveBeenCalled();
+    });
+
+    it("her phone is on file but she gave a number by DM in the last 7 days → nothing", async () => {
+      knownLiveLead(ASK_PHONE, NEW_LEADS_GROUP);
+      vi.mocked(db.wasPhoneGivenByDmRecently).mockReturnValue(true);
+
+      await handleIncomingMessage({ messageText: "אומן", senderId: SENDER_ID, messageId: "ask-k2b" });
+
       expectNoOutbound();
+    });
+
+    it("asked again, she re-sends the number already on file → thanked, and the Uman text is not sent as well", async () => {
+      knownLiveLead(ASK_PHONE, NEW_LEADS_GROUP);
+      vi.mocked(classify.classifyLead).mockResolvedValue({ ...notInterestedClassification, extractedPhone: ASK_PHONE });
+
+      await handleIncomingMessage({ messageText: ASK_PHONE, senderId: SENDER_ID, messageId: "ask-k2c" });
+
+      expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
+      expect(outbound.sendUmanPhoneAsk).not.toHaveBeenCalled();
+      expect(mondayService.updateItemPhone).not.toHaveBeenCalled();
+    });
+
+    it("the same number twice in a row → thanked once", async () => {
+      knownLiveLead(ASK_PHONE, NEW_LEADS_GROUP);
+      vi.mocked(classify.classifyLead).mockResolvedValue({ ...notInterestedClassification, extractedPhone: ASK_PHONE });
+
+      await handleIncomingMessage({ messageText: ASK_PHONE, senderId: SENDER_ID, messageId: "ask-k2d" });
+      vi.mocked(db.wasPhoneGivenByDmRecently).mockReturnValue(true);
+      await handleIncomingMessage({ messageText: ASK_PHONE, senderId: SENDER_ID, messageId: "ask-k2e" });
+
+      expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
+    });
+
+    it("a corrected number is thanked even a moment after the first", async () => {
+      knownLiveLead(ASK_PHONE, NEW_LEADS_GROUP);
+      vi.mocked(db.wasPhoneGivenByDmRecently).mockReturnValue(true);
+      vi.mocked(classify.classifyLead).mockResolvedValue({ ...notInterestedClassification, extractedPhone: "0529999999" });
+
+      await handleIncomingMessage({ messageText: "0529999999", senderId: SENDER_ID, messageId: "ask-k2f" });
+
+      expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
     });
 
     it("not interested → nothing", async () => {
@@ -5022,6 +5177,7 @@ describe("paused trip replies — the uman phone ask", () => {
 // ---------------------------------------------------------------------------
 
 describe("a plain Monday error on a new lead", () => {
+  const umanWithPhone = { ...interestedClassification, extractedPhone: "0501234567" };
   const umanNoPhone = { ...interestedClassification, extractedPhone: null };
   let errorLog: ReturnType<typeof vi.spyOn>;
   let warnLog: ReturnType<typeof vi.spyOn>;
@@ -5037,11 +5193,11 @@ describe("a plain Monday error on a new lead", () => {
     warnLog.mockRestore();
   });
 
-  it("uman while paused → queued, the phone ask goes out, the message stays processed", async () => {
+  it("uman while paused → queued, the thank-you goes out, the message stays processed", async () => {
     env.IG_TRIP_REPLIES_ENABLED = false;
-    vi.mocked(classify.classifyLead).mockResolvedValue(umanNoPhone);
+    vi.mocked(classify.classifyLead).mockResolvedValue(umanWithPhone);
 
-    const result = await handleIncomingMessage({ messageText: "אומן", senderId: SENDER_ID, messageId: "err-1" });
+    const result = await handleIncomingMessage({ messageText: "אומן 0501234567", senderId: SENDER_ID, messageId: "err-1" });
 
     expect(result.itemId).toBeNull();
     expect(db.enqueueMondayLead).toHaveBeenCalledWith(
@@ -5049,20 +5205,22 @@ describe("a plain Monday error on a new lead", () => {
         platform: "instagram",
         senderId: SENDER_ID,
         service: "uman",
-        phone: null,
+        phone: "0501234567",
         openClarification: false,
+        igMessages: ["אומן 0501234567"],
       }),
     );
-    expect(outbound.sendUmanPhoneAsk).toHaveBeenCalledTimes(1);
+    expect(outbound.sendPhoneThanks).toHaveBeenCalledTimes(1);
+    expect(outbound.sendUmanPhoneAsk).not.toHaveBeenCalled();
     expect(outbound.sendTripAsk).not.toHaveBeenCalled();
     expect(dedup.markMessageProcessed).toHaveBeenCalledWith("meta", "err-1");
     expect(dedup.unmarkMessageProcessed).not.toHaveBeenCalled();
   });
 
   it("uman with the pause lifted → queued with the trip question still owed, and she is asked which trip", async () => {
-    vi.mocked(classify.classifyLead).mockResolvedValue(umanNoPhone);
+    vi.mocked(classify.classifyLead).mockResolvedValue(umanWithPhone);
 
-    await handleIncomingMessage({ messageText: "אומן", senderId: SENDER_ID, messageId: "err-2" });
+    await handleIncomingMessage({ messageText: "אומן 0501234567", senderId: SENDER_ID, messageId: "err-2" });
 
     expect(db.enqueueMondayLead).toHaveBeenCalledWith(
       expect.objectContaining({ service: "uman", openClarification: true, openClarificationStage: "trip" }),
@@ -5071,21 +5229,21 @@ describe("a plain Monday error on a new lead", () => {
   });
 
   it("challah → queued, the challah reply goes out", async () => {
-    vi.mocked(classify.classifyLead).mockResolvedValue({ ...umanNoPhone, service: "challah" });
+    vi.mocked(classify.classifyLead).mockResolvedValue({ ...umanWithPhone, service: "challah" });
 
-    await handleIncomingMessage({ messageText: "הפרשת חלה", senderId: SENDER_ID, messageId: "err-3" });
+    await handleIncomingMessage({ messageText: "הפרשת חלה 0501234567", senderId: SENDER_ID, messageId: "err-3" });
 
     expect(db.enqueueMondayLead).toHaveBeenCalledWith(
       expect.objectContaining({ service: "challah", openClarification: false }),
     );
-    expect(outbound.sendReplyDM).toHaveBeenCalledWith(SENDER_ID, { service: "challah", hasPhone: false, answered: false });
+    expect(outbound.sendReplyDM).toHaveBeenCalledWith(SENDER_ID, { service: "challah", hasPhone: true, answered: false });
     expect(dedup.unmarkMessageProcessed).not.toHaveBeenCalled();
   });
 
   it("vague → queued with the service question owed, and she is asked it", async () => {
-    vi.mocked(classify.classifyLead).mockResolvedValue(vagueClassification);
+    vi.mocked(classify.classifyLead).mockResolvedValue({ ...vagueClassification, extractedPhone: "0501234567" });
 
-    await handleIncomingMessage({ messageText: "מעוניינת בפרטים", senderId: SENDER_ID, messageId: "err-4" });
+    await handleIncomingMessage({ messageText: "מעוניינת בפרטים 0501234567", senderId: SENDER_ID, messageId: "err-4" });
 
     expect(db.enqueueMondayLead).toHaveBeenCalledWith(
       expect.objectContaining({ service: null, openClarification: true, openClarificationStage: "service" }),
@@ -5093,22 +5251,33 @@ describe("a plain Monday error on a new lead", () => {
     expect(outbound.sendServiceQuestion).toHaveBeenCalledWith(SENDER_ID);
   });
 
+  it("a lead with no phone makes no Monday call, so nothing is queued and nothing can fail", async () => {
+    vi.mocked(classify.classifyLead).mockResolvedValue(umanNoPhone);
+
+    const result = await handleIncomingMessage({ messageText: "אומן", senderId: SENDER_ID, messageId: "err-0" });
+
+    expect(result.itemId).toBeNull();
+    expect(mondayService.createLeadRow).not.toHaveBeenCalled();
+    expect(db.enqueueMondayLead).not.toHaveBeenCalled();
+    expectHeld("uman");
+  });
+
   it("is logged at error level with a distinct message; a rate limit stays a warning", async () => {
-    await handleIncomingMessage({ messageText: "אני רוצה טיסה לאומן", senderId: SENDER_ID, messageId: "err-5" });
+    await handleIncomingMessage({ messageText: "אני רוצה טיסה לאומן 0501234567", senderId: SENDER_ID, messageId: "err-5" });
 
     expect(errorLog).toHaveBeenCalledWith(
       expect.objectContaining({ senderId: SENDER_ID }),
-      "Monday failed on new lead creation — deferred to monday_lead_queue, reply still sent",
+      "Monday failed on saving a lead — deferred to monday_lead_queue",
     );
 
     errorLog.mockClear();
     vi.mocked(mondayService.createLeadRow).mockRejectedValue(new MondayRateLimitError("daily", 9000, "daily cap"));
-    await handleIncomingMessage({ messageText: "אני רוצה טיסה לאומן", senderId: "ig_other", messageId: "err-6" });
+    await handleIncomingMessage({ messageText: "אני רוצה טיסה לאומן 0501234567", senderId: "ig_other", messageId: "err-6" });
 
     expect(errorLog).not.toHaveBeenCalled();
     expect(warnLog).toHaveBeenCalledWith(
       expect.objectContaining({ senderId: "ig_other" }),
-      "Monday rate-limited on new lead creation — deferred to monday_lead_queue",
+      "Monday rate-limited on saving a lead — deferred to monday_lead_queue",
     );
   });
 

@@ -16,19 +16,23 @@ import {
   markMessageProcessed,
   unmarkMessageProcessed,
   findKnownSender,
-  upsertKnownSender,
   updateSenderPhone,
   deleteKnownSenderByItemId,
 } from "../../lib/dedup.js";
 import {
   getPendingClarification,
   upsertPendingClarification,
+  setPendingItemId,
   incrementReaskCount,
   clearPendingClarification,
   deletePendingByItemId,
   advanceToTripStage,
   type PendingClarification,
 } from "../../lib/conversation.js";
+import { findHeldLead, holdLead, inquiryDateOf, type HeldLead } from "../../lib/held-leads.js";
+import { appendLeadMessages } from "../../lib/ig-lead-payload.js";
+import { hasEnoughDigits, isLittleMoreThanPhone, samePhone } from "../../lib/phone-only.js";
+import { runForSender } from "../../lib/sender-queue.js";
 import {
   createLeadRow,
   updateItemPhone,
@@ -36,10 +40,9 @@ import {
   updateLastIgMessage,
   getItemBoardAndGroup,
   moveItemToGroup,
-  leadGroupForPhone,
   mapItemServiceToKey,
 } from "../monday/monday.service.js";
-import { findLeadOnActiveServiceBoards } from "../monday/monday.webhook.service.js";
+import { saveLeadWithPhone } from "../monday/monday.lead.service.js";
 import { MondayRateLimitError } from "../monday/monday.client.js";
 import {
   enqueueMondayLead,
@@ -50,6 +53,9 @@ import {
   releaseTripReply,
   claimUmanPhoneAsk,
   releaseUmanPhoneAsk,
+  markPhoneGivenByDm,
+  wasPhoneGivenByDmRecently,
+  wasUmanTextEverSent,
   getOwedCommentTrips,
   consumeOwedCommentFlyer,
 } from "../../config/db.js";
@@ -233,6 +239,27 @@ async function safeSendUmanPhoneAsk(senderId: string): Promise<void> {
   }
 }
 
+// While trip replies are paused, the one message a woman asking about Uman gets: the client's
+// "leave your number" text, or a thank-you when this very message carried the number (never both).
+// Everyone gets it, women whose phone we already have included (returning customers). Only a
+// number she handed over by DM in the last 7 days silences it: we would be asking for what she
+// just gave. `thank` says the number in this message is due its thank-you (see thankYouDue).
+async function sendPausedUmanReply(
+  senderId: string,
+  opts: { phoneInMessage: boolean; thank: boolean },
+): Promise<void> {
+  if (env.IG_TRIP_REPLIES_ENABLED) return;
+  if (opts.phoneInMessage) {
+    if (opts.thank) await safeSendPhoneThanks(senderId);
+    return;
+  }
+  if (wasPhoneGivenByDmRecently(senderId)) {
+    logger.info({ senderId }, "She gave her number by DM in the last 7 days — Uman text not sent");
+    return;
+  }
+  await safeSendUmanPhoneAsk(senderId);
+}
+
 // First-contact DM/question. Shared by the happy-path create and the
 // rate-limited-create catch below. The Uman WhatsApp welcome only fires when
 // a `mondayItemId` is supplied (the normal create path) — a deferred create
@@ -245,11 +272,26 @@ async function safeSendUmanPhoneAsk(senderId: string): Promise<void> {
 // uman routes on `trip`: a known trip gets the trip reply (+ flyer) directly;
 // an unknown trip gets the trip-ask question instead (mirrors the vague-service
 // ask-service branch below).
+// A DM that carries a number is thanked when the number is new to us (none on file, or a
+// different one: a correction) or when she had not given a number by DM in the 7 days before this
+// message. The same number sent twice in a row is thanked once. `gaveByDm` is read before the
+// message's own mark is written.
+function thankYouDue(
+  classification: Classification,
+  storedPhone: string | null,
+  gaveByDm: boolean,
+): boolean {
+  const phone = classification.extractedPhone;
+  if (!phone) return false;
+  return storedPhone === null || !samePhone(storedPhone, phone) || !gaveByDm;
+}
+
 async function sendFirstContactSequence(
   senderId: string,
   service: "uman" | "challah" | null,
   trip: Trip | null,
   phone: string | null,
+  phoneInMessage: boolean,
   mondayItemId?: string,
 ): Promise<void> {
   if (service === "challah") {
@@ -262,13 +304,7 @@ async function sendFirstContactSequence(
     }
     // While trip replies are paused, the trip reply that would have thanked her for her number
     // (or asked for it) does not go out — thank her plainly, or ask for the number, instead.
-    if (!env.IG_TRIP_REPLIES_ENABLED) {
-      if (phone) {
-        await safeSendPhoneThanks(senderId);
-      } else {
-        await safeSendUmanPhoneAsk(senderId);
-      }
-    }
+    await sendPausedUmanReply(senderId, { phoneInMessage, thank: phoneInMessage });
   } else {
     await safeSendServiceQuestion(senderId);
   }
@@ -283,35 +319,57 @@ async function sendFirstContactSequence(
   }).catch((err) => logger.error({ err }, "Uman welcome rejected unexpectedly"));
 }
 
-// Shared log-and-skip for a rate limit hit on an UPDATE to an already-existing
+// The number to write for this message: the first one she gives or, when the message is little
+// more than a number, a different one, which replaces the one on file (she was asked again and
+// answered with another). In a longer message a different number may be someone else's, so the
+// stored one stays.
+function phoneToWrite(
+  classification: Classification,
+  messageText: string,
+  storedPhone: string | null,
+): string | null {
+  const phone = classification.extractedPhone;
+  if (!phone) return null;
+  if (!storedPhone) return phone;
+  return !samePhone(storedPhone, phone) && isLittleMoreThanPhone(messageText) ? phone : null;
+}
+
+// Shared log-and-skip for a Monday failure on an UPDATE to an already-existing
 // Monday row (pending-clarification or known-sender branches). The row stays
 // where it is; if this message carried a phone or service answer that Monday
 // never received, durably retry just that write via the queue (merge-safe —
-// the upsert coalesces onto any row already queued for this sender).
-function handleUpdatePathRateLimit(
+// the upsert coalesces onto any row already queued for this sender). Callers pass any error
+// here only when the message carries a phone, which must survive whatever went wrong.
+function deferUpdatePathFailure(
   input: { senderId?: string; senderUsername?: string; messageText: string },
   classification: Classification,
   mondayItemId: string,
   currentPhone: string | null,
-  err: MondayRateLimitError,
+  err: unknown,
 ): { itemId: string | null; classification: Classification } {
-  logger.warn(
-    {
-      err,
-      senderId: input.senderId,
-      mondayItemId,
-      extractedPhone: classification.extractedPhone,
-    },
-    "Monday rate-limited on known-sender/pending update — log-and-skip (row already exists)",
-  );
+  const context = {
+    err,
+    senderId: input.senderId,
+    mondayItemId,
+    extractedPhone: classification.extractedPhone,
+  };
+  if (err instanceof MondayRateLimitError) {
+    logger.warn(context, "Monday rate-limited on known-sender/pending update — log-and-skip (row already exists)");
+  } else {
+    logger.error(context, "Monday failed on known-sender/pending update — phone deferred to monday_lead_queue");
+  }
 
-  if (input.senderId && (classification.extractedPhone || classification.service !== null)) {
+  // Only with a phone: an Instagram lead is queued for Monday only once we have her number.
+  // The number to write is the one phoneToWrite allows: a different number in a long message is
+  // not queued over the one on file.
+  const phone = phoneToWrite(classification, input.messageText, currentPhone) ?? currentPhone;
+  if (input.senderId && phone && (classification.extractedPhone || classification.service !== null)) {
     enqueueMondayLead({
       platform: "instagram",
       senderId: input.senderId,
       senderUsername: input.senderUsername,
       displayName: input.senderUsername ?? "Unknown IG lead",
-      phone: classification.extractedPhone ?? currentPhone,
+      phone,
       service: classification.service,
       messageText: input.messageText,
       source: "instagram",
@@ -334,17 +392,19 @@ async function resolvePendingTripStage(
   currentGroupId: string,
   capturedPhone: string | null,
   tripHint: Trip | undefined,
+  thank: boolean,
 ): Promise<{ itemId: string | null; classification: Classification }> {
   const currentPhone = classification.extractedPhone ?? pending.phone;
+  // A held lead's question carries no Monday item yet: nothing is written to Monday until she
+  // sends a number, and settleHeldPending creates her row then.
+  const hasRow = pending.monday_item_id !== "";
 
-  if (capturedPhone) {
+  if (capturedPhone && hasRow) {
     await updateItemPhone(pending.monday_item_id, capturedPhone);
   }
-  if (currentPhone || classification.interested) {
-    const target = leadGroupForPhone(currentPhone);
-    if (currentGroupId !== target) {
-      await moveItemToGroup(pending.monday_item_id, target);
-    }
+  // A phone pulls her back to new-leads; a missing phone never moves her anywhere.
+  if (hasRow && currentPhone && currentGroupId !== env.MONDAY_GROUP_NEW_LEADS_ID) {
+    await moveItemToGroup(pending.monday_item_id, env.MONDAY_GROUP_NEW_LEADS_ID);
   }
   // Keep pending_clarifications.phone in sync — later trip-stage messages read
   // pending.phone directly (mirrors the service stage's own upsert-on-capture).
@@ -370,7 +430,7 @@ async function resolvePendingTripStage(
   // event's): without this exit she is re-asked the trip question forever. A message that also
   // mentions a trip stays on the trip path.
   if (classification.interested && classification.service === "challah" && mentioned.length === 0) {
-    await safeUpdateService(pending.monday_item_id, "challah");
+    if (hasRow) await safeUpdateService(pending.monday_item_id, "challah");
     await safeSendReplyDM(input.senderId!, { service: "challah", hasPhone, answered: true });
     clearPendingClarification("instagram", input.senderId!);
     logger.info(
@@ -390,10 +450,10 @@ async function resolvePendingTripStage(
       { senderId: input.senderId, mondayItemId: pending.monday_item_id },
       "Trip replies paused — open trip question closed without a trip reply",
     );
-    if (capturedPhone) {
-      await safeSendPhoneThanks(input.senderId!);
-    } else if (!currentPhone && classification.interested) {
-      await safeSendUmanPhoneAsk(input.senderId!);
+    if (classification.extractedPhone) {
+      if (thank) await safeSendPhoneThanks(input.senderId!);
+    } else if (classification.interested) {
+      await sendPausedUmanReply(input.senderId!, { phoneInMessage: false, thank: false });
     }
     return { itemId: pending.monday_item_id, classification };
   }
@@ -410,12 +470,14 @@ async function resolvePendingTripStage(
       { senderId: input.senderId, mondayItemId: pending.monday_item_id, verdict, trips },
       "Pending trip clarification resolved — trip answered",
     );
-    void maybeSendUmanWelcome({
-      senderId: input.senderId!,
-      mondayItemId: pending.monday_item_id,
-      service: "uman",
-      phone: currentPhone,
-    }).catch((err) => logger.error({ err }, "Uman welcome rejected unexpectedly"));
+    if (hasRow) {
+      void maybeSendUmanWelcome({
+        senderId: input.senderId!,
+        mondayItemId: pending.monday_item_id,
+        service: "uman",
+        phone: currentPhone,
+      }).catch((err) => logger.error({ err }, "Uman welcome rejected unexpectedly"));
+    }
     return { itemId: pending.monday_item_id, classification };
   }
 
@@ -456,6 +518,148 @@ async function resolvePendingTripStage(
   return { itemId: pending.monday_item_id, classification };
 }
 
+type MessageResult = { itemId: string | null; classification: Classification };
+type MessageInput = { messageText: string; senderId?: string; senderUsername?: string; messageId?: string };
+
+// She is saved in Monday the moment a message carries her phone, whatever the classifier thought of
+// that message. Her held messages ride along (this one last), dated the day she first wrote.
+// `clarification` is the question still open; it only matters if the create has to be queued.
+async function saveHeldLead(
+  input: MessageInput,
+  classification: Classification,
+  held: HeldLead | null,
+  phone: string,
+  clarification: { stage: "service" | "trip" } | undefined,
+): Promise<{ outcome: Awaited<ReturnType<typeof saveLeadWithPhone>>; service: "uman" | "challah" | null }> {
+  const senderId = input.senderId!;
+  const service = classification.service ?? held?.service ?? null;
+  const outcome = await saveLeadWithPhone({
+    senderId,
+    username: held?.sender_username ?? input.senderUsername,
+    displayName: held?.display_name ?? input.senderUsername ?? "Unknown IG lead",
+    phone,
+    service,
+    messages: appendLeadMessages(held?.messages ?? [], [input.messageText]),
+    inquiryDate: held ? inquiryDateOf(held.first_contact_at) : undefined,
+    clarification,
+  });
+  if (outcome.kind === "created") {
+    void maybeSendUmanWelcome({ senderId, mondayItemId: outcome.itemId, service, phone }).catch((err) =>
+      logger.error({ err }, "Uman welcome rejected unexpectedly"),
+    );
+  }
+  return { outcome, service };
+}
+
+// The end of a conversation with a held lead (one with a question open). Her answer was handled
+// without any Monday call, so what is left is the record: a message without a phone is added to
+// what we hold; a message with one saves her in Monday and points the open question at her row.
+async function settleHeldPending(
+  input: MessageInput,
+  classification: Classification,
+  result: MessageResult,
+): Promise<MessageResult> {
+  const senderId = input.senderId!;
+  const held = findHeldLead("instagram", senderId);
+  const phone = classification.extractedPhone;
+
+  if (!phone) {
+    holdLead({
+      platform: "instagram",
+      senderId,
+      senderUsername: input.senderUsername,
+      displayName: held?.display_name ?? input.senderUsername ?? "Unknown IG lead",
+      service: classification.interested ? classification.service : null,
+      messages: [input.messageText],
+    });
+    return { ...result, itemId: null };
+  }
+
+  const stillPending = getPendingClarification("instagram", senderId);
+  const { outcome } = await saveHeldLead(
+    input,
+    classification,
+    held,
+    phone,
+    stillPending ? { stage: stillPending.stage } : undefined,
+  );
+  if (outcome.kind === "created") {
+    if (stillPending) setPendingItemId("instagram", senderId, outcome.itemId, phone);
+    return { ...result, itemId: outcome.itemId };
+  }
+  // Booked: nothing left to ask. Queued: the queue row re-opens the question once her row exists.
+  clearPendingClarification("instagram", senderId);
+  return { ...result, itemId: null };
+}
+
+// A held lead writes again with nothing pending. With a phone she is saved and answered as a known
+// lead who hands one over; without one her message is added to what we hold.
+async function handleHeldLead(
+  input: MessageInput,
+  classification: Classification,
+  held: HeldLead,
+  opts: { skipPhoneThanks?: boolean },
+): Promise<MessageResult> {
+  const senderId = input.senderId!;
+  const phone = classification.extractedPhone;
+
+  if (!phone) {
+    holdLead({
+      platform: "instagram",
+      senderId,
+      senderUsername: input.senderUsername,
+      displayName: held.display_name,
+      service: classification.interested ? classification.service : null,
+      messages: [input.messageText],
+    });
+    if (classification.interested && classification.service === "uman") {
+      await sendPausedUmanReply(senderId, { phoneInMessage: false, thank: false });
+    }
+    return { itemId: null, classification };
+  }
+
+  markPhoneGivenByDm(senderId);
+  const { outcome, service } = await saveHeldLead(input, classification, held, phone, undefined);
+  if (service !== "challah" && !opts.skipPhoneThanks) await safeSendPhoneThanks(senderId);
+  return { itemId: outcome.kind === "created" ? outcome.itemId : null, classification };
+}
+
+// Someone we have no record of sends little more than a phone number ("0546338010", "0527515761
+// טליה"), and the classifier calls it not interested. It is a woman answering Ronit's story or
+// asking to be called, so she is saved. Uman if she was ever sent the Uman text, else no service.
+async function saveBarePhoneLead(
+  input: MessageInput,
+  classification: Classification,
+  phone: string,
+  stalePhone: string | null,
+): Promise<MessageResult> {
+  const senderId = input.senderId!;
+  markPhoneGivenByDm(senderId);
+
+  let username = input.senderUsername;
+  const profile = await fetchIgProfile(senderId);
+  if (profile?.username) username = profile.username;
+
+  const service = wasUmanTextEverSent(senderId) ? "uman" : null;
+  const outcome = await saveLeadWithPhone({
+    senderId,
+    username,
+    displayName: username ?? "Unknown IG lead",
+    phone,
+    alsoSearchPhones: stalePhone ? [stalePhone] : [],
+    service,
+    messages: [input.messageText],
+  });
+  if (outcome.kind === "created") {
+    void maybeSendUmanWelcome({ senderId, mondayItemId: outcome.itemId, service, phone }).catch((err) =>
+      logger.error({ err }, "Uman welcome rejected unexpectedly"),
+    );
+  }
+  logger.info({ senderId, service, outcome: outcome.kind }, "Bare phone number from an unknown sender — saved");
+  await safeSendPhoneThanks(senderId);
+  return { itemId: outcome.kind === "created" ? outcome.itemId : null, classification };
+}
+
 async function processClassifiedMessage(
   input: {
     messageText: string;
@@ -470,6 +674,8 @@ async function processClassifiedMessage(
   opts: { skipPhoneThanks?: boolean; tripHint?: Trip } = {},
 ): Promise<{ itemId: string | null; classification: Classification }> {
   let stalePhone: string | null = null;
+  // Read before any mark of this message's own number is written (see thankYouDue).
+  const gaveByDm = !!input.senderId && wasPhoneGivenByDmRecently(input.senderId);
 
   // BLOCK 0 — pending service clarification. A pending sender is also a known
   // sender (we created the row + mapping when we asked), so this MUST run before
@@ -479,16 +685,29 @@ async function processClassifiedMessage(
     : null;
 
   if (pending) {
+    // A held lead's question has no Monday item yet (monday_item_id is ""): every Monday write
+    // below is skipped for her, and settleHeldPending saves her once a number arrives.
+    const hasRow = pending.monday_item_id !== "";
+    const settle = (result: { itemId: string | null; classification: Classification }) =>
+      hasRow ? result : settleHeldPending(input, classification, result);
+
     // Persist a newly-offered phone to SQLite BEFORE the first Monday await in
     // this branch, so it survives even if every Monday call below fails.
-    const capturedPhone =
-      classification.extractedPhone && !pending.phone ? classification.extractedPhone : null;
+    const capturedPhone = phoneToWrite(classification, input.messageText, pending.phone);
     if (capturedPhone) {
       updateSenderPhone("instagram", input.senderId!, capturedPhone);
+      // A replaced number: the question's own copy follows at once, so what the rest of the
+      // conversation reads is the new one. (A first number is written by the flows below.)
+      if (hasRow && pending.phone) {
+        setPendingItemId("instagram", input.senderId!, pending.monday_item_id, capturedPhone);
+      }
     }
+    if (classification.extractedPhone) markPhoneGivenByDm(input.senderId!);
 
     try {
-      const live = await getItemBoardAndGroup(pending.monday_item_id);
+      const live = hasRow
+        ? await getItemBoardAndGroup(pending.monday_item_id)
+        : { boardId: env.MONDAY_BOARD_CRM_ID, groupId: env.MONDAY_GROUP_NEW_LEADS_ID, service: null };
 
       if (live === null || live.boardId !== env.MONDAY_BOARD_CRM_ID) {
         logger.warn(
@@ -504,16 +723,19 @@ async function processClassifiedMessage(
         stalePhone = pending.phone;
         // fall through to the new-sender path below.
       } else {
-        await updateLastIgMessage(pending.monday_item_id, input.messageText);
+        if (hasRow) await updateLastIgMessage(pending.monday_item_id, input.messageText);
 
         if (pending.stage === "trip") {
-          return await resolvePendingTripStage(
-            input,
-            classification,
-            pending,
-            live.groupId,
-            capturedPhone,
-            opts.tripHint,
+          return await settle(
+            await resolvePendingTripStage(
+              input,
+              classification,
+              pending,
+              live.groupId,
+              capturedPhone,
+              opts.tripHint,
+              thankYouDue(classification, pending.phone, gaveByDm),
+            ),
           );
         }
 
@@ -523,36 +745,41 @@ async function processClassifiedMessage(
           // A phone handed over even while declining still moves a tracked lead
           // back to new-leads — phone presence is the sole gate. With no phone we
           // leave her where she sits (don't disturb placement on a decline).
-          if (capturedPhone) {
+          if (capturedPhone && hasRow) {
             await updateItemPhone(pending.monday_item_id, capturedPhone);
           }
           const declinePhone = classification.extractedPhone ?? pending.phone;
-          if (declinePhone) {
-            const declineTarget = leadGroupForPhone(declinePhone);
-            if (live.groupId !== declineTarget) {
-              await moveItemToGroup(pending.monday_item_id, declineTarget);
-            }
+          if (hasRow && declinePhone && live.groupId !== env.MONDAY_GROUP_NEW_LEADS_ID) {
+            await moveItemToGroup(pending.monday_item_id, env.MONDAY_GROUP_NEW_LEADS_ID);
           }
           clearPendingClarification("instagram", input.senderId!);
+          // A bare number is how many answer "challah or uman?", and the classifier calls it not
+          // interested: she is saved and thanked. A decline with no number stays silent.
+          if (thankYouDue(classification, pending.phone, gaveByDm) && !opts.skipPhoneThanks) {
+            await safeSendPhoneThanks(input.senderId!);
+          }
           logger.info(
             { senderId: input.senderId, mondayItemId: pending.monday_item_id },
-            "Pending lead not interested — clarification cleared, staying silent",
+            "Pending lead not interested — clarification cleared",
           );
-          return { itemId: pending.monday_item_id, classification };
+          return await settle({ itemId: pending.monday_item_id, classification });
         }
 
         // (a) She named a service → finalize (challah), or advance to the trip
         // question (uman).
         if (classification.interested && classification.service !== null) {
-          await safeUpdateService(pending.monday_item_id, classification.service);
+          if (hasRow) await safeUpdateService(pending.monday_item_id, classification.service);
 
-          if (capturedPhone) {
+          if (capturedPhone && hasRow) {
             await updateItemPhone(pending.monday_item_id, capturedPhone);
           }
 
-          const target = leadGroupForPhone(pending.phone ?? classification.extractedPhone);
-          if (live.groupId !== target) {
-            await moveItemToGroup(pending.monday_item_id, target);
+          if (
+            hasRow &&
+            (pending.phone ?? classification.extractedPhone) &&
+            live.groupId !== env.MONDAY_GROUP_NEW_LEADS_ID
+          ) {
+            await moveItemToGroup(pending.monday_item_id, env.MONDAY_GROUP_NEW_LEADS_ID);
           }
 
           const hasPhone = !!(pending.phone || classification.extractedPhone);
@@ -570,14 +797,16 @@ async function processClassifiedMessage(
               "Pending clarification resolved — service answered",
             );
 
-            void maybeSendUmanWelcome({
-              senderId: input.senderId!,
-              mondayItemId: pending.monday_item_id,
-              service: "challah",
-              phone: pending.phone ?? classification.extractedPhone,
-            }).catch((err) => logger.error({ err }, "Uman welcome rejected unexpectedly"));
+            if (hasRow) {
+              void maybeSendUmanWelcome({
+                senderId: input.senderId!,
+                mondayItemId: pending.monday_item_id,
+                service: "challah",
+                phone: pending.phone ?? classification.extractedPhone,
+              }).catch((err) => logger.error({ err }, "Uman welcome rejected unexpectedly"));
+            }
 
-            return { itemId: pending.monday_item_id, classification };
+            return await settle({ itemId: pending.monday_item_id, classification });
           }
 
           // uman — ask WHICH trip, unless she already named one in this message or gave a date
@@ -589,10 +818,12 @@ async function processClassifiedMessage(
               { senderId: input.senderId, mondayItemId: pending.monday_item_id },
               "Trip replies paused — uman answered, conversation closed without the trip question",
             );
-            if (hasPhone) {
-              await safeSendPhoneThanks(input.senderId!);
+            // Any number she gave by DM in this conversation is thanked now: when it arrived she
+            // was asked the service question instead, so this is the first thank-you.
+            if (classification.extractedPhone || (pending.phone && gaveByDm)) {
+              if (!opts.skipPhoneThanks) await safeSendPhoneThanks(input.senderId!);
             } else {
-              await safeSendUmanPhoneAsk(input.senderId!);
+              await sendPausedUmanReply(input.senderId!, { phoneInMessage: false, thank: false });
             }
           } else if (trip !== null) {
             await safeSendTripReply(input.senderId!, { trip, hasPhone });
@@ -610,14 +841,16 @@ async function processClassifiedMessage(
             );
           }
 
-          void maybeSendUmanWelcome({
-            senderId: input.senderId!,
-            mondayItemId: pending.monday_item_id,
-            service: "uman",
-            phone: pending.phone ?? classification.extractedPhone,
-          }).catch((err) => logger.error({ err }, "Uman welcome rejected unexpectedly"));
+          if (hasRow) {
+            void maybeSendUmanWelcome({
+              senderId: input.senderId!,
+              mondayItemId: pending.monday_item_id,
+              service: "uman",
+              phone: pending.phone ?? classification.extractedPhone,
+            }).catch((err) => logger.error({ err }, "Uman welcome rejected unexpectedly"));
+          }
 
-          return { itemId: pending.monday_item_id, classification };
+          return await settle({ itemId: pending.monday_item_id, classification });
         }
 
         // (b) Still no service. Capture a phone if she offered one, then re-ask
@@ -626,7 +859,7 @@ async function processClassifiedMessage(
         // overwrites the whole row, so every write below must carry the remembered trip along.
         const rememberedTrip = detectTrip(input.messageText) ?? pending.trip;
         if (classification.interested && capturedPhone) {
-          await updateItemPhone(pending.monday_item_id, capturedPhone);
+          if (hasRow) await updateItemPhone(pending.monday_item_id, capturedPhone);
           upsertPendingClarification({
             platform: "instagram",
             senderId: input.senderId!,
@@ -634,7 +867,7 @@ async function processClassifiedMessage(
             phone: capturedPhone,
             trip: rememberedTrip,
           });
-          if (live.groupId !== env.MONDAY_GROUP_NEW_LEADS_ID) {
+          if (hasRow && live.groupId !== env.MONDAY_GROUP_NEW_LEADS_ID) {
             await moveItemToGroup(pending.monday_item_id, env.MONDAY_GROUP_NEW_LEADS_ID);
           }
         } else if (rememberedTrip !== pending.trip) {
@@ -664,17 +897,11 @@ async function processClassifiedMessage(
             "Pending clarification re-ask cap reached — staying silent",
           );
         }
-        return { itemId: pending.monday_item_id, classification };
+        return await settle({ itemId: pending.monday_item_id, classification });
       }
     } catch (err) {
-      if (err instanceof MondayRateLimitError) {
-        return handleUpdatePathRateLimit(
-          input,
-          classification,
-          pending.monday_item_id,
-          pending.phone,
-          err,
-        );
+      if (err instanceof MondayRateLimitError || (hasRow && classification.extractedPhone)) {
+        return deferUpdatePathFailure(input, classification, pending.monday_item_id, pending.phone, err);
       }
       throw err;
     }
@@ -689,11 +916,11 @@ async function processClassifiedMessage(
 
     // Persist a newly-offered phone to SQLite BEFORE the first Monday await in
     // this branch, so it survives even if every Monday call below fails.
-    const capturedPhone =
-      classification.extractedPhone && !existing.phone ? classification.extractedPhone : null;
+    const capturedPhone = phoneToWrite(classification, input.messageText, existing.phone);
     if (capturedPhone) {
       updateSenderPhone("instagram", input.senderId!, capturedPhone);
     }
+    if (classification.extractedPhone) markPhoneGivenByDm(input.senderId!);
 
     try {
       const live = await getItemBoardAndGroup(mondayItemId);
@@ -719,33 +946,33 @@ async function processClassifiedMessage(
             { senderId: input.senderId, mondayItemId },
             "Updated phone on existing lead instead of creating duplicate",
           );
-          // Uman-only thank-you for handing over the phone after being asked.
-          // capturedPhone is set only the first time a phone arrives (stored
-          // phone empties the condition), so this can never re-fire. Best-effort
-          // by design: if a Monday 429 aborts this branch first, the phone is
-          // already safe (SQLite + queue drain) but the thanks is skipped for
-          // good — same silence the lead got before this feature existed.
-          const serviceKey = classification.service ?? mapItemServiceToKey(live.service);
-          if (serviceKey === "uman" && !opts.skipPhoneThanks) {
-            await safeSendPhoneThanks(input.senderId!);
-          }
         }
 
-        // Re-file by phone presence. A phone always pulls a tracked lead back to
-        // new-leads — even on a not-interested message (phone presence is the sole
-        // gate). With no phone, only an *interested* message re-files (into the
-        // no-phone group); a not-interested message never disturbs the lead's
-        // current placement (e.g. a follow-up group).
+        // Thank-you for a number: everyone but challah (silent), a lead whose service is still
+        // unknown included. Due for a new number and for her first in 7 days, so a woman we asked
+        // again and who re-sends the number on file is thanked, and one sent twice is not.
+        // Best-effort by design: if a Monday 429 aborts this branch first, the phone is already
+        // safe (SQLite + queue drain) but the thanks is skipped for good.
+        const serviceKey = classification.service ?? mapItemServiceToKey(live.service);
+        if (serviceKey !== "challah" && !opts.skipPhoneThanks && thankYouDue(classification, existing.phone, gaveByDm)) {
+          await safeSendPhoneThanks(input.senderId!);
+        }
+
+        // A phone always pulls a tracked lead back to new-leads — even on a not-interested
+        // message (phone presence is the sole gate). Without a phone she stays wherever her
+        // row is: a missing phone never moves anyone.
         const phone = classification.extractedPhone ?? existing.phone;
-        if (phone || classification.interested) {
-          const target = leadGroupForPhone(phone);
-          if (live.groupId !== target) {
-            await moveItemToGroup(mondayItemId, target);
-            logger.info(
-              { senderId: input.senderId, mondayItemId, fromGroupId: live.groupId, target },
-              "Returning lead re-filed by phone presence",
-            );
-          }
+        if (phone && live.groupId !== env.MONDAY_GROUP_NEW_LEADS_ID) {
+          await moveItemToGroup(mondayItemId, env.MONDAY_GROUP_NEW_LEADS_ID);
+          logger.info(
+            {
+              senderId: input.senderId,
+              mondayItemId,
+              fromGroupId: live.groupId,
+              target: env.MONDAY_GROUP_NEW_LEADS_ID,
+            },
+            "Returning lead re-filed by phone presence",
+          );
         }
 
         // An existing CRM lead who hands over a phone gets the Uman welcome no
@@ -779,18 +1006,21 @@ async function processClassifiedMessage(
           await safeUpdateService(mondayItemId, classification.service);
         }
 
-        // Paused between trips: a known lead asking about uman with no phone on file is asked
-        // for it. `phone` includes one this very message carried, whose thank-you went out
-        // above, so a number handed over never also gets the ask.
-        if (classification.service === "uman" && !phone) {
-          await safeSendUmanPhoneAsk(input.senderId!);
+        // Paused between trips: a known lead asking about uman gets the Uman text, the ones whose
+        // phone we already have included. A number this very message carried was thanked above
+        // and is never also asked for.
+        if (classification.service === "uman") {
+          await sendPausedUmanReply(input.senderId!, {
+            phoneInMessage: !!classification.extractedPhone,
+            thank: false,
+          });
         }
 
         return { itemId: mondayItemId, classification };
       }
     } catch (err) {
-      if (err instanceof MondayRateLimitError) {
-        return handleUpdatePathRateLimit(input, classification, mondayItemId, existing.phone, err);
+      if (err instanceof MondayRateLimitError || classification.extractedPhone) {
+        return deferUpdatePathFailure(input, classification, mondayItemId, existing.phone, err);
       }
       throw err;
     }
@@ -807,6 +1037,7 @@ async function processClassifiedMessage(
   if (input.senderId) {
     const queued = findQueuedLeadBySender("instagram", input.senderId);
     if (queued) {
+      if (classification.extractedPhone) markPhoneGivenByDm(input.senderId);
       enqueueMondayLead({
         platform: "instagram",
         senderId: input.senderId,
@@ -816,6 +1047,7 @@ async function processClassifiedMessage(
         service: classification.service,
         messageText: input.messageText,
         source: "instagram",
+        igMessages: [input.messageText],
       });
       logger.info(
         { senderId: input.senderId },
@@ -825,7 +1057,21 @@ async function processClassifiedMessage(
     }
   }
 
+  // A lead held for lack of a phone (pending question or not): her record is the one to use.
+  const held = input.senderId ? findHeldLead("instagram", input.senderId) : null;
+  if (held) return handleHeldLead(input, classification, held, opts);
+
   if (!classification.interested) {
+    // No record of her at all (not known, held, queued or pending), a message that is little more
+    // than a phone number: saved even though the classifier sees no interest in it.
+    if (
+      input.senderId &&
+      hasEnoughDigits(classification.extractedPhone) &&
+      isLittleMoreThanPhone(input.messageText) &&
+      !wasKnifeDmSentRecently(input.senderId)
+    ) {
+      return saveBarePhoneLead(input, classification, classification.extractedPhone, stalePhone);
+    }
     logger.info(
       {
         senderUsername: input.senderUsername,
@@ -877,126 +1123,125 @@ async function processClassifiedMessage(
   }
 
   const phone = classification.extractedPhone ?? stalePhone;
+  const phoneInMessage = !!classification.extractedPhone;
 
-  try {
-    // Before creating a CRM row, check whether this lead is already on an active
-    // service board (applies whenever we can resolve a specific service, whether
-    // named explicitly or inferred from a trip mention).
-    if (effectiveService !== null) {
-      const phones = [classification.extractedPhone, stalePhone].filter(
-        (p): p is string => !!p,
-      );
-      const searchName = igUsername ?? input.senderUsername ?? null;
-
-      const hit = await findLeadOnActiveServiceBoards(effectiveService, phones, searchName);
-      if (hit) {
-        logger.info(
-          {
-            senderId: input.senderId,
-            boardId: hit.boardId,
-            serviceItemId: hit.itemId,
-            service: effectiveService,
-          },
-          "Lead already on active service board — skipping CRM row creation",
-        );
-        return { itemId: null, classification };
-      }
-    }
-
+  // Nothing to key a held lead or a known sender on (a dev injection): create her row directly.
+  if (!input.senderId) {
     const { itemId } = await createLeadRow({
       name: displayName,
       phone,
       service: effectiveService,
       source: "instagram",
     });
-
-    if (input.senderId) {
-      upsertKnownSender({
-        platform: "instagram",
-        senderId: input.senderId,
-        senderUsername: igUsername ?? input.senderUsername,
-        mondayItemId: itemId,
-        phone,
-      });
-
-      // Entry B step 1 — vague lead (no service, no trip name). Open a clarification
-      // right after the row + mapping (both synchronous below) and before any
-      // further await, to shrink the window where a fast second message misses it.
-      // The date she gave, if any, rides along for her answer to the service question.
-      if (effectiveService === null) {
-        upsertPendingClarification({
-          platform: "instagram",
-          senderId: input.senderId,
-          mondayItemId: itemId,
-          phone,
-          trip,
-        });
-      } else if (effectiveService === "uman" && trip === null && env.IG_TRIP_REPLIES_ENABLED) {
-        // Service is known (uman) but the trip is not — ask which trip. While paused no
-        // "which trip?" conversation is opened, so nothing stale fires when the pause lifts.
-        upsertPendingClarification({
-          platform: "instagram",
-          senderId: input.senderId,
-          mondayItemId: itemId,
-          phone,
-          stage: "trip",
-        });
-      }
-    }
-
     await updateLastIgMessage(itemId, input.messageText);
-
-    if (input.senderId) {
-      await sendFirstContactSequence(input.senderId, effectiveService, trip, phone, itemId);
-    }
-
     return { itemId, classification };
-  } catch (err) {
-    // Any Monday failure, not only a rate limit: the row is created BEFORE the reply, so on
-    // 2026-12-06..15 a deleted group and then a dead token cost every new lead its reply and the
-    // lead itself. The drain retries any error with backoff for 7 days, so deferring is safe.
-    if (input.senderId) {
-      // Pending needs opening whenever the trip question or the service question
-      // is still outstanding — i.e. whenever we're not already fully answered
-      // (challah, or uman + known trip). A vague lead can carry a date-trip, so the
-      // service question is outstanding regardless of `trip`.
-      const openClarification =
-        effectiveService === null ||
-        (effectiveService === "uman" && trip === null && env.IG_TRIP_REPLIES_ENABLED);
-      const openClarificationStage: "service" | "trip" = effectiveService === "uman" ? "trip" : "service";
+  }
+  const senderId = input.senderId;
+  const username = igUsername ?? input.senderUsername;
 
-      enqueueMondayLead({
+  // Pending needs opening whenever the trip question or the service question is still
+  // outstanding — i.e. whenever we're not already fully answered (challah, or uman + known trip).
+  // A vague lead can carry a date-trip, so the service question is outstanding regardless of
+  // `trip`. While trip replies are paused no "which trip?" conversation is opened, so nothing
+  // stale fires when the pause lifts.
+  const openClarification =
+    effectiveService === null || (effectiveService === "uman" && trip === null && env.IG_TRIP_REPLIES_ENABLED);
+  const clarificationStage: "service" | "trip" = effectiveService === "uman" ? "trip" : "service";
+
+  if (phone === null) {
+    // No phone, so no Monday row: she is remembered here and saved once she sends a number.
+    holdLead({
+      platform: "instagram",
+      senderId,
+      senderUsername: username,
+      displayName,
+      service: effectiveService,
+      messages: [input.messageText],
+    });
+    if (openClarification) {
+      upsertPendingClarification({
         platform: "instagram",
-        senderId: input.senderId,
-        senderUsername: igUsername ?? input.senderUsername,
-        displayName,
-        phone,
-        service: effectiveService,
-        messageText: input.messageText,
-        source: "instagram",
-        openClarification,
-        openClarificationStage,
+        senderId,
+        mondayItemId: "",
+        phone: null,
+        stage: effectiveService === null ? "service" : "trip",
+        trip: effectiveService === null ? trip : null,
       });
-
-      if (err instanceof MondayRateLimitError) {
-        logger.warn(
-          { err, senderId: input.senderId },
-          "Monday rate-limited on new lead creation — deferred to monday_lead_queue",
-        );
-      } else {
-        logger.error(
-          { err, senderId: input.senderId },
-          "Monday failed on new lead creation — deferred to monday_lead_queue, reply still sent",
-        );
-      }
-
-      // No mondayItemId yet, so this skips the welcome (see sendFirstContactSequence) —
-      // Monday's own create_item lead-ready webhook fires it once the queue creates the row.
-      await sendFirstContactSequence(input.senderId, effectiveService, trip, phone);
-
-      return { itemId: null, classification };
     }
-    throw err;
+    logger.info({ senderId, service: effectiveService }, "Interested lead without a phone — held, no Monday call");
+    await sendFirstContactSequence(senderId, effectiveService, trip, null, false);
+    return { itemId: null, classification };
+  }
+
+  if (phoneInMessage) markPhoneGivenByDm(senderId);
+
+  const outcome = await saveLeadWithPhone({
+    senderId,
+    username,
+    displayName,
+    phone,
+    alsoSearchPhones: stalePhone ? [stalePhone] : [],
+    service: effectiveService,
+    messages: [input.messageText],
+    clarification: openClarification ? { stage: clarificationStage } : undefined,
+  });
+
+  if (outcome.kind === "booked") {
+    // No row, but she is answered like everyone else asking about Uman (paused mode only; with trip
+    // replies on, an already-booked woman is left alone as before).
+    if (effectiveService === "uman") {
+      await sendPausedUmanReply(senderId, { phoneInMessage, thank: phoneInMessage });
+    }
+    return { itemId: null, classification };
+  }
+
+  if (outcome.kind === "queued") {
+    // No mondayItemId yet, so this skips the welcome (see sendFirstContactSequence) —
+    // Monday's own create_item lead-ready webhook fires it once the queue creates the row.
+    await sendFirstContactSequence(senderId, effectiveService, trip, phone, phoneInMessage);
+    return { itemId: null, classification };
+  }
+
+  const { itemId } = outcome;
+  // Entry B step 1 — vague lead (no service, no trip name). The date she gave, if any, rides
+  // along for her answer to the service question.
+  if (effectiveService === null) {
+    upsertPendingClarification({ platform: "instagram", senderId, mondayItemId: itemId, phone, trip });
+  } else if (openClarification) {
+    // Service is known (uman) but the trip is not — ask which trip.
+    upsertPendingClarification({ platform: "instagram", senderId, mondayItemId: itemId, phone, stage: "trip" });
+  }
+  await sendFirstContactSequence(senderId, effectiveService, trip, phone, phoneInMessage, itemId);
+  return { itemId, classification };
+}
+
+// A lead reaches Monday only through the message that carries her number, so that message must not
+// depend on the classifier (OpenRouter was out of credit on 2026-10-28). When it fails and the text
+// holds a number, the message goes on as one the classifier saw no interest in, number attached:
+// the known, pending, held and bare-number rules then save her as usual. Without a number, the
+// error is thrown as before and the message is retried.
+async function classifyKeepingPhone(input: {
+  messageText: string;
+  senderUsername?: string;
+  senderId?: string;
+}): Promise<Classification> {
+  try {
+    return await classifyLead(input);
+  } catch (err) {
+    const phone = extractPhoneFallback(input.messageText);
+    if (phone === null) throw err;
+    logger.error(
+      { err, senderId: input.senderId },
+      "Classifier failed — continuing with the phone number found in the message",
+    );
+    return {
+      interested: false,
+      service: null,
+      extractedName: null,
+      extractedPhone: phone,
+      confidence: 0,
+      rawResponse: "classifier-unavailable",
+    };
   }
 }
 
@@ -1074,18 +1319,20 @@ export async function recordTripCommentLead(input: {
   commentText: string;
   trip: Trip;
 }): Promise<void> {
-  await dmSuppression.run(true, () =>
-    processClassifiedMessage(
-      { messageText: input.commentText, senderId: input.senderId, senderUsername: input.senderUsername },
-      {
-        interested: true,
-        service: "uman",
-        extractedName: null,
-        extractedPhone: null,
-        confidence: 1,
-        rawResponse: "trip-comment",
-      },
-      { tripHint: input.trip },
+  await runForSender(input.senderId, () =>
+    dmSuppression.run(true, () =>
+      processClassifiedMessage(
+        { messageText: input.commentText, senderId: input.senderId, senderUsername: input.senderUsername },
+        {
+          interested: true,
+          service: "uman",
+          extractedName: null,
+          extractedPhone: null,
+          confidence: 1,
+          rawResponse: "trip-comment",
+        },
+        { tripHint: input.trip },
+      ),
     ),
   );
 }
@@ -1147,7 +1394,19 @@ async function handleCommentFollowUp(
   }
 }
 
-export async function handleIncomingMessage(input: {
+// One sender's messages are handled one at a time: Meta sends each as its own request, so her
+// "אומן" and the phone number a second later would otherwise both read the same state.
+export function handleIncomingMessage(input: {
+  messageText: string;
+  senderId?: string;
+  senderUsername?: string;
+  messageId?: string;
+}): Promise<{ itemId: string | null; classification: Classification }> {
+  const { senderId } = input;
+  return senderId ? runForSender(senderId, () => handleOneMessage(input)) : handleOneMessage(input);
+}
+
+async function handleOneMessage(input: {
   messageText: string;
   senderId?: string;
   senderUsername?: string;
@@ -1178,7 +1437,7 @@ export async function handleIncomingMessage(input: {
     return handleCommentFollowUp({ ...input, senderId }, owed, trip);
   }
 
-  const classification = trip ? triggerClassification(input.messageText) : await classifyLead(input);
+  const classification = trip ? triggerClassification(input.messageText) : await classifyKeepingPhone(input);
 
   if (input.messageId) {
     markMessageProcessed("meta", input.messageId);

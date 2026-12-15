@@ -5,6 +5,12 @@ vi.mock("../../config/db.js", () => ({
   deleteQueuedLead: vi.fn(),
   bumpQueuedLead: vi.fn(),
   expireOldQueuedLeads: vi.fn().mockReturnValue([]),
+  enqueueMondayLead: vi.fn(),
+}));
+
+vi.mock("../../lib/held-leads.js", () => ({
+  holdLead: vi.fn(),
+  deleteHeldLead: vi.fn(),
 }));
 
 vi.mock("../../lib/dedup.js", () => ({
@@ -42,6 +48,7 @@ import { env } from "../../config/env.js";
 import * as db from "../../config/db.js";
 import * as dedup from "../../lib/dedup.js";
 import * as conversation from "../../lib/conversation.js";
+import * as heldLeads from "../../lib/held-leads.js";
 import * as monday from "./monday.service.js";
 import * as webhook from "./monday.webhook.service.js";
 import * as website from "../website/website.service.js";
@@ -215,6 +222,118 @@ describe("drainMondayLeadQueue — paid-board dedup hit", () => {
     await drainMondayLeadQueue();
 
     expect(monday.createLeadRow).not.toHaveBeenCalled();
+    expect(db.deleteQueuedLead).toHaveBeenCalledWith(1);
+  });
+});
+
+describe("drainMondayLeadQueue — what a queued Instagram row carries", () => {
+  it("creates the row dated the day she first wrote, with every message she wrote in one write", async () => {
+    vi.mocked(db.getDueQueuedLeads).mockReturnValue([
+      queuedLead({
+        payload: JSON.stringify({ messages: ["אומן", "0501234567"], inquiryDate: "2026-12-14" }),
+        message_text: "0501234567",
+      }),
+    ]);
+
+    await drainMondayLeadQueue();
+
+    expect(monday.createLeadRow).toHaveBeenCalledWith(
+      expect.objectContaining({ phone: "0501234567", inquiryDate: "2026-12-14" }),
+    );
+    expect(monday.updateLastIgMessage).toHaveBeenCalledWith("new-item-1", ["אומן", "0501234567"]);
+    expect(db.deleteQueuedLead).toHaveBeenCalledWith(1);
+  });
+
+  it("a Monday failure bumps the row for a retry and queues nothing a second time", async () => {
+    vi.mocked(db.getDueQueuedLeads).mockReturnValue([queuedLead()]);
+    vi.mocked(monday.createLeadRow).mockRejectedValue(new Error("HTTP 401"));
+
+    await drainMondayLeadQueue();
+
+    expect(db.enqueueMondayLead).not.toHaveBeenCalled();
+    expect(db.bumpQueuedLead).toHaveBeenCalledWith(1, expect.any(String), 60);
+    expect(db.deleteQueuedLead).not.toHaveBeenCalled();
+  });
+});
+
+describe("drainMondayLeadQueue — an Instagram row without a phone (queued before leads were held)", () => {
+  const noPhone = (overrides: Partial<QueuedLead> = {}) =>
+    queuedLead({
+      phone: null,
+      service: "uman",
+      message_text: "אומן",
+      created_at: "2026-12-10 07:00:00",
+      ...overrides,
+    });
+
+  it("becomes a held lead, with no Monday call at all, and leaves the queue", async () => {
+    vi.mocked(db.getDueQueuedLeads).mockReturnValue([noPhone()]);
+
+    await drainMondayLeadQueue();
+
+    expect(heldLeads.holdLead).toHaveBeenCalledWith({
+      platform: "instagram",
+      senderId: "sender-1",
+      senderUsername: "sender_user",
+      displayName: "Sender User",
+      service: "uman",
+      messages: ["אומן"],
+      firstContactAt: "2026-12-10 07:00:00",
+    });
+    expect(monday.createLeadRow).not.toHaveBeenCalled();
+    expect(monday.getItemBoardAndGroup).not.toHaveBeenCalled();
+    expect(webhook.findLeadOnActiveServiceBoards).not.toHaveBeenCalled();
+    expect(db.deleteQueuedLead).toHaveBeenCalledWith(1);
+  });
+
+  it("keeps the messages a newer row carries in its payload", async () => {
+    vi.mocked(db.getDueQueuedLeads).mockReturnValue([
+      noPhone({ payload: JSON.stringify({ messages: ["היי", "אומן"], inquiryDate: null }) }),
+    ]);
+
+    await drainMondayLeadQueue();
+
+    expect(heldLeads.holdLead).toHaveBeenCalledWith(expect.objectContaining({ messages: ["היי", "אומן"] }));
+  });
+
+  it("an open question moves with her: it is asked again from the held lead, with no Monday item yet", async () => {
+    vi.mocked(db.getDueQueuedLeads).mockReturnValue([
+      noPhone({ service: null, open_clarification: 1, open_clarification_stage: "service" }),
+    ]);
+
+    await drainMondayLeadQueue();
+
+    expect(conversation.upsertPendingClarification).toHaveBeenCalledWith({
+      platform: "instagram",
+      senderId: "sender-1",
+      mondayItemId: "",
+      phone: null,
+      stage: "service",
+      trip: null,
+    });
+  });
+
+  it("a stale mapping is dropped first, and she is then held", async () => {
+    vi.mocked(db.getDueQueuedLeads).mockReturnValue([noPhone()]);
+    vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: "gone", phone: null });
+    vi.mocked(monday.getItemBoardAndGroup).mockResolvedValue(null);
+
+    await drainMondayLeadQueue();
+
+    expect(dedup.deleteKnownSenderByItemId).toHaveBeenCalledWith("gone");
+    expect(heldLeads.holdLead).toHaveBeenCalled();
+    expect(monday.createLeadRow).not.toHaveBeenCalled();
+  });
+
+  it("someone who already has a live row is not held: her message is written to that row as before", async () => {
+    vi.mocked(db.getDueQueuedLeads).mockReturnValue([noPhone()]);
+    vi.mocked(dedup.findKnownSender).mockReturnValue({ monday_item_id: "existing-item", phone: null });
+    vi.mocked(monday.getItemBoardAndGroup).mockResolvedValue({ boardId: "crm-board", groupId: "g", service: null });
+
+    await drainMondayLeadQueue();
+
+    expect(heldLeads.holdLead).not.toHaveBeenCalled();
+    expect(monday.updateLastIgMessage).toHaveBeenCalledWith("existing-item", "אומן");
     expect(db.deleteQueuedLead).toHaveBeenCalledWith(1);
   });
 });

@@ -13,6 +13,7 @@ const KEYS = [
   "IG_MSG_COMMENT_UMAN",
   "IG_MSG_COMMENT_REPLY_BLOCKED",
   "LEAD_SHEET_CSV_URL",
+  "MONDAY_GROUP_NO_PHONE_ID",
 ] as const;
 
 const saved: Partial<Record<(typeof KEYS)[number], string | undefined>> = {};
@@ -71,12 +72,12 @@ describe("env — IG comment trip flow", () => {
     expect(Buffer.byteLength(value, "utf8")).toBe(49);
   });
 
-  it("IG_MSG_COMMENT_UMAN default is the client's exact two lines (176 bytes, ends with U+1FAF6, no link)", async () => {
+  it("IG_MSG_COMMENT_UMAN default is the client's exact two lines (194 bytes, ends with U+1FAF6, no link)", async () => {
     const value = (await loadEnv()).IG_MSG_COMMENT_UMAN;
     expect(value).toBe(
-      "\u05EA\u05D5\u05D3\u05D4 \u05E9\u05E4\u05E0\u05D9\u05EA\u05DD \u05DC\u05DE\u05E9\u05E8\u05D3\u05D9 \u05D0\u05D5 \u05D4\u05E6\u05D3\u05D9\u05E7 \u05E9\u05DC \u05D4\u05E8\u05D1\u05E0\u05D9\u05EA \u05E8\u05D5\u05E0\u05D9\u05EA \u05D1\u05E8\u05E9\n\u05D9\u05E9 \u05DC\u05D4\u05E9\u05D0\u05D9\u05E8 \u05D0\u05EA \u05DE\u05E1\u05E4\u05E8 \u05D4 \u05D8\u05DC\u05E4\u05D5\u05DF \u05D5\u05E0\u05E6\u05D9\u05D2\u05E0\u05D5 \u05D9\u05D7\u05D6\u05D5\u05E8\u05D5 \u05D1\u05D4\u05E7\u05D3\u05DD \u{1FAF6}",
+      "\u05EA\u05D5\u05D3\u05D4 \u05E9\u05E4\u05E0\u05D9\u05EA \u05DC\u05DE\u05E9\u05E8\u05D3\u05D9 \u05D0\u05D5\u05E8 \u05D4\u05E6\u05D3\u05D9\u05E7 \u05E9\u05DC \u05D4\u05E8\u05D1\u05E0\u05D9\u05EA \u05E8\u05D5\u05E0\u05D9\u05EA \u05D1\u05E8\u05E9\n\u05D9\u05E9 \u05DC\u05D4\u05E9\u05D0\u05D9\u05E8 \u05D0\u05EA \u05DE\u05E1\u05E4\u05E8 \u05D4\u05D8\u05DC\u05E4\u05D5\u05DF \u05D5\u05E0\u05D7\u05D6\u05D5\u05E8 \u05D0\u05DC\u05D9\u05D9\u05DA \u05E2\u05DD \u05DB\u05DC \u05D4\u05E4\u05E8\u05D8\u05D9\u05DD \u05D1\u05D4\u05E7\u05D3\u05DD \u{1FAF6}",
     );
-    expect(Buffer.byteLength(value, "utf8")).toBe(176);
+    expect(Buffer.byteLength(value, "utf8")).toBe(194);
     expect(value).not.toContain("{form_link}");
   });
 
@@ -110,3 +111,13 @@ describe("env — lead-form sheets", () => {
     ).toEqual(["https://a.example/s/export?format=csv", "https://b.example/t/export?format=csv&gid=2"]);
   });
 });
+
+describe("env — the retired no-phone group", () => {
+  it("a MONDAY_GROUP_NO_PHONE_ID line left in a server's .env is ignored, not an error", async () => {
+    const env = await loadEnv({ MONDAY_GROUP_NO_PHONE_ID: "new_group29179" });
+
+    expect(env).not.toHaveProperty("MONDAY_GROUP_NO_PHONE_ID");
+    expect(env.MONDAY_GROUP_NEW_LEADS_ID).toBe("new_group29179");
+  });
+});
+

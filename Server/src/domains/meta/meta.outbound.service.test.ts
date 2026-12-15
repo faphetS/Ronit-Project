@@ -362,13 +362,13 @@ describe("sendCommentPrivateReply — no flyer", () => {
   it("kind uman → the client's exact two-line text, real newline, no link", async () => {
     const original = env.IG_MSG_COMMENT_UMAN;
     env.IG_MSG_COMMENT_UMAN =
-      "\u05EA\u05D5\u05D3\u05D4 \u05E9\u05E4\u05E0\u05D9\u05EA\u05DD \u05DC\u05DE\u05E9\u05E8\u05D3\u05D9 \u05D0\u05D5 \u05D4\u05E6\u05D3\u05D9\u05E7 \u05E9\u05DC \u05D4\u05E8\u05D1\u05E0\u05D9\u05EA \u05E8\u05D5\u05E0\u05D9\u05EA \u05D1\u05E8\u05E9\n\u05D9\u05E9 \u05DC\u05D4\u05E9\u05D0\u05D9\u05E8 \u05D0\u05EA \u05DE\u05E1\u05E4\u05E8 \u05D4 \u05D8\u05DC\u05E4\u05D5\u05DF \u05D5\u05E0\u05E6\u05D9\u05D2\u05E0\u05D5 \u05D9\u05D7\u05D6\u05D5\u05E8\u05D5 \u05D1\u05D4\u05E7\u05D3\u05DD \u{1FAF6}";
+      "\u05EA\u05D5\u05D3\u05D4 \u05E9\u05E4\u05E0\u05D9\u05EA \u05DC\u05DE\u05E9\u05E8\u05D3\u05D9 \u05D0\u05D5\u05E8 \u05D4\u05E6\u05D3\u05D9\u05E7 \u05E9\u05DC \u05D4\u05E8\u05D1\u05E0\u05D9\u05EA \u05E8\u05D5\u05E0\u05D9\u05EA \u05D1\u05E8\u05E9\n\u05D9\u05E9 \u05DC\u05D4\u05E9\u05D0\u05D9\u05E8 \u05D0\u05EA \u05DE\u05E1\u05E4\u05E8 \u05D4\u05D8\u05DC\u05E4\u05D5\u05DF \u05D5\u05E0\u05D7\u05D6\u05D5\u05E8 \u05D0\u05DC\u05D9\u05D9\u05DA \u05E2\u05DD \u05DB\u05DC \u05D4\u05E4\u05E8\u05D8\u05D9\u05DD \u05D1\u05D4\u05E7\u05D3\u05DD \u{1FAF6}";
     try {
       const outcome = await sendCommentPrivateReply("c-1", RID, "uman");
       expect(outcome).toBe("sent");
       const text = sentText();
       expect(text).toBe(
-        "תודה שפניתם למשרדי או הצדיק של הרבנית רונית ברש\nיש להשאיר את מספר ה טלפון ונציגנו יחזורו בהקדם 🫶",
+        "תודה שפנית למשרדי אור הצדיק של הרבנית רונית ברש\nיש להשאיר את מספר הטלפון ונחזור אלייך עם כל הפרטים בהקדם 🫶",
       );
       expect(text.split("\n")).toHaveLength(2);
       expect(text.endsWith("🫶")).toBe(true);
