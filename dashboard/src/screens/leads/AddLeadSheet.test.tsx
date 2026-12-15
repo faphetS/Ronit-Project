@@ -1,5 +1,7 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
+import { ToastContext } from "../../ui/toast-context";
 import { describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../data/http/client";
 import type { LeadsService } from "../../data/services";
@@ -70,5 +72,56 @@ describe("AddLeadSheet", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: "פתיחת הליד" }));
     expect(onClose).toHaveBeenCalled();
     await waitFor(() => expect(router.state.location.pathname).toBe("/leads/lead-7"));
+  });
+
+  it("sends once when Enter is pressed twice while the request is pending", async () => {
+    let finish: () => void = () => {};
+    const add = vi.fn<LeadsService["add"]>(
+      (input) =>
+        new Promise((resolve) => {
+          finish = () => resolve(testLead({ id: "lead-8", name: input.name }));
+        }),
+    );
+    const { dialog } = await renderForm(add);
+    await userEvent.type(within(dialog).getByRole("textbox", { name: "שם" }), "דנה טסט");
+    await userEvent.type(within(dialog).getByRole("textbox", { name: "טלפון" }), "050-000-0101");
+    const form = within(dialog).getByRole("button", { name: "הוספה" }).closest("form") as HTMLFormElement;
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+    await waitFor(() => expect(add).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(add).toHaveBeenCalledTimes(1);
+    finish();
+  });
+
+  it("still shows the toast when the sheet is closed before the request ends", async () => {
+    let finish: () => void = () => {};
+    const add = vi.fn<LeadsService["add"]>(
+      (input) =>
+        new Promise((resolve) => {
+          finish = () => resolve(testLead({ id: "lead-8", name: input.name }));
+        }),
+    );
+    const base = await signedInServices();
+    const show = vi.fn(() => "t");
+    let close: () => void = () => {};
+    function Harness() {
+      const [open, setOpen] = useState(true);
+      close = () => setOpen(false);
+      return (
+        <ToastContext.Provider value={{ show, dismiss: () => {} }}>
+          <AddLeadSheet open={open} onClose={() => setOpen(false)} leadHref={(id) => `/leads/${id}`} />
+        </ToastContext.Provider>
+      );
+    }
+    renderApp([{ path: "/leads", element: <Harness /> }], { path: "/leads", services: { ...base, leads: { ...base.leads, add } } });
+    const dialog = await screen.findByRole("dialog", { name: "ליד חדש" });
+    await userEvent.type(within(dialog).getByRole("textbox", { name: "שם" }), "דנה טסט");
+    await userEvent.type(within(dialog).getByRole("textbox", { name: "טלפון" }), "050-000-0101");
+    await userEvent.click(within(dialog).getByRole("button", { name: "הוספה" }));
+    close();
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    finish();
+    await waitFor(() => expect(show).toHaveBeenCalledWith({ message: "נוסף ליד חדש: דנה טסט" }));
   });
 });

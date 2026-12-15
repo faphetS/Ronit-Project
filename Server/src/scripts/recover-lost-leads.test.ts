@@ -27,11 +27,13 @@ import {
   parseLogText,
   readLogLines,
   recoverLostLeads,
+  safeError,
   type IgText,
   type InstagramReads,
   type LostEvents,
   type RecoveryDeps,
 } from "./recover-lost-leads.js";
+import { logger } from "../config/logger.js";
 import { PLACEHOLDER_NAME } from "../domains/leads-intake/lead-intake.text.js";
 import { getCurrentIgToken } from "../domains/meta/meta.token.service.js";
 import { fetchIgProfile } from "../domains/meta/meta.profile.service.js";
@@ -457,6 +459,23 @@ describe("recoverLostLeads", () => {
     ]);
   });
 
+  it("never print a phone number from a database error's detail or message", async () => {
+    const dbError = Object.assign(new Error("duplicate key for 0501230101 violates unique constraint"), {
+      code: "23505",
+      detail: "Key (phone)=(972501230101) already exists.",
+    });
+    const deps = fakeDeps();
+    deps.receiveLead.mockRejectedValue(dbError);
+    deps.recordCall.mockRejectedValue(dbError);
+
+    await recoverLostLeads(lostEvents(), deps, true);
+
+    const logged = JSON.stringify(vi.mocked(logger.error).mock.calls);
+    expect(vi.mocked(logger.error)).toHaveBeenCalled();
+    expect(logged).not.toMatch(/\d{7,}/);
+    expect(logged).toContain("23505");
+  });
+
   it("a save that throws is counted as failed and left unmarked for a later run", async () => {
     const deps = fakeDeps();
     deps.receiveLead.mockRejectedValue(new Error("db down"));
@@ -470,6 +489,15 @@ describe("recoverLostLeads", () => {
     expect(deps.markProcessed).not.toHaveBeenCalled();
   });
 });
+
+describe("safeError", () => {
+  it("safeError keeps the message and code only", () => {
+    const err = Object.assign(new Error("boom"), { code: "XX", detail: "0501230101" });
+    expect(safeError(err)).toEqual({ message: "boom", code: "XX" });
+    expect(safeError("plain")).toEqual({ message: "plain" });
+  });
+});
+
 
 describe("readLogLines", () => {
   it("reads the saved file and the daily logs that can hold lines from `since` on", () => {

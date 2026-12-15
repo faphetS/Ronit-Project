@@ -225,7 +225,7 @@ export const leadsCopy: Widen<typeof he> = {
     source: "Source",
     note: "First note",
     submit: "Add",
-    added: (name) => `${name} was added to the leads`,
+    added: (name) => `New lead added: ${name}`,
     failed: "The lead wasn't added. Try again.",
     exists: "A lead with these details already exists",
     open: "Open lead",
