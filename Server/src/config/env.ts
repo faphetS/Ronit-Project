@@ -97,9 +97,16 @@ const envSchema = z.object({
   // Pause switch for every trip message in the DM flow — the "which trip?" question, the
   // trip reply and its flyer, and the flyer owed after a trip-word comment. Default ON. The
   // VPS sets this to "false" between trips (client asked to stop trip promotion until the
-  // next project is ready); Monday bookkeeping, challah replies and the phone thank-you all
-  // continue. Comments have their own switch (IG_COMMENT_TRIP_ENABLED).
+  // next project is ready); Monday bookkeeping, challah replies, the phone thank-you and the
+  // paused-mode phone ask (IG_UMAN_PHONE_ASK_ENABLED) all continue. Comments have their own
+  // switch (IG_COMMENT_TRIP_ENABLED).
   IG_TRIP_REPLIES_ENABLED: z.string().default("true").transform((v) => v === "true"),
+
+  // Only matters while IG_TRIP_REPLIES_ENABLED is "false": a uman DM without a phone then gets
+  // IG_MSG_COMMENT_UMAN (the client's "leave your number" text, the one commenters get) instead
+  // of silence, at most once per person per 7 days, shared with the comment flow. "false" makes
+  // paused uman DMs fully silent again. No effect while trip replies are on.
+  IG_UMAN_PHONE_ASK_ENABLED: z.string().default("true").transform((v) => v === "true"),
 
   // Gates ONLY the public "we could not message you" reply under a trip comment whose
   // Private-Reply came back blocked. Default TRUE.
@@ -154,10 +161,11 @@ const envSchema = z.object({
     .min(1)
     .default("היי יקירה 🤍\nאצור איתך קשר בהקדם 🙏📞"),
 
-  // Private-Reply DM sent to someone who comments "אומן" on a post. The client's own
-  // wording (2026-12-06, per Shahar), kept verbatim on purpose ("או" without ר, the space
-  // in "ה טלפון", "יחזורו"); no {form_link}. It replaces the 2026-09 teaser that linked to
-  // the outdated orhazadik.online page.
+  // Private-Reply DM sent to someone who comments "אומן" on a post, and — while trip replies
+  // are paused (IG_TRIP_REPLIES_ENABLED=false) — the plain DM to a uman sender with no phone.
+  // The client's own wording (2026-12-06, per Shahar), kept verbatim on purpose ("או" without ר,
+  // the space in "ה טלפון", "יחזורו"); no {form_link}. It replaces the 2026-09 teaser that
+  // linked to the outdated orhazadik.online page.
   IG_MSG_COMMENT_UMAN: z
     .string()
     .min(1)

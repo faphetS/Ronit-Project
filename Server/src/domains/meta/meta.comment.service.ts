@@ -547,28 +547,30 @@ async function recordUmanCommentLead(input: QueuedInput): Promise<void> {
     });
     itemId = created.itemId;
   } catch (err) {
+    // Any failure is deferred, not only a rate limit: her next message is usually a bare phone
+    // number, which is merged into this queue row when she is in it and lost when she is not.
+    enqueueMondayLead({
+      platform: "instagram",
+      senderId: commenterId,
+      senderUsername: commenterUsername,
+      displayName: commenterUsername ?? "IG commenter",
+      phone: null,
+      service: "uman",
+      messageText: commentText,
+      source: "instagram",
+      openClarification: false,
+    });
     if (err instanceof MondayRateLimitError) {
-      enqueueMondayLead({
-        platform: "instagram",
-        senderId: commenterId,
-        senderUsername: commenterUsername,
-        displayName: commenterUsername ?? "IG commenter",
-        phone: null,
-        service: "uman",
-        messageText: commentText,
-        source: "instagram",
-        openClarification: false,
-      });
       logger.warn(
         { err, commentId, commenterId, commenterUsername },
         "IG comment DM sent but Monday row creation rate-limited — deferred to monday_lead_queue",
       );
-      return;
+    } else {
+      logger.error(
+        { err, commentId, commenterId, commenterUsername },
+        "IG comment DM sent but Monday row creation failed — deferred to monday_lead_queue",
+      );
     }
-    logger.error(
-      { err, commentId, commenterId, commenterUsername },
-      "IG comment DM sent but Monday row creation failed — manual recovery needed",
-    );
     return;
   }
 

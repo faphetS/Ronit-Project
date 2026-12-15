@@ -16,6 +16,7 @@ import {
   sendTripAsk,
   pickTripTemplate,
   sendTripReply,
+  sendUmanPhoneAsk,
 } from "./meta.outbound.service.js";
 import { getCurrentIgToken } from "./meta.token.service.js";
 import { AppError } from "../../lib/errors.js";
@@ -156,6 +157,41 @@ describe("sendPhoneThanks", () => {
   it("no flyer", async () => {
     await sendPhoneThanks(RID);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("sendUmanPhoneAsk", () => {
+  it("sends IG_MSG_COMMENT_UMAN with a real newline, no link, no flyer, and resolves true", async () => {
+    const original = env.IG_MSG_COMMENT_UMAN;
+    // The escaped form is how a VPS .env carries a line break.
+    env.IG_MSG_COMMENT_UMAN = "שורה ראשונה\\nשורה שנייה";
+    try {
+      await expect(sendUmanPhoneAsk(RID)).resolves.toBe(true);
+      const text = sentText();
+      expect(text).toBe("שורה ראשונה\nשורה שנייה");
+      expect(text.split("\n")).toHaveLength(2);
+      expect(text).not.toContain("\\n");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      env.IG_MSG_COMMENT_UMAN = original;
+    }
+  });
+
+  it("is the same text the commenters get", async () => {
+    await sendUmanPhoneAsk(RID);
+    expect(sentText()).toBe(render(env.IG_MSG_COMMENT_UMAN));
+    expect(sentText()).not.toContain("{form_link}");
+  });
+
+  it("resolves false when Meta rejects the send", async () => {
+    fetchMock.mockResolvedValue({ ok: false, status: 400, text: async () => "{}" });
+    await expect(sendUmanPhoneAsk(RID)).resolves.toBe(false);
+  });
+
+  it("resolves false when the token is unavailable, without calling Meta", async () => {
+    vi.mocked(getCurrentIgToken).mockRejectedValue(new Error("no token"));
+    await expect(sendUmanPhoneAsk(RID)).resolves.toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 

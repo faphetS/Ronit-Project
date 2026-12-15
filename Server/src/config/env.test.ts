@@ -7,6 +7,7 @@ vi.mock("dotenv", () => ({ default: { config: vi.fn() } }));
 const KEYS = [
   "IG_COMMENT_TRIP_ENABLED",
   "IG_TRIP_REPLIES_ENABLED",
+  "IG_UMAN_PHONE_ASK_ENABLED",
   "IG_COMMENT_BLOCKED_REPLY_ENABLED",
   "IG_MSG_COMMENT_REPLY_SENT",
   "IG_MSG_COMMENT_UMAN",
@@ -46,6 +47,11 @@ describe("env — IG comment trip flow", () => {
   it("IG_TRIP_REPLIES_ENABLED defaults to true, and 'false' pauses every trip DM", async () => {
     expect((await loadEnv()).IG_TRIP_REPLIES_ENABLED).toBe(true);
     expect((await loadEnv({ IG_TRIP_REPLIES_ENABLED: "false" })).IG_TRIP_REPLIES_ENABLED).toBe(false);
+  });
+
+  it("IG_UMAN_PHONE_ASK_ENABLED defaults to true, and 'false' makes paused uman DMs silent again", async () => {
+    expect((await loadEnv()).IG_UMAN_PHONE_ASK_ENABLED).toBe(true);
+    expect((await loadEnv({ IG_UMAN_PHONE_ASK_ENABLED: "false" })).IG_UMAN_PHONE_ASK_ENABLED).toBe(false);
   });
 
   it("IG_COMMENT_BLOCKED_REPLY_ENABLED defaults to true, and 'false' switches it off", async () => {

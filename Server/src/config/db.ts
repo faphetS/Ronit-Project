@@ -558,6 +558,27 @@ export function markUmanCommentDm(commenterId: string): void {
     .run(UMAN_COMMENT_DM_SOURCE, commenterId);
 }
 
+// The paused-mode phone ask in a DM uses the SAME mark as the אומן comment DM, so a person gets
+// that text once per 7 days whichever way she reached us (the DM sender id and the commenter id
+// are the same IGSID). Claimed before the send like claimTripReply; a row older than 7 days is
+// taken over in place. If the send fails, hand the slot back with releaseUmanPhoneAsk.
+export function claimUmanPhoneAsk(senderId: string): boolean {
+  const { changes } = getDb()
+    .prepare(
+      `INSERT INTO processed_webhooks (source, external_id) VALUES (?, ?)
+       ON CONFLICT(source, external_id) DO UPDATE SET processed_at = datetime('now')
+         WHERE processed_at < datetime('now','-7 days')`,
+    )
+    .run(UMAN_COMMENT_DM_SOURCE, senderId);
+  return changes > 0;
+}
+
+export function releaseUmanPhoneAsk(senderId: string): void {
+  getDb()
+    .prepare("DELETE FROM processed_webhooks WHERE source = ? AND external_id = ?")
+    .run(UMAN_COMMENT_DM_SOURCE, senderId);
+}
+
 // One trip reply per person per trip per 24h — a double-tapped trigger word
 // ("כסלו" twice in a minute) must not send the flyer twice. The slot is held from
 // the moment it is claimed, so this is true while a reply is being sent too.

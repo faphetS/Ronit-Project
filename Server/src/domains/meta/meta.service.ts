@@ -48,6 +48,8 @@ import {
   wasTripReplySentRecently,
   claimTripReply,
   releaseTripReply,
+  claimUmanPhoneAsk,
+  releaseUmanPhoneAsk,
   getOwedCommentTrips,
   consumeOwedCommentFlyer,
 } from "../../config/db.js";
@@ -59,6 +61,7 @@ import {
   sendTripAsk,
   sendTripReply,
   sendFlyerImage,
+  sendUmanPhoneAsk,
 } from "./meta.outbound.service.js";
 import { fetchIgProfile } from "./meta.profile.service.js";
 
@@ -201,6 +204,35 @@ async function safeSendTripReply(
   }
 }
 
+// Only while trip replies are paused: a uman sender with no phone still gets one message from
+// us, the client's "leave your number" text, so the number is collected without pitching a trip.
+// The 7-day claim is shared with the אומן comment DM (one such text per person per week, however
+// she reached us) and is taken before the first await, like safeSendTripReply's.
+async function safeSendUmanPhoneAsk(senderId: string): Promise<void> {
+  // Before the claim: a suppressed send must not burn the slot a later real ask needs.
+  if (dmSuppressed(senderId, "sendUmanPhoneAsk")) return;
+  if (env.IG_TRIP_REPLIES_ENABLED) return;
+  if (!env.IG_UMAN_PHONE_ASK_ENABLED) {
+    logger.info({ senderId }, "Uman phone ask disabled — not sent");
+    return;
+  }
+  try {
+    if (!claimUmanPhoneAsk(senderId)) {
+      logger.info({ senderId }, "Uman phone ask already sent in the last 7 days — not resending");
+      return;
+    }
+    try {
+      if (await sendUmanPhoneAsk(senderId)) return;
+    } catch (err) {
+      logger.warn({ err, senderId }, "sendUmanPhoneAsk failed — continuing (non-fatal)");
+    }
+    // The text did not go out: hand the claim back so her next message can still be answered.
+    releaseUmanPhoneAsk(senderId);
+  } catch (err) {
+    logger.warn({ err, senderId }, "Uman phone ask claim bookkeeping failed — continuing (non-fatal)");
+  }
+}
+
 // First-contact DM/question. Shared by the happy-path create and the
 // rate-limited-create catch below. The Uman WhatsApp welcome only fires when
 // a `mondayItemId` is supplied (the normal create path) — a deferred create
@@ -228,10 +260,14 @@ async function sendFirstContactSequence(
     } else {
       await safeSendTripAsk(senderId);
     }
-    // While trip replies are paused, the PHONE_PRESENT trip reply that would have thanked her
-    // for her number does not go out — thank her plainly instead, as the known-sender path does.
-    if (!env.IG_TRIP_REPLIES_ENABLED && phone) {
-      await safeSendPhoneThanks(senderId);
+    // While trip replies are paused, the trip reply that would have thanked her for her number
+    // (or asked for it) does not go out — thank her plainly, or ask for the number, instead.
+    if (!env.IG_TRIP_REPLIES_ENABLED) {
+      if (phone) {
+        await safeSendPhoneThanks(senderId);
+      } else {
+        await safeSendUmanPhoneAsk(senderId);
+      }
     }
   } else {
     await safeSendServiceQuestion(senderId);
@@ -344,14 +380,21 @@ async function resolvePendingTripStage(
     return { itemId: pending.monday_item_id, classification };
   }
 
-  // Paused between trips: close the open question quietly (the phone and re-file above still
-  // happened) and never consult the judge — there is no trip to answer with.
+  // Paused between trips: close the open question without a trip reply (the phone and re-file
+  // above still happened) and never consult the judge — there is no trip to answer with. She
+  // still hears from us once where it helps: thanks for a number she just handed over, or the
+  // phone ask when she is interested and we have none.
   if (!env.IG_TRIP_REPLIES_ENABLED) {
     clearPendingClarification("instagram", input.senderId!);
     logger.info(
       { senderId: input.senderId, mondayItemId: pending.monday_item_id },
-      "Trip replies paused — open trip question closed without a reply",
+      "Trip replies paused — open trip question closed without a trip reply",
     );
+    if (capturedPhone) {
+      await safeSendPhoneThanks(input.senderId!);
+    } else if (!currentPhone && classification.interested) {
+      await safeSendUmanPhoneAsk(input.senderId!);
+    }
     return { itemId: pending.monday_item_id, classification };
   }
 
@@ -546,6 +589,11 @@ async function processClassifiedMessage(
               { senderId: input.senderId, mondayItemId: pending.monday_item_id },
               "Trip replies paused — uman answered, conversation closed without the trip question",
             );
+            if (hasPhone) {
+              await safeSendPhoneThanks(input.senderId!);
+            } else {
+              await safeSendUmanPhoneAsk(input.senderId!);
+            }
           } else if (trip !== null) {
             await safeSendTripReply(input.senderId!, { trip, hasPhone });
             clearPendingClarification("instagram", input.senderId!);
@@ -731,6 +779,13 @@ async function processClassifiedMessage(
           await safeUpdateService(mondayItemId, classification.service);
         }
 
+        // Paused between trips: a known lead asking about uman with no phone on file is asked
+        // for it. `phone` includes one this very message carried, whose thank-you went out
+        // above, so a number handed over never also gets the ask.
+        if (classification.service === "uman" && !phone) {
+          await safeSendUmanPhoneAsk(input.senderId!);
+        }
+
         return { itemId: mondayItemId, classification };
       }
     } catch (err) {
@@ -897,7 +952,10 @@ async function processClassifiedMessage(
 
     return { itemId, classification };
   } catch (err) {
-    if (err instanceof MondayRateLimitError && input.senderId) {
+    // Any Monday failure, not only a rate limit: the row is created BEFORE the reply, so on
+    // 2026-12-06..15 a deleted group and then a dead token cost every new lead its reply and the
+    // lead itself. The drain retries any error with backoff for 7 days, so deferring is safe.
+    if (input.senderId) {
       // Pending needs opening whenever the trip question or the service question
       // is still outstanding — i.e. whenever we're not already fully answered
       // (challah, or uman + known trip). A vague lead can carry a date-trip, so the
@@ -920,10 +978,17 @@ async function processClassifiedMessage(
         openClarificationStage,
       });
 
-      logger.warn(
-        { err, senderId: input.senderId },
-        "Monday rate-limited on new lead creation — deferred to monday_lead_queue",
-      );
+      if (err instanceof MondayRateLimitError) {
+        logger.warn(
+          { err, senderId: input.senderId },
+          "Monday rate-limited on new lead creation — deferred to monday_lead_queue",
+        );
+      } else {
+        logger.error(
+          { err, senderId: input.senderId },
+          "Monday failed on new lead creation — deferred to monday_lead_queue, reply still sent",
+        );
+      }
 
       // No mondayItemId yet, so this skips the welcome (see sendFirstContactSequence) —
       // Monday's own create_item lead-ready webhook fires it once the queue creates the row.

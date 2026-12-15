@@ -257,6 +257,15 @@ export async function sendPhoneThanks(recipientIgsid: string): Promise<void> {
 }
 
 /**
+ * While trip replies are paused: ask a uman sender for her number with the client's own text
+ * (the one commenters get). Resolves true iff the send went out, so the caller can hand back
+ * its once-per-7-days claim when it did not.
+ */
+export async function sendUmanPhoneAsk(recipientIgsid: string): Promise<boolean> {
+  return sendIgMessage(recipientIgsid, env.IG_MSG_COMMENT_UMAN, "UMAN_PHONE_ASK");
+}
+
+/**
  * What a Private-Reply attempt came back as. The values are split by what the caller
  * should do NEXT, not by HTTP status:
  *  - sent            delivered.
