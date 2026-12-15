@@ -1,8 +1,8 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { describe, expect, it, vi } from "vitest";
-import { TestProviders, createTestClient, createTestServices } from "../test/app";
-import { queryKeys, useCopyNow, useImportRun, useOverview, useSession, useAddLeadNote, useAddLeadToGroup, useGroupParticipants, useLead, useSetLeadStatus, useStartGoogle, useVerifyCode } from "./queries";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { TestProviders, createTestClient, createTestServices, signedInAs } from "../test/app";
+import { queryKeys, useCopyNow, useImportRun, useOverview, useSession, useAddLeadNote, useAddLeadToGroup, useFreshLeads, useGroupParticipants, useLead, useLeads, useSetLeadStatus, useStartGoogle, useVerifyCode } from "./queries";
 import type { GroupParticipant, Lead, LeadEvent, MondayCopy } from "./types";
 import { testLead } from "../test/leads";
 
@@ -150,5 +150,90 @@ describe("query hooks", () => {
     await waitFor(() => expect(result.current.people.data).toEqual([]));
     await act(() => result.current.add.mutateAsync({ id: "g1", leadId: "lead-1" }));
     await waitFor(() => expect(result.current.people.data).toHaveLength(1));
+  });
+});
+
+describe("useFreshLeads", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** An open page with a leads list and the overview's numbers, for someone signed in. The test changes `counts`. */
+  async function openPage({ leadAccess = "full" }: { leadAccess?: "full" | "none" } = {}) {
+    const base = await signedInAs("sales");
+    const page = { counts: { all: 3, new: 1, "no-answer": 0, talking: 2, "details-sent": 0, registered: 0, "not-relevant": 0 } };
+    const counts = vi.fn(async () => ({ ...page.counts }));
+    const list = vi.fn(async () => [testLead()]);
+    const stats = vi.fn(base.overview.stats);
+    const permissions = async () =>
+      (await base.users.permissions()).map((row) => (row.area === "leads" ? { ...row, access: { ...row.access, sales: leadAccess } } : row));
+    const services = {
+      ...base,
+      leads: { ...base.leads, counts, list },
+      overview: { ...base.overview, stats },
+      users: { ...base.users, permissions },
+    };
+    const client = createTestClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <TestProviders services={services} client={client}>
+        {children}
+      </TestProviders>
+    );
+    const hook = renderHook(
+      () => {
+        useFreshLeads();
+        return { leads: useLeads(), overview: useOverview(), move: useSetLeadStatus() };
+      },
+      { wrapper },
+    );
+    await waitFor(() => expect(hook.result.current.leads.isSuccess && hook.result.current.overview.isSuccess).toBe(true));
+    await waitFor(() => expect(client.getQueryData(queryKeys.permissions)).toBeDefined());
+    return { page, services, counts, list, stats, hook, checkAgain: () => act(() => client.refetchQueries({ queryKey: queryKeys.leadCounts })) };
+  }
+
+  it("loads the leads and the overview again when a lead came in, and only then", async () => {
+    const { page, counts, list, stats, checkAgain } = await openPage();
+    await waitFor(() => expect(counts).toHaveBeenCalledTimes(1));
+    await checkAgain();
+    expect(counts).toHaveBeenCalledTimes(2);
+    expect(list).toHaveBeenCalledTimes(1);
+
+    page.counts = { ...page.counts, all: 4, new: 2 };
+    await checkAgain();
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(stats).toHaveBeenCalledTimes(2));
+    await checkAgain();
+    expect(list).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks again every minute", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { counts } = await openPage();
+    await waitFor(() => expect(counts).toHaveBeenCalledTimes(1));
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(counts).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves the lists alone while a status move is out, so the card doesn't jump back", async () => {
+    const { page, services, counts, list, hook, checkAgain } = await openPage();
+    await waitFor(() => expect(counts).toHaveBeenCalledTimes(1));
+    let answer!: (lead: Lead) => void;
+    services.leads.setStatus = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    act(() => hook.result.current.move.mutate({ id: testLead().id, status: "registered" }));
+    await waitFor(() => expect(answer).toBeDefined());
+    page.counts = { ...page.counts, all: 4, new: 2 };
+    await checkAgain();
+    expect(list).toHaveBeenCalledTimes(1);
+    await act(async () => answer(testLead({ status: "registered" })));
+    await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(1));
+  });
+
+  it("never asks for someone whose role doesn't open leads", async () => {
+    const { counts } = await openPage({ leadAccess: "none" });
+    await act(async () => {});
+    expect(counts).not.toHaveBeenCalled();
   });
 });
