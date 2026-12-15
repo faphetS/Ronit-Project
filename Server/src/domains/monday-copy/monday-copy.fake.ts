@@ -117,7 +117,7 @@ export interface FakeMonday {
   fail?: Error;
 }
 
-/** Answers the reader's five queries from `boards`, 2 rows and 1 note per page to exercise paging, and the lead status mirror's label writes. */
+/** Answers the reader's queries from `boards`, 2 rows and 1 note per page to exercise paging (the 2 rows changed last, for the recent ones), and the lead status mirror's label writes. */
 export function fakeMonday(boards: FakeBoard[]): FakeMonday {
   const fake: FakeMonday = { boards, calls: [], writes: [], gql: undefined as unknown as Gql };
   const rowJson = (row: FakeRow) => ({
@@ -143,6 +143,26 @@ export function fakeMonday(boards: FakeBoard[]): FakeMonday {
       row.values[String(variables.columnId)] = label ?? "";
       fake.writes.push({ boardId: String(variables.boardId), itemId: row.id, columnId: String(variables.columnId), label });
       return { change_column_value: { id: row.id } };
+    }
+    if (query.includes("__last_updated__")) {
+      fake.calls.push("recent");
+      const board = find((variables.ids as string[])[0]);
+      if (!board) return { boards: [] };
+      const newest = [...board.rows].sort((a, b) => Date.parse(b.updated) - Date.parse(a.updated)).slice(0, 2);
+      return {
+        boards: [
+          {
+            id: board.id,
+            name: board.name,
+            updated_at: "2026-05-28T00:00:00Z",
+            items_count: board.rows.length,
+            columns: board.columns,
+            groups: board.groups,
+            items_page: { items: newest.map(rowJson) },
+            updates: board.notes.slice(0, 100),
+          },
+        ],
+      };
     }
     if (query.includes("state: active")) {
       fake.calls.push("list");

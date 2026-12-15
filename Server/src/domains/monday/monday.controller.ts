@@ -13,6 +13,7 @@ import {
 import { moveClosedItem } from "./monday.webhook.service.js";
 import { getItemServiceAndPhone } from "./monday.service.js";
 import { maybeSendUmanWelcome } from "../whatsapp/uman-welcome.service.js";
+import { leadChangedInMonday } from "../monday-copy/monday-copy.cron.js";
 
 export async function handleWebhook(
   req: Request,
@@ -94,6 +95,7 @@ export async function handleLeadReady(req: Request, res: Response): Promise<void
   }
 
   const { pulseId } = parsed.data.event;
+  leadChangedInMonday();
 
   try {
     const row = await getItemServiceAndPhone(String(pulseId));

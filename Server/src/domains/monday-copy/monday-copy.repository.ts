@@ -110,8 +110,8 @@ const UNCHANGED_SINCE_CRM = `(leads.status_changed_at IS NOT NULL
   AND leads.monday_group = EXCLUDED.monday_group
   AND leads.contact_status IS NOT DISTINCT FROM EXCLUDED.contact_status)`;
 
-/** Upserts a CRM board's leads, and hides the ones no longer on it (or without a phone now). */
-export async function saveLeads(tx: Queryable, boardId: string, leads: LeadRecord[], now: Date): Promise<void> {
+/** Adds these leads, or updates them. Every other lead stays as it is. `now` is when the copy began reading. */
+export async function upsertLeads(tx: Queryable, leads: LeadRecord[], now: Date): Promise<void> {
   const rows = leads.map((lead) => ({
     monday_item_id: lead.mondayItemId,
     monday_board_id: lead.mondayBoardId,
@@ -159,10 +159,31 @@ export async function saveLeads(tx: Queryable, boardId: string, leads: LeadRecor
       [JSON.stringify(rows), now],
     );
   }
+}
+
+/** Upserts every lead of a CRM board, and hides the ones no longer on it (or without a phone now). */
+export async function saveLeads(tx: Queryable, boardId: string, leads: LeadRecord[], now: Date): Promise<void> {
+  await upsertLeads(tx, leads, now);
   await tx.query(
     "UPDATE leads SET removed_at = $3 WHERE monday_board_id = $1 AND removed_at IS NULL AND monday_item_id <> ALL($2::text[])",
     [boardId, leads.map((lead) => lead.mondayItemId), now],
   );
+}
+
+/** Adds the notes that are on these rows, and returns them. A note already saved stays, or takes the new text with `overwrite`. */
+export async function addNotes(tx: Queryable, boardId: string, notes: MondayNote[], rowIds: string[], overwrite = false): Promise<MondayNote[]> {
+  const onBoard = new Set(rowIds);
+  const kept = notes.filter((note) => onBoard.has(note.itemId));
+  if (kept.length > 0) {
+    await tx.query(
+      `INSERT INTO monday_notes (id, monday_item_id, board_id, at, author, body)
+       SELECT r.id, r.item_id, $2, r.at, r.author, r.body
+       FROM jsonb_to_recordset($1::jsonb) AS r(id text, item_id text, at timestamptz, author text, body text)
+       ON CONFLICT (id) DO ${overwrite ? "UPDATE SET monday_item_id = EXCLUDED.monday_item_id, board_id = EXCLUDED.board_id, at = EXCLUDED.at, author = EXCLUDED.author, body = EXCLUDED.body" : "NOTHING"}`,
+      [JSON.stringify(kept.map((note) => ({ id: note.id, item_id: note.itemId, at: note.at, author: note.author, body: note.body }))), boardId],
+    );
+  }
+  return kept;
 }
 
 /**
@@ -172,17 +193,7 @@ export async function saveLeads(tx: Queryable, boardId: string, leads: LeadRecor
  * the new text, and notes deleted there go.
  */
 export async function saveNotes(tx: Queryable, boardId: string, notes: MondayNote[], rowIds: string[], everyNote: boolean): Promise<void> {
-  const onBoard = new Set(rowIds);
-  const kept = notes.filter((note) => onBoard.has(note.itemId));
-  if (kept.length > 0) {
-    await tx.query(
-      `INSERT INTO monday_notes (id, monday_item_id, board_id, at, author, body)
-       SELECT r.id, r.item_id, $2, r.at, r.author, r.body
-       FROM jsonb_to_recordset($1::jsonb) AS r(id text, item_id text, at timestamptz, author text, body text)
-       ON CONFLICT (id) DO ${everyNote ? "UPDATE SET monday_item_id = EXCLUDED.monday_item_id, board_id = EXCLUDED.board_id, at = EXCLUDED.at, author = EXCLUDED.author, body = EXCLUDED.body" : "NOTHING"}`,
-      [JSON.stringify(kept.map((note) => ({ id: note.id, item_id: note.itemId, at: note.at, author: note.author, body: note.body }))), boardId],
-    );
-  }
+  const kept = await addNotes(tx, boardId, notes, rowIds, everyNote);
   if (everyNote) {
     await tx.query("DELETE FROM monday_notes WHERE board_id = $1 AND id <> ALL($2::text[])", [boardId, kept.map((note) => note.id)]);
   } else {

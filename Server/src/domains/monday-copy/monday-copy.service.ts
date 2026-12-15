@@ -6,6 +6,7 @@ import { MondayRateLimitError } from "../monday/monday.client.js";
 import { classifyBoard, toLeads, toTrips, type BoardKind, type BoardSnapshot, type CrmBoardIds, type MondayNote } from "./monday-copy.mapping.js";
 import { mondayReader, type Gql, type MondayReader } from "./monday-copy.reader.js";
 import {
+  addNotes,
   copyTotals,
   removeBoard,
   saveBoard,
@@ -14,6 +15,7 @@ import {
   saveTrips,
   storedBoards,
   tidyCustomers,
+  upsertLeads,
   type CopyTotals,
 } from "./monday-copy.repository.js";
 
@@ -121,6 +123,18 @@ let running = false;
 /** Whether a copy is running in this process. */
 export function copyRunning(): boolean {
   return running;
+}
+
+let turn: Promise<unknown> = Promise.resolve();
+
+/**
+ * One copy at a time, in the order asked. A full copy hides the leads it didn't read, so one that
+ * came in while it was reading has to be written after it.
+ */
+function inTurn<T>(job: () => Promise<T>): Promise<T> {
+  const mine = turn.then(job);
+  turn = mine.catch(() => undefined);
+  return mine;
 }
 
 interface NotesRead {
@@ -234,7 +248,7 @@ async function performRun(deps: CopyDeps, runId: string, trigger: CopyTrigger): 
     let totals: CopyTotals | null = null;
     let error: string | null = null;
     try {
-      boardsRead = await copyBoards(deps, reader);
+      boardsRead = await inTurn(() => copyBoards(deps, reader));
       totals = await copyTotals(deps.db);
       logger.info({ runId, trigger, boardsRead, calls: reader.calls(), totals }, "Monday copy done");
     } catch (err) {
@@ -252,6 +266,37 @@ async function performRun(deps: CopyDeps, runId: string, trigger: CopyTrigger): 
   } finally {
     running = false;
   }
+}
+
+/**
+ * The leads added or changed last in Monday and their notes, in one call, so they're here minutes
+ * (or with Monday's notice, seconds) later instead of at the next full copy. It only adds and
+ * updates: leads that left the board, trips and older changes wait for the full copy. Not recorded
+ * as a run. Returns how many leads it saved; null when it copied nothing, before the first full
+ * copy or when it failed. Never throws.
+ */
+export function copyRecentLeads(deps: CopyDeps): Promise<number | null> {
+  return inTurn(async () => {
+    try {
+      const boardId = deps.boards.crm;
+      const stored = (await storedBoards(deps.db)).get(boardId);
+      if (!stored?.copiedAt || stored.removedAt !== null) return null;
+      const at = deps.now();
+      const recent = await mondayReader(deps.gql, 1).readRecent(boardId);
+      if (!recent) return null;
+      const { leads, withoutPhone } = toLeads({ board: { ...recent.board, kind: "crm" }, columns: recent.columns, groups: recent.groups, rows: recent.rows });
+      await deps.db.transaction(async (tx) => {
+        await upsertLeads(tx, leads, at);
+        await addNotes(tx, boardId, recent.notes, recent.rows.map((row) => row.id));
+      });
+      logger.info({ leads: leads.length, withoutPhone }, "Monday copy: recent leads done");
+      return leads.length;
+    } catch (err) {
+      if (err instanceof MondayRateLimitError) logger.warn({ err }, "Monday copy: recent leads skipped, Monday is limiting calls");
+      else logger.error({ err }, "Monday copy: recent leads failed");
+      return null;
+    }
+  });
 }
 
 /** One copy, start to finish; a failure is recorded on the run. Refuses (409) while another copy is running. */

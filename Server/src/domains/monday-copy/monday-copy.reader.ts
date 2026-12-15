@@ -14,8 +14,10 @@ export class CopyCallLimitError extends AppError {
 const ROWS_PER_CALL = 500;
 const NOTES_PER_CALL = 100;
 const ITEMS_PER_CALL = 100;
+const RECENT_ROWS = 100;
 
 const ROW_FIELDS = "id name created_at updated_at group { id } column_values { id text }";
+const FEED_NOTE_FIELDS = "id item_id created_at text_body creator { name }";
 
 interface RawRow {
   id: string;
@@ -31,10 +33,35 @@ interface RawPage {
   items: RawRow[];
 }
 
+/** A note in a board's feed. */
+interface RawFeedNote {
+  id: string;
+  item_id: string | null;
+  created_at: string;
+  text_body: string | null;
+  creator: { name: string } | null;
+}
+
+/** Null for a note with no text, or on no row. */
+function toFeedNote(raw: RawFeedNote): MondayNote | null {
+  const body = raw.text_body?.trim();
+  if (!raw.item_id || !body) return null;
+  return { id: String(raw.id), itemId: String(raw.item_id), at: raw.created_at, author: raw.creator?.name ?? null, body };
+}
+
 function toRow(raw: RawRow): MondayRow {
   const values: Record<string, string> = {};
   for (const value of raw.column_values) if (value.text) values[value.id] = value.text;
   return { id: raw.id, name: raw.name ?? "", groupId: raw.group?.id ?? "", createdAt: raw.created_at, updatedAt: raw.updated_at, values };
+}
+
+/** What changed last on a board: its 100 newest rows and 100 newest notes, with the columns and groups to read them by. */
+export interface RecentRows {
+  board: MondayBoardInfo;
+  columns: MondayColumn[];
+  groups: MondayGroup[];
+  rows: MondayRow[];
+  notes: MondayNote[];
 }
 
 export interface MondayReader {
@@ -53,6 +80,8 @@ export interface MondayReader {
   readNotes(boardId: string, since: Date | null, maxCalls: number): Promise<{ notes: MondayNote[]; complete: boolean }>;
   /** Every note of these rows, from each row itself, 100 rows per call. Exact, but a call per 100 rows. */
   readItemNotes(itemIds: string[]): Promise<MondayNote[]>;
+  /** The rows added or changed last on a board, in one call. Null when Monday doesn't show the board. */
+  readRecent(boardId: string): Promise<RecentRows | null>;
 }
 
 /** Reads Ronit's boards; read-only. Stops the whole copy at `maxCalls`. */
@@ -110,12 +139,10 @@ export function mondayReader(gql: Gql, maxCalls: number): MondayReader {
       const sinceMs = since?.getTime() ?? Number.NEGATIVE_INFINITY;
       const notes: MondayNote[] = [];
       for (let page = 1; page <= maxNoteCalls; page += 1) {
-        const data = await call<{
-          boards: Array<{ updates: Array<{ id: string; item_id: string | null; created_at: string; text_body: string | null; creator: { name: string } | null }> }>;
-        }>(`query ($ids: [ID!], $page: Int!) { boards(ids: $ids) { updates(limit: ${NOTES_PER_CALL}, page: $page) { id item_id created_at text_body creator { name } } } }`, {
-          ids: [boardId],
-          page,
-        });
+        const data = await call<{ boards: Array<{ updates: RawFeedNote[] }> }>(
+          `query ($ids: [ID!], $page: Int!) { boards(ids: $ids) { updates(limit: ${NOTES_PER_CALL}, page: $page) { ${FEED_NOTE_FIELDS} } } }`,
+          { ids: [boardId], page },
+        );
         const updates = data.boards[0]?.updates ?? [];
         let reachedKnown = false;
         for (const update of updates) {
@@ -123,9 +150,8 @@ export function mondayReader(gql: Gql, maxCalls: number): MondayReader {
             reachedKnown = true;
             continue;
           }
-          const body = update.text_body?.trim();
-          if (!update.item_id || !body) continue;
-          notes.push({ id: String(update.id), itemId: String(update.item_id), at: update.created_at, author: update.creator?.name ?? null, body });
+          const note = toFeedNote(update);
+          if (note) notes.push(note);
         }
         if (reachedKnown || updates.length < NOTES_PER_CALL) return { notes, complete: true };
       }
@@ -148,6 +174,35 @@ export function mondayReader(gql: Gql, maxCalls: number): MondayReader {
         }
       }
       return notes;
+    },
+
+    async readRecent(boardId) {
+      const data = await call<{
+        boards: Array<{
+          id: string;
+          name: string;
+          updated_at: string | null;
+          items_count: number | null;
+          columns: MondayColumn[];
+          groups: MondayGroup[];
+          items_page: { items: RawRow[] };
+          updates: RawFeedNote[];
+        }>;
+      }>(
+        `query ($ids: [ID!]) { boards(ids: $ids) { id name updated_at items_count columns { id title } groups { id title }
+          items_page(limit: ${RECENT_ROWS}, query_params: { order_by: [{ column_id: "__last_updated__", direction: desc }] }) { items { ${ROW_FIELDS} } }
+          updates(limit: ${NOTES_PER_CALL}) { ${FEED_NOTE_FIELDS} } } }`,
+        { ids: [boardId] },
+      );
+      const board = data.boards[0];
+      if (!board) return null;
+      return {
+        board: { id: String(board.id), name: board.name, updatedAt: board.updated_at, items: board.items_count ?? 0 },
+        columns: board.columns,
+        groups: board.groups,
+        rows: board.items_page.items.map(toRow),
+        notes: board.updates.flatMap((update) => toFeedNote(update) ?? []),
+      };
     },
   };
 }
