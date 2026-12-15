@@ -240,18 +240,36 @@ export async function moveClosedItem(
 }
 
 /**
+ * How the close flow's CRM move tries again: a full copy can hold the copy's lock longer than one try waits (5 s), so
+ * it tries up to 6 times, 10 s apart. Tests shorten the wait.
+ */
+export const CRM_FOLLOW_RETRY = { attempts: 6, waitMs: 10_000 };
+
+/**
  * Her CRM lead leaves the closed row for the trip's new row, as registered, and keeps the old row as an earlier one,
  * so its notes still show and the copy never makes it a lead again (spec 2026-12-15). It runs once Monday's move is
- * done, and nobody waits for it: a CRM failure (down, or a lock not free within seconds) is only logged. Never rejects.
+ * done, and nobody waits for it. A failed try (the CRM down, or the copy's lock not free within 5 s) is tried again
+ * (CRM_FOLLOW_RETRY); after the last one the failure is logged as an error, with the row ids only. Never rejects.
  */
 async function followIntoTrip(sourceItemId: number, targetItemId: string, targetBoardId: string): Promise<void> {
-  try {
-    const db = await crmDatabase();
-    if (!db) return;
-    const leadId = await followClosedRow(db, String(sourceItemId), targetItemId, targetBoardId);
-    logger.info({ sourceItemId, targetItemId, leadId }, leadId ? "CRM lead follows the closed row into its trip" : "No CRM lead follows the closed row");
-  } catch (err) {
-    logger.error({ err, sourceItemId, targetItemId }, "CRM lead couldn't follow the closed row; Monday's move is done");
+  const rows = { sourceItemId, targetItemId };
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const db = await crmDatabase();
+      if (!db) return;
+      const leadId = await followClosedRow(db, String(sourceItemId), targetItemId, targetBoardId);
+      logger.info({ ...rows, leadId, attempt }, leadId ? "CRM lead follows the closed row into its trip" : "No CRM lead follows the closed row");
+      return;
+    } catch (err) {
+      // The reason only: the rows' ids say which move it was, and nothing about her goes in the log.
+      const reason = err instanceof Error ? err.message : String(err);
+      if (attempt >= CRM_FOLLOW_RETRY.attempts) {
+        logger.error({ ...rows, attempts: attempt, reason }, "CRM lead couldn't follow the closed row after every try; Monday's move is done");
+        return;
+      }
+      logger.warn({ ...rows, attempt, reason }, "CRM lead couldn't follow the closed row yet; trying again");
+      await new Promise((resolve) => setTimeout(resolve, CRM_FOLLOW_RETRY.waitMs));
+    }
   }
 }
 

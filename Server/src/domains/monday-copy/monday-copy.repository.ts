@@ -329,7 +329,8 @@ export async function linkNewRows(
  * It runs after Monday's delete, never waited for (monday.webhook.service.ts), so a full copy may have seen her row
  * gone first and hidden her lead (hideUnworked): she's booked, so she comes back. It takes the copy's lock alone
  * (lockLeadWrites), so it can't land between a copy's read of the earlier rows and its insert, and it gives up within
- * seconds rather than hold a connection: a lock that isn't free in 5 s, or a statement that takes 15 s, fails it.
+ * seconds rather than hold a connection: a lock that isn't free in 5 s, or a statement that takes 15 s, fails it. The
+ * close flow then tries again a little later (CRM_FOLLOW_RETRY in monday.webhook.service.ts).
  */
 export async function followClosedRow(db: Db, fromItemId: string, toItemId: string, toBoardId: string): Promise<string | null> {
   return db.transaction(async (tx) => {

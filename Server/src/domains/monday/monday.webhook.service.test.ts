@@ -18,6 +18,7 @@ const crm = vi.hoisted(() => ({ db: null as unknown }));
 vi.mock("../../db/startup.js", () => ({ crmDatabase: vi.fn(async () => crm.db) }));
 
 import {
+  CRM_FOLLOW_RETRY,
   getCurrentUmanBoardState,
   invalidateUmanStateCache,
   findLeadOnActiveServiceBoards,
@@ -134,18 +135,22 @@ describe("moveClosedItem: her CRM lead follows the row into the trip (spec 2026-
   let db: TestDb;
   /** What Monday was asked to do, in order; at the delete, the row her lead followed then. */
   let steps: string[];
+  /** The tries the server makes, before the tests here shorten the wait between them. */
+  const retry = { ...CRM_FOLLOW_RETRY };
 
   beforeAll(async () => {
     db = await createTestDb();
   }, TEST_DB_TIMEOUT_MS);
   afterAll(async () => {
     crm.db = null;
+    Object.assign(CRM_FOLLOW_RETRY, retry);
     await db.close();
   });
   beforeEach(async () => {
     await db.reset();
     crm.db = db;
     steps = [];
+    CRM_FOLLOW_RETRY.waitMs = 5;
     // A closed Uman row on the leads board, an active Uman board, and the two writes: the new row, then the delete.
     mockGql.mockImplementation(async (query: string, variables: Record<string, unknown> = {}) => {
       if (query.includes("create_item")) {
@@ -233,9 +238,43 @@ describe("moveClosedItem: her CRM lead follows the row into the trip (spec 2026-
     await vi.waitFor(async () => expect(await leadRow(id)).toEqual([followed]));
   });
 
-  it("moves the row when the CRM fails, and logs it", async () => {
+  it("tries the CRM move up to 6 times, 10 s apart", () => {
+    expect(retry).toEqual({ attempts: 6, waitMs: 10_000 });
+  });
+
+  it("tries the CRM move again when a copy holds the lock past its 5 s, and Monday never waits for it", async () => {
+    const id = await seedLead();
+    CRM_FOLLOW_RETRY.waitMs = 300;
+    const order: string[] = [];
+    let tries = 0;
+    const busy: Db = {
+      ...db,
+      transaction: async (fn) => {
+        tries += 1;
+        if (tries === 1) throw Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" });
+        order.push("CRM move tried again");
+        return db.transaction(fn);
+      },
+    };
+    crm.db = busy;
+
+    expect(await moveClosedItem(7001)).toMatchObject({ moved: true, targetItemId: "9001" });
+    order.push("Monday's move answered");
+
+    expect(steps).toEqual(["create_item", "delete_item 7001, her lead on 7001"]);
+    expect(await leadRow(id)).toEqual([expect.objectContaining({ monday_item_id: "7001", status: "talking" })]);
+    await vi.waitFor(async () => expect(await leadRow(id)).toEqual([followed]), { timeout: 5_000 });
+    expect(order).toEqual(["Monday's move answered", "CRM move tried again"]);
+    expect(tries).toBe(2);
+    expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({ sourceItemId: 7001, targetItemId: "9001", attempt: 1 }), expect.stringContaining("CRM"));
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it("moves the row when the CRM fails, tries 6 times, then logs an error with the row ids and no phone", async () => {
     await seedLead();
+    let tries = 0;
     const refused = async (): Promise<never> => {
+      tries += 1;
       throw new Error("connection refused");
     };
     const failing: Db = { query: refused, exec: refused, transaction: refused };
@@ -245,8 +284,15 @@ describe("moveClosedItem: her CRM lead follows the row into the trip (spec 2026-
 
     expect(steps).toEqual(["create_item", "delete_item 7001, her lead on 7001"]);
     await vi.waitFor(() =>
-      expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({ sourceItemId: 7001, targetItemId: "9001" }), expect.stringContaining("CRM")),
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({ sourceItemId: 7001, targetItemId: "9001", attempts: 6 }),
+        expect.stringContaining("CRM"),
+      ),
     );
+    expect(tries).toBe(6);
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledTimes(5);
+    expect(JSON.stringify(vi.mocked(logger.error).mock.calls)).not.toMatch(/500000101/);
   });
 
   it("never writes the CRM when Monday's delete fails", async () => {
