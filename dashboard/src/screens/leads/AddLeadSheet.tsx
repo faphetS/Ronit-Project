@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useNavigate } from "react-router";
 import { useCopy } from "../../content/locale";
 import { useAddLead } from "../../data/queries";
@@ -67,24 +67,41 @@ function AddLeadForm({ onClose, leadHref }: Omit<AddLeadSheetProps, "open">) {
   ];
   const sources: SelectChipOption<LeadSource>[] = FORM_SOURCES.map((source) => ({ value: source, label: copy.sources[source] }));
 
-  const submit = (event: FormEvent<HTMLFormElement>) => {
+  // False once the sheet is closed: the request goes on, and its result then reaches her as a toast.
+  const sending = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    // The ref closes the gap before the mutation reports it is pending.
+    if (add.isPending || sending.current) return;
     const result = newLeadFrom(draft);
     if ("problem" in result) {
       setMessage(text.problems[result.problem]);
       return;
     }
-    add.mutate(result.lead, {
-      onSuccess: (lead) => {
-        toast.show({ message: text.added(lead.name) });
-        onClose();
-      },
-      onError: (error) => {
-        const id = existingLeadId(error);
-        setExisting(id);
-        setMessage(id ? text.exists : text.failed);
-      },
-    });
+    sending.current = true;
+    try {
+      const lead = await add.mutateAsync(result.lead);
+      toast.show({ message: text.added(lead.name) });
+      if (mounted.current) onClose();
+    } catch (error) {
+      if (!mounted.current) {
+        toast.show({ message: existingLeadId(error) ? text.exists : text.failed, tone: "warning" });
+        return;
+      }
+      const id = existingLeadId(error);
+      setExisting(id);
+      setMessage(id ? text.exists : text.failed);
+    } finally {
+      sending.current = false;
+    }
   };
   const openExisting = (id: string) => {
     onClose();
@@ -92,7 +109,7 @@ function AddLeadForm({ onClose, leadHref }: Omit<AddLeadSheetProps, "open">) {
   };
 
   return (
-    <form onSubmit={submit} noValidate className="flex flex-col gap-3.5">
+    <form onSubmit={(event) => void submit(event)} noValidate className="flex flex-col gap-3.5">
       <Field label={text.name} icon="user" name="lead-name" autoComplete="off" maxLength={NAME_MAX} onPaper value={draft.name} onChange={(name) => change({ name })} />
       <Field
         label={text.phone}

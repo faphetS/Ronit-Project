@@ -1,4 +1,4 @@
-import { screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../data/http/client";
@@ -103,6 +103,26 @@ describe("LeadAddPhone", () => {
     await userEvent.click(screen.getByRole("button", { name: "שמירת הטלפון" }));
     expect(await screen.findByRole("link", { name: "פתיחת הליד" })).toHaveAttribute("href", "/leads/lead-7");
     expect(screen.getByRole("status")).toHaveTextContent("כבר יש ליד עם הפרטים האלה");
+  });
+
+  it("sends once when the form is submitted twice while the request is pending", async () => {
+    let finish: () => void = () => {};
+    const addPhone = vi.fn<LeadsService["addPhone"]>(
+      (id, phone) =>
+        new Promise((resolve) => {
+          finish = () => resolve(testLead({ ...NO_PHONE, id, phone }));
+        }),
+    );
+    renderApp([{ path: "/", element: <LeadAddPhone lead={NO_PHONE} surface="card" /> }], { services: await servicesWith(addPhone) });
+    await userEvent.click(await screen.findByRole("button", { name: "הוספת טלפון" }));
+    await userEvent.type(screen.getByRole("textbox", { name: "מספר טלפון" }), "050-000-0101");
+    const form = screen.getByRole("form", { name: "הוספת טלפון" });
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+    await waitFor(() => expect(addPhone).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(addPhone).toHaveBeenCalledTimes(1);
+    finish();
   });
 
   it("isn't there for a lead who has a phone", async () => {

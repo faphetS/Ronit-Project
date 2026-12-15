@@ -207,6 +207,19 @@ export function israelDayMonth(ms: number): string {
   return `${Number(day)}.${Number(month)}`;
 }
 
+/**
+ * What a log line may say about an error: its message and code, never the whole object. A Postgres error's `detail`
+ * can hold a full phone number ("Key (phone)=(...) already exists"), so the detail is left out and any long run of
+ * digits in the message is hidden too.
+ */
+export function safeError(err: unknown): { message: string; code?: string } {
+  const source = err as { message?: unknown; code?: unknown } | null;
+  const raw = typeof source?.message === "string" ? source.message : String(err);
+  const out: { message: string; code?: string } = { message: raw.replace(/\+?\d[\d\s().-]{5,}\d/g, "[number]") };
+  if (typeof source?.code === "string" || typeof source?.code === "number") out.code = String(source.code);
+  return out;
+}
+
 /** A phone for the logs and the report: its first three and last two digits only. */
 export function maskPhone(phone: string | null): string | null {
   if (!phone) return null;
@@ -323,7 +336,7 @@ export async function recoverLostLeads(
       return await fn();
     } catch (err) {
       report.igReadFailed += 1;
-      logger.warn({ err, what, id }, "Lost-leads recovery: Instagram read failed — going on with what the logs hold");
+      logger.warn({ err: safeError(err), what, id }, "Lost-leads recovery: Instagram read failed — going on with what the logs hold");
       return null;
     }
   }
@@ -351,7 +364,7 @@ export async function recoverLostLeads(
       return { kind: "saved", leadId: result.leadId };
     } catch (err) {
       counts.failed += 1;
-      logger.error({ err, ...logged }, "Lost-leads recovery: the save failed — a later run tries again");
+      logger.error({ err: safeError(err), ...logged }, "Lost-leads recovery: the save failed — a later run tries again");
       return { kind: "failed" };
     }
   }
@@ -437,7 +450,7 @@ export async function recoverLostLeads(
         try {
           await deps.receiveLead({ source: "instagram", instagram, message, quiet: true });
         } catch (err) {
-          logger.warn({ err, senderId }, "Lost-leads recovery: adding one of her messages failed (non-fatal)");
+          logger.warn({ err: safeError(err), senderId }, "Lost-leads recovery: adding one of her messages failed (non-fatal)");
         }
       }
     }
@@ -494,7 +507,7 @@ export async function recoverLostLeads(
       deps.markProcessed(CALL_MARK, event.callId);
     } catch (err) {
       counts.failed += 1;
-      logger.error({ err, ...logged }, "Lost-leads recovery: the call failed — a later run tries again");
+      logger.error({ err: safeError(err), ...logged }, "Lost-leads recovery: the call failed — a later run tries again");
     }
   }
 
@@ -611,7 +624,7 @@ async function main(): Promise<void> {
 // Only when run directly (node dist/scripts/recover-lost-leads.js), never on import.
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((err: unknown) => {
-    logger.error({ err }, "Lost-leads recovery failed");
+    logger.error({ err: safeError(err) }, "Lost-leads recovery failed");
     process.exitCode = 1;
   });
 }

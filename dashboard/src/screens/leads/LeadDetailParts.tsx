@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { motion } from "motion/react";
 import { useCopy, useLocale } from "../../content/locale";
 import type { Lead } from "../../data/types";
@@ -136,6 +136,16 @@ export function LeadAddPhone({ lead, surface }: { lead: Lead; surface: SurfaceVa
   const [message, setMessage] = useState("");
   // The lead that already has this number, after a LEAD_EXISTS.
   const [existing, setExisting] = useState<string | null>(null);
+  // False once the form is gone: the request goes on, and its result then reaches her as a toast.
+  const sending = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
   if (lead.phone || !canAdd) return null;
 
   const close = () => {
@@ -144,26 +154,29 @@ export function LeadAddPhone({ lead, surface }: { lead: Lead; surface: SurfaceVa
     setMessage("");
     setExisting(null);
   };
-  const submit = (event: FormEvent<HTMLFormElement>) => {
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (save.isPending || sending.current) return;
     if (!phoneLongEnough(phone)) {
       setMessage(copy.add.problems.phone);
       return;
     }
-    save.mutate(
-      { id: lead.id, phone: phone.trim() },
-      {
-        onSuccess: () => {
-          toast.show({ message: text.saved });
-          close();
-        },
-        onError: (error) => {
-          const id = existingLeadId(error);
-          setExisting(id);
-          setMessage(id ? copy.add.exists : errorText({ "has-phone": text.hasPhone }, error, text.failed));
-        },
-      },
-    );
+    sending.current = true;
+    try {
+      await save.mutateAsync({ id: lead.id, phone: phone.trim() });
+      toast.show({ message: text.saved });
+      if (mounted.current) close();
+    } catch (error) {
+      const id = existingLeadId(error);
+      if (!mounted.current) {
+        toast.show({ message: id ? copy.add.exists : errorText({ "has-phone": text.hasPhone }, error, text.failed), tone: "warning" });
+        return;
+      }
+      setExisting(id);
+      setMessage(id ? copy.add.exists : errorText({ "has-phone": text.hasPhone }, error, text.failed));
+    } finally {
+      sending.current = false;
+    }
   };
 
   if (!open) {
@@ -174,7 +187,7 @@ export function LeadAddPhone({ lead, surface }: { lead: Lead; surface: SurfaceVa
     );
   }
   return (
-    <form aria-label={text.button} onSubmit={submit} noValidate className="flex flex-col gap-2.5">
+    <form aria-label={text.button} onSubmit={(event) => void submit(event)} noValidate className="flex flex-col gap-2.5">
       <Field
         label={text.label}
         icon="phone"

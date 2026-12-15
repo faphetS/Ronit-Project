@@ -262,7 +262,7 @@ export const leadsCopy = {
     source: "מקור",
     note: "הערה ראשונה",
     submit: "הוספה",
-    added: (name: string) => `${name} נוספה ללידים`,
+    added: (name: string) => `נוסף ליד חדש: ${name}`,
     failed: "הליד לא נוסף. נסו שוב.",
     /** LEAD_EXISTS: a lead has this phone or username, archived ones too. */
     exists: "כבר יש ליד עם הפרטים האלה",
