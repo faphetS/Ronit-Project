@@ -9,6 +9,7 @@ import {
   addNotes,
   copyTotals,
   linkNewRows,
+  lockLeadWrites,
   removeBoard,
   saveBoard,
   saveLeads,
@@ -192,9 +193,12 @@ async function copyBoards(deps: CopyDeps, reader: MondayReader): Promise<number>
       .map((snapshot) => [snapshot.board.id, toLeads(snapshot).leads]),
   );
   await db.transaction(async (tx) => {
+    // First the copy's lock, so the close flow's CRM write can't land between our read of earlier rows and our insert.
+    await lockLeadWrites(tx);
     // Before anything is written: new rows of the leads board join the lead of the same person (spec 2026-12-15),
-    // her lead whose row went in this same copy too.
-    await linkNewRows(tx, leadsOf.get(deps.boards.crm) ?? [], deps.boards.archive, { wholeBoard: true });
+    // her lead whose row went in this same copy too. Leads whose row went that no row joined, and nobody worked on in
+    // the CRM, are hidden.
+    await linkNewRows(tx, leadsOf.get(deps.boards.crm) ?? [], deps.boards.archive, { wholeBoard: { at } });
     const listedIds = new Set(boards.map(({ info }) => info.id));
     for (const stored of known.values()) {
       if (!listedIds.has(stored.id) && stored.removedAt === null) await removeBoard(tx, stored.id, at);
@@ -297,7 +301,8 @@ export function copyRecentLeads(deps: CopyDeps): Promise<number | null> {
       if (!recent) return null;
       const { leads, withoutPhone } = toLeads({ board: { ...recent.board, kind: "crm" }, columns: recent.columns, groups: recent.groups, rows: recent.rows });
       const saved = await deps.db.transaction(async (tx) => {
-        // Before anything is written: new rows join the lead of the same person (spec 2026-12-15).
+        // The copy's lock, then, before anything is written, new rows join the lead of the same person (spec 2026-12-15).
+        await lockLeadWrites(tx);
         const linked = await linkNewRows(tx, leads, deps.boards.archive);
         const kept = await withoutEarlierRows(tx, leads);
         await upsertLeads(tx, kept, at);

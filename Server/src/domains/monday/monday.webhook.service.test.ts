@@ -18,6 +18,7 @@ const crm = vi.hoisted(() => ({ db: null as unknown }));
 vi.mock("../../db/startup.js", () => ({ crmDatabase: vi.fn(async () => crm.db) }));
 
 import {
+  CRM_FOLLOW_RETRY,
   getCurrentUmanBoardState,
   invalidateUmanStateCache,
   findLeadOnActiveServiceBoards,
@@ -25,7 +26,7 @@ import {
 } from "./monday.webhook.service.js";
 import { env } from "../../config/env.js";
 import { logger } from "../../config/logger.js";
-import type { Queryable } from "../../config/pg.js";
+import type { Db } from "../../config/pg.js";
 import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.js";
 import { getLead } from "../dashboard/leads.service.js";
 
@@ -134,18 +135,22 @@ describe("moveClosedItem: her CRM lead follows the row into the trip (spec 2026-
   let db: TestDb;
   /** What Monday was asked to do, in order; at the delete, the row her lead followed then. */
   let steps: string[];
+  /** The tries the server makes, before the tests here shorten the wait between them. */
+  const retry = { ...CRM_FOLLOW_RETRY };
 
   beforeAll(async () => {
     db = await createTestDb();
   }, TEST_DB_TIMEOUT_MS);
   afterAll(async () => {
     crm.db = null;
+    Object.assign(CRM_FOLLOW_RETRY, retry);
     await db.close();
   });
   beforeEach(async () => {
     await db.reset();
     crm.db = db;
     steps = [];
+    CRM_FOLLOW_RETRY.waitMs = 5;
     // A closed Uman row on the leads board, an active Uman board, and the two writes: the new row, then the delete.
     mockGql.mockImplementation(async (query: string, variables: Record<string, unknown> = {}) => {
       if (query.includes("create_item")) {
@@ -193,18 +198,20 @@ describe("moveClosedItem: her CRM lead follows the row into the trip (spec 2026-
     return rows[0].id;
   }
 
+  /** Her lead's row, board, earlier rows, status and whether it's hidden. */
+  const leadRow = async (id: string) =>
+    (await db.query("SELECT monday_item_id, monday_board_id, earlier_monday_item_ids, status, removed_at FROM leads WHERE id = $1", [id])).rows;
+  const followed = { monday_item_id: "9001", monday_board_id: env.MONDAY_BOARD_UMAN_ID, earlier_monday_item_ids: ["7001"], status: "registered", removed_at: null };
+
   it("keeps her lead in the CRM, registered, on the trip's new row, with her notes, and moves the row as before", async () => {
     const id = await seedLead();
 
     const result = await moveClosedItem(7001);
 
     expect(result).toEqual({ moved: true, sourceItemId: 7001, targetItemId: "9001", targetBoardId: env.MONDAY_BOARD_UMAN_ID });
-    // Her lead moved right after the new row was made, before the old one was deleted.
-    expect(steps).toEqual(["create_item", "delete_item 7001, her lead on 9001"]);
-    const { rows } = await db.query("SELECT monday_item_id, monday_board_id, earlier_monday_item_ids, status, removed_at FROM leads WHERE id = $1", [id]);
-    expect(rows).toEqual([
-      { monday_item_id: "9001", monday_board_id: env.MONDAY_BOARD_UMAN_ID, earlier_monday_item_ids: ["7001"], status: "registered", removed_at: null },
-    ]);
+    // Monday's move comes first: at the delete her lead still follows the old row. Then it follows the new one.
+    expect(steps).toEqual(["create_item", "delete_item 7001, her lead on 7001"]);
+    await vi.waitFor(async () => expect(await leadRow(id)).toEqual([followed]));
     const lead = await getLead(db, id);
     expect(lead.status).toBe("registered");
     expect(lead.history.map((event) => [event.source, event.text])).toEqual([
@@ -213,20 +220,93 @@ describe("moveClosedItem: her CRM lead follows the row into the trip (spec 2026-
     ]);
   });
 
-  it("moves the row when the CRM fails, and logs it", async () => {
-    await seedLead();
-    const failing: Queryable = {
-      query: async () => {
-        throw new Error("connection refused");
+  it("deletes the old row and answers without waiting for the CRM write", async () => {
+    const id = await seedLead();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // The CRM write waits (a copy holds its lock, or the database is slow).
+    const slow: Db = { ...db, transaction: async (fn) => held.then(() => db.transaction(fn)) };
+    crm.db = slow;
+
+    expect(await moveClosedItem(7001)).toMatchObject({ moved: true, targetItemId: "9001" });
+
+    expect(steps).toEqual(["create_item", "delete_item 7001, her lead on 7001"]);
+    expect(await leadRow(id)).toEqual([expect.objectContaining({ monday_item_id: "7001", status: "talking" })]);
+    release();
+    await vi.waitFor(async () => expect(await leadRow(id)).toEqual([followed]));
+  });
+
+  it("tries the CRM move up to 6 times, 10 s apart", () => {
+    expect(retry).toEqual({ attempts: 6, waitMs: 10_000 });
+  });
+
+  it("tries the CRM move again when a copy holds the lock past its 5 s, and Monday never waits for it", async () => {
+    const id = await seedLead();
+    CRM_FOLLOW_RETRY.waitMs = 300;
+    const order: string[] = [];
+    let tries = 0;
+    const busy: Db = {
+      ...db,
+      transaction: async (fn) => {
+        tries += 1;
+        if (tries === 1) throw Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" });
+        order.push("CRM move tried again");
+        return db.transaction(fn);
       },
-      exec: async () => undefined,
     };
+    crm.db = busy;
+
+    expect(await moveClosedItem(7001)).toMatchObject({ moved: true, targetItemId: "9001" });
+    order.push("Monday's move answered");
+
+    expect(steps).toEqual(["create_item", "delete_item 7001, her lead on 7001"]);
+    expect(await leadRow(id)).toEqual([expect.objectContaining({ monday_item_id: "7001", status: "talking" })]);
+    await vi.waitFor(async () => expect(await leadRow(id)).toEqual([followed]), { timeout: 5_000 });
+    expect(order).toEqual(["Monday's move answered", "CRM move tried again"]);
+    expect(tries).toBe(2);
+    expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({ sourceItemId: 7001, targetItemId: "9001", attempt: 1 }), expect.stringContaining("CRM"));
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it("moves the row when the CRM fails, tries 6 times, then logs an error with the row ids and no phone", async () => {
+    await seedLead();
+    let tries = 0;
+    const refused = async (): Promise<never> => {
+      tries += 1;
+      throw new Error("connection refused");
+    };
+    const failing: Db = { query: refused, exec: refused, transaction: refused };
     crm.db = failing;
 
     expect(await moveClosedItem(7001)).toMatchObject({ moved: true, targetItemId: "9001" });
 
     expect(steps).toEqual(["create_item", "delete_item 7001, her lead on 7001"]);
-    expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({ sourceItemId: 7001, targetItemId: "9001" }), expect.stringContaining("CRM"));
+    await vi.waitFor(() =>
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({ sourceItemId: 7001, targetItemId: "9001", attempts: 6 }),
+        expect.stringContaining("CRM"),
+      ),
+    );
+    expect(tries).toBe(6);
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledTimes(5);
+    expect(JSON.stringify(vi.mocked(logger.error).mock.calls)).not.toMatch(/500000101/);
+  });
+
+  it("never writes the CRM when Monday's delete fails", async () => {
+    const id = await seedLead();
+    const answer = mockGql.getMockImplementation()!;
+    mockGql.mockImplementation(async (query: string, variables?: Record<string, unknown>) => {
+      if (query.includes("delete_item")) throw new Error("Monday is down");
+      return answer(query, variables);
+    });
+
+    await expect(moveClosedItem(7001)).rejects.toThrow("Monday is down");
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(await leadRow(id)).toEqual([expect.objectContaining({ monday_item_id: "7001", monday_board_id: env.MONDAY_BOARD_CRM_ID, status: "talking" })]);
   });
 
   it("moves the row when the CRM is off", async () => {

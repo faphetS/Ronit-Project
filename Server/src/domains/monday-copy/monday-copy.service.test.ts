@@ -108,10 +108,10 @@ describe("copyFromMonday", () => {
     expect(await leads()).toEqual([
       expect.objectContaining({ monday_item_id: "101", status: "no-answer", removed: false }),
       expect.objectContaining({ monday_item_id: "102", status: "new", source: "instagram", removed: false }),
-      expect.objectContaining({ monday_item_id: "103", removed: false }),
+      expect.objectContaining({ monday_item_id: "103", removed: true }),
       expect.objectContaining({ monday_item_id: "91", archived: true, removed: false }),
     ]);
-    // Row 103 is gone: its lead stays, and no longer follows the board.
+    // Row 103 is gone, and nobody worked on her lead in the CRM: it no longer follows the board, and is hidden.
     expect((await db.query("SELECT monday_board_id FROM leads WHERE monday_item_id = '103'")).rows).toEqual([{ monday_board_id: null }]);
     // מרים left the flight and has nothing of her own in the dashboard: gone.
     expect((await members()).map((m) => m.first_name)).toEqual(["שירה", "שירה"]);
@@ -176,18 +176,30 @@ describe("copyFromMonday", () => {
     expect((await db.query("SELECT first_name FROM customers ORDER BY first_name")).rows).toEqual([{ first_name: "מרים" }, { first_name: "שירה" }]);
   });
 
-  it("hides the leads and trips of a board that's gone from Monday, and brings them back if it returns", async () => {
+  it("keeps the leads of a board that's gone from Monday, without the board, hides its trips, and brings both back if it returns", async () => {
     await copyFromMonday(deps(), "schedule");
     const flight = board(FLIGHT);
+    const crm = board(CRM);
+    const boardsOf = async () =>
+      (await db.query("SELECT monday_item_id, monday_board_id, removed_at IS NOT NULL AS removed FROM leads ORDER BY monday_item_id")).rows;
     monday.boards = monday.boards.filter((b) => b.id !== FLIGHT && b.id !== CRM);
     clock = new Date("2026-11-02T10:00:00Z");
     await copyFromMonday(deps(), "schedule");
-    expect((await leads()).filter((lead) => !lead.removed).map((lead) => lead.monday_item_id)).toEqual(["91"]);
+    expect(await boardsOf()).toEqual([
+      { monday_item_id: "101", monday_board_id: null, removed: false },
+      { monday_item_id: "103", monday_board_id: null, removed: false },
+      { monday_item_id: "91", monday_board_id: ARCHIVE, removed: false },
+    ]);
     expect((await members()).map((m) => m.trip)).toEqual(["הפרשות חלה · נובמבר 2026"]);
 
-    monday.boards.push(flight);
+    monday.boards.push(flight, crm);
     clock = new Date("2026-11-02T12:00:00Z");
     await copyFromMonday(deps(), "schedule");
+    expect(await boardsOf()).toEqual([
+      { monday_item_id: "101", monday_board_id: CRM, removed: false },
+      { monday_item_id: "103", monday_board_id: CRM, removed: false },
+      { monday_item_id: "91", monday_board_id: ARCHIVE, removed: false },
+    ]);
     expect((await members()).map((m) => m.trip)).toEqual(["הפרשות חלה · נובמבר 2026", "טיסה טו באב 26", "טיסה טו באב 26"]);
   });
 
