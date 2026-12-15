@@ -169,6 +169,11 @@ export async function upsertLeads(tx: Queryable, leads: LeadRecord[], now: Date)
  */
 export async function saveLeads(tx: Queryable, boardId: string, leads: LeadRecord[], now: Date): Promise<void> {
   await upsertLeads(tx, await withoutEarlierRows(tx, leads), now);
+  await clearGoneRows(tx, boardId, leads);
+}
+
+/** Leads whose row is not among these, every row of the board with a phone now, stop following the board. */
+async function clearGoneRows(tx: Queryable, boardId: string, leads: LeadRecord[]): Promise<void> {
   await tx.query(
     "UPDATE leads SET monday_board_id = NULL WHERE monday_board_id = $1 AND removed_at IS NULL AND monday_item_id <> ALL($2::text[])",
     [boardId, leads.map((lead) => lead.mondayItemId)],
@@ -192,18 +197,38 @@ export async function withoutEarlierRows(tx: Queryable, leads: LeadRecord[]): Pr
 }
 
 /**
+ * At linking, whether the office's status on her lead still counts for her new row: any change on a lead with no row
+ * (the intake made her, and the row is the server's copy of the same arrival), but on a lead that followed a row
+ * before (old board, or row gone) only a change made after the new row. A returning person's new row resets an older
+ * one. $7 is the new row's created_at; column names are the lead's values before the UPDATE.
+ */
+const OFFICE_STATUS_STAYS = `(status_changed_at IS NOT NULL AND (monday_item_id IS NULL OR status_changed_at > $7::timestamptz))`;
+
+/**
  * Joins each new row of the leads board (one no lead follows now or followed before) to the lead of the same person,
- * so the upsert updates her lead instead of adding a second one: the newest live lead with the row's phone and no row
- * (the intake made her), else the newest live lead with that phone on the old board, which keeps its old row as an
- * earlier one. Otherwise nothing: the upsert adds a lead, as before. A lead that follows another row of the leads
- * board keeps it, so two rows there with one phone are two leads.
+ * so the upsert updates her lead instead of adding a second one. Her lead is the newest live lead with the row's phone
+ * and no row (the intake made her), else the newest whose row is gone (no board), else the newest on the old board;
+ * the last two keep their old row as an earlier one. Otherwise nothing: the upsert adds a lead, as before. A lead that
+ * follows another row of the leads board keeps it, so two rows there with one phone are two leads, and a lead in a
+ * trip stays there: a booked customer who comes back is a new lead.
+ *
+ * When the office's status stays (OFFICE_STATUS_STAYS), her row's group and label are copied onto her lead, so the
+ * upsert keeps her status (UNCHANGED_SINCE_CRM) until either changes on the board. Otherwise her group is cleared, so
+ * her row's status wins.
  *
  * Run it in the copy's transaction before anything else is written there. It first takes the intake's lock on every
  * new row's phone, all of them, in the intake's order (lead-intake.repository.ts). The intake takes the same lock
  * before any row lock, so an arrival at the same moment either is joined here or finds this lead, and the two never
- * wait on each other in a circle. Returns how many rows joined a lead.
+ * wait on each other in a circle. `wholeBoard`: these are all the board's rows with a phone (the full copy), so leads
+ * whose row went are cleared first, after the locks, and a new row of hers joins her lead in this same copy. The
+ * recent copy can't see a row go; the next full copy clears it. Returns how many rows joined a lead.
  */
-export async function linkNewRows(tx: Queryable, rows: LeadRecord[], archiveBoardId: string): Promise<number> {
+export async function linkNewRows(
+  tx: Queryable,
+  rows: LeadRecord[],
+  archiveBoardId: string,
+  { wholeBoard = false }: { wholeBoard?: boolean } = {},
+): Promise<number> {
   if (rows.length === 0) return 0;
   const { rows: known } = await tx.query<{ id: string }>(
     `SELECT monday_item_id AS id FROM leads WHERE monday_item_id = ANY($1::text[])
@@ -216,21 +241,26 @@ export async function linkNewRows(tx: Queryable, rows: LeadRecord[], archiveBoar
     .filter((row) => !followed.has(row.mondayItemId))
     .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.mondayItemId.localeCompare(b.mondayItemId));
   await lockIntakeKeys(tx, fresh.map((row) => phoneLockKey(row.phone)));
+  if (wholeBoard) await clearGoneRows(tx, rows[0].mondayBoardId, rows);
   let linked = 0;
   for (const row of fresh) {
     const { rows: joined } = await tx.query(
       `UPDATE leads SET
          earlier_monday_item_ids = CASE WHEN monday_item_id IS NULL THEN earlier_monday_item_ids
                                         ELSE array_append(earlier_monday_item_ids, monday_item_id) END,
+         monday_group = CASE WHEN ${OFFICE_STATUS_STAYS} THEN $5::text ELSE NULL END,
+         contact_status = CASE WHEN ${OFFICE_STATUS_STAYS} THEN $6::text ELSE contact_status END,
          monday_item_id = $3, monday_board_id = $4
        WHERE id = (
          SELECT id FROM leads
-         WHERE phone = $1 AND removed_at IS NULL AND (monday_item_id IS NULL OR monday_board_id = $2)
-         ORDER BY (monday_item_id IS NULL) DESC, created_at DESC, id DESC
+         WHERE phone = $1 AND removed_at IS NULL
+           AND (monday_item_id IS NULL OR monday_board_id IS NULL OR monday_board_id = $2)
+         ORDER BY CASE WHEN monday_item_id IS NULL THEN 0 WHEN monday_board_id IS NULL THEN 1 ELSE 2 END,
+                  created_at DESC, id DESC
          LIMIT 1
        )
        RETURNING id`,
-      [row.phone, archiveBoardId, row.mondayItemId, row.mondayBoardId],
+      [row.phone, archiveBoardId, row.mondayItemId, row.mondayBoardId, row.mondayGroup, row.contactStatus, row.createdAt],
     );
     linked += joined.length;
   }
@@ -423,7 +453,10 @@ export interface CopyTotals {
   /** Leads from the live CRM board (every status). */
   leads: number;
   archivedLeads: number;
-  /** CRM rows without a phone: Instagram chats that never left a number. */
+  /**
+   * CRM rows without a phone: Instagram chats that never left a number. Rows on the lead boards that no lead follows
+   * now: an old-board row whose lead moved to a new row counts here too while it is still on the old board.
+   */
   withoutPhone: number;
   customers: number;
   /** Trips and challah months. */
@@ -440,7 +473,8 @@ export async function copyTotals(db: Queryable): Promise<CopyTotals> {
        (SELECT count(*) FROM leads WHERE removed_at IS NULL AND NOT archived) AS leads,
        (SELECT count(*) FROM leads WHERE removed_at IS NULL AND archived) AS "archivedLeads",
        (SELECT COALESCE(sum(items), 0) FROM monday_boards WHERE removed_at IS NULL AND kind IN ('crm', 'crm-archive'))
-         - (SELECT count(*) FROM leads WHERE removed_at IS NULL) AS "withoutPhone",
+         - (SELECT count(*) FROM leads l JOIN monday_boards b ON b.id = l.monday_board_id
+            WHERE l.removed_at IS NULL AND b.removed_at IS NULL AND b.kind IN ('crm', 'crm-archive')) AS "withoutPhone",
        (SELECT count(*) FROM customers) AS customers,
        (SELECT count(*) FROM groups WHERE monday_key IS NOT NULL AND removed_at IS NULL) AS groups,
        (SELECT count(*) - count(DISTINCT customer_id) FROM group_members WHERE monday_item_id IS NOT NULL) AS "duplicatesMerged",

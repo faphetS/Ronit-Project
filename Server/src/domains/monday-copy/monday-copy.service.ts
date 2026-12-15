@@ -192,8 +192,9 @@ async function copyBoards(deps: CopyDeps, reader: MondayReader): Promise<number>
       .map((snapshot) => [snapshot.board.id, toLeads(snapshot).leads]),
   );
   await db.transaction(async (tx) => {
-    // Before anything is written: new rows of the leads board join the lead of the same person (spec 2026-12-15).
-    await linkNewRows(tx, leadsOf.get(deps.boards.crm) ?? [], deps.boards.archive);
+    // Before anything is written: new rows of the leads board join the lead of the same person (spec 2026-12-15),
+    // her lead whose row went in this same copy too.
+    await linkNewRows(tx, leadsOf.get(deps.boards.crm) ?? [], deps.boards.archive, { wholeBoard: true });
     const listedIds = new Set(boards.map(({ info }) => info.id));
     for (const stored of known.values()) {
       if (!listedIds.has(stored.id) && stored.removedAt === null) await removeBoard(tx, stored.id, at);
