@@ -19,12 +19,16 @@ export interface OptOutChange {
 
 export async function setLeadOptOut(db: Db, leadId: string, change: OptOutChange): Promise<void> {
   await db.transaction(async (tx) => {
-    const { rows } = await tx.query<{ name: string; phone: string }>("SELECT name, phone FROM leads WHERE id = $1 AND removed_at IS NULL", [leadId]);
+    const { rows } = await tx.query<{ name: string; phone: string | null }>("SELECT name, phone FROM leads WHERE id = $1 AND removed_at IS NULL", [
+      leadId,
+    ]);
     const lead = rows[0];
     if (!lead) throw new NotFoundError("Lead");
-    if (!numberOf(lead.phone)) throw new AppError(400, "This lead's number can't get messages anyway", "NO_NUMBER");
-    if (change.optedOut) await optOut(tx, lead.phone, "office", change.byUserId, change.at);
-    else await optIn(tx, lead.phone, change.at);
+    // A lead known only on Instagram has no number to switch off.
+    const phone = lead.phone;
+    if (!phone || !numberOf(phone)) throw new AppError(400, "This lead's number can't get messages anyway", "NO_NUMBER");
+    if (change.optedOut) await optOut(tx, phone, "office", change.byUserId, change.at);
+    else await optIn(tx, phone, change.at);
     await recordMessageAudit(tx, change.at, "message-opt-out", change.byUserId, null, { name: lead.name, optedOut: change.optedOut, leadId });
   });
 }

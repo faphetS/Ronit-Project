@@ -43,11 +43,11 @@ const person = (id: string, addedInCrm: boolean): GroupParticipant => ({
   addedInCrm,
 });
 
-async function setup(groups: GroupSummary[], overrides: Partial<Services["groups"]> = {}, path = "/groups/g-crm") {
+async function setup(groups: GroupSummary[], overrides: Partial<Services["groups"]> = {}, path = "/groups/g-crm", leads = [testLead({ id: "lead-9", name: "דנה כהן" })]) {
   const base = await signedInServices();
   const services: Services = {
     ...base,
-    leads: { ...base.leads, list: async () => [testLead({ id: "lead-9", name: "דנה כהן" })] },
+    leads: { ...base.leads, list: async () => leads },
     groups: {
       ...base.groups,
       list: async () => groups,
@@ -103,5 +103,17 @@ describe("groups made in the CRM", () => {
     await setup([group({})]);
     await screen.findByText("שםp-crm בדיקה");
     expect(screen.getAllByRole("button", { name: /^הסרה/ })).toHaveLength(1);
+  });
+});
+
+describe("a lead without a phone and a group", () => {
+  it("shows her username and the hint to add a phone, and can't add her yet", async () => {
+    const noPhone = testLead({ id: "lead-ig", name: "דנה אינסטגרם", phone: null, instagramUsername: "test.user1" });
+    await setup([group({})], {}, "/groups/g-crm", [noPhone]);
+    await userEvent.type(await screen.findByRole("searchbox", { name: "חיפוש ליד" }), "דנ");
+    const row = (await screen.findByText("דנה אינסטגרם")).closest("li")!;
+    expect(within(row).getByText("@test.user1")).toBeInTheDocument();
+    expect(within(row).getByText("הוסיפו טלפון קודם")).toBeInTheDocument();
+    expect(within(row).getByRole("button", { name: "הוספה" })).toBeDisabled();
   });
 });

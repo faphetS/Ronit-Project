@@ -72,6 +72,7 @@ export const leadsCopy: Widen<typeof he> = {
     facebook: "Facebook",
     whatsapp: "WhatsApp",
     referral: "Referral",
+    manual: "Manual",
   },
 
   services: {
@@ -80,7 +81,7 @@ export const leadsCopy: Widen<typeof he> = {
   },
   noService: "No service given",
 
-  search: "Search by name or phone",
+  search: "Search by name, phone or Instagram",
 
   leadCount: (count) => (count === 1 ? "1 lead" : `${count} leads`),
   archived: "Archive",
@@ -102,6 +103,7 @@ export const leadsCopy: Widen<typeof he> = {
     attempts: (count) => (count === 1 ? "1 attempt" : `${count} attempts`),
     whatsapp: (name) => `WhatsApp ${name}`,
     call: (name) => `Call ${name}`,
+    instagram: (name) => `Open on Instagram: ${name}`,
     drag: {
       pickedUp: (name) => `Picked up ${name}'s card`,
       over: (column) => `Over the ${column} column`,
@@ -173,8 +175,10 @@ export const leadsCopy: Widen<typeof he> = {
     label: (name) => `Lead details: ${name}`,
     whatsapp: "WhatsApp",
     call: "Call",
+    openInstagram: "Open on Instagram",
     newTab: (label) => `${label} (opens in a new tab)`,
     phone: "Phone",
+    instagram: "Instagram",
     source: "Source",
     service: "Service",
     inquiry: "First contact",
@@ -191,7 +195,7 @@ export const leadsCopy: Widen<typeof he> = {
     noteTag: "Tag",
     noteTagList: "Teammates to tag",
     noteKind: "Kind of note",
-    noteKinds: { note: "Note", question: "Question", answer: "Answer" },
+    noteKinds: { note: "Note", question: "Question", answer: "Answer", call: "Call", auto: "Automatic" },
     noteSave: "Save",
     noteSaved: "Note saved",
     noteFailed: "The note wasn't saved. Try again.",
@@ -208,5 +212,37 @@ export const leadsCopy: Widen<typeof he> = {
     noGroups: "Not in a group yet",
     notFound: "This lead wasn’t found",
     backToList: "Back to leads",
+  },
+
+  add: {
+    button: "Add lead",
+    locked: "Only users with full Leads access add leads.",
+    title: "New lead",
+    name: "Name",
+    phone: "Phone",
+    instagram: "Instagram username",
+    service: "Service",
+    source: "Source",
+    note: "First note",
+    submit: "Add",
+    added: (name) => `New lead added: ${name}`,
+    failed: "The lead wasn't added. Try again.",
+    exists: "A lead with these details already exists",
+    open: "Open lead",
+    problems: {
+      name: "Write the lead's name",
+      contact: "Add a phone or an Instagram username",
+      phone: "The phone number is too short",
+      username: "An Instagram username has only letters (A–Z), digits, dots and underscores",
+    },
+  },
+
+  addPhone: {
+    button: "Add phone",
+    label: "Phone number",
+    save: "Save phone",
+    saved: "Phone saved",
+    hasPhone: "This lead already has a phone",
+    failed: "The phone wasn't saved. Try again.",
   },
 };

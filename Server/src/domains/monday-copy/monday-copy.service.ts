@@ -8,6 +8,8 @@ import { mondayReader, type Gql, type MondayReader } from "./monday-copy.reader.
 import {
   addNotes,
   copyTotals,
+  linkNewRows,
+  lockLeadWrites,
   removeBoard,
   saveBoard,
   saveLeads,
@@ -16,6 +18,7 @@ import {
   storedBoards,
   tidyCustomers,
   upsertLeads,
+  withoutEarlierRows,
   type CopyTotals,
 } from "./monday-copy.repository.js";
 
@@ -184,7 +187,18 @@ async function copyBoards(deps: CopyDeps, reader: MondayReader): Promise<number>
     notes.set(snapshot.board.id, { ...read, everyNote });
   }
 
+  const leadsOf = new Map(
+    snapshots
+      .filter((snapshot) => snapshot.board.kind === "crm" || snapshot.board.kind === "crm-archive")
+      .map((snapshot) => [snapshot.board.id, toLeads(snapshot).leads]),
+  );
   await db.transaction(async (tx) => {
+    // First the copy's lock, so the close flow's CRM write can't land between our read of earlier rows and our insert.
+    await lockLeadWrites(tx);
+    // Before anything is written: new rows of the leads board join the lead of the same person (spec 2026-12-15),
+    // her lead whose row went in this same copy too. Leads whose row went that no row joined, and nobody worked on in
+    // the CRM, are hidden.
+    await linkNewRows(tx, leadsOf.get(deps.boards.crm) ?? [], deps.boards.archive, { wholeBoard: { at } });
     const listedIds = new Set(boards.map(({ info }) => info.id));
     for (const stored of known.values()) {
       if (!listedIds.has(stored.id) && stored.removedAt === null) await removeBoard(tx, stored.id, at);
@@ -200,8 +214,9 @@ async function copyBoards(deps: CopyDeps, reader: MondayReader): Promise<number>
       );
     }
     for (const snapshot of snapshots) {
-      if (snapshot.board.kind === "crm" || snapshot.board.kind === "crm-archive") {
-        await saveLeads(tx, snapshot.board.id, toLeads(snapshot).leads, at);
+      const leads = leadsOf.get(snapshot.board.id);
+      if (leads) {
+        await saveLeads(tx, snapshot.board.id, leads, at);
       } else {
         const { trips, members } = toTrips(snapshot);
         await saveTrips(tx, snapshot.board.id, trips, members, at);
@@ -285,12 +300,17 @@ export function copyRecentLeads(deps: CopyDeps): Promise<number | null> {
       const recent = await mondayReader(deps.gql, 1).readRecent(boardId);
       if (!recent) return null;
       const { leads, withoutPhone } = toLeads({ board: { ...recent.board, kind: "crm" }, columns: recent.columns, groups: recent.groups, rows: recent.rows });
-      await deps.db.transaction(async (tx) => {
-        await upsertLeads(tx, leads, at);
+      const saved = await deps.db.transaction(async (tx) => {
+        // The copy's lock, then, before anything is written, new rows join the lead of the same person (spec 2026-12-15).
+        await lockLeadWrites(tx);
+        const linked = await linkNewRows(tx, leads, deps.boards.archive);
+        const kept = await withoutEarlierRows(tx, leads);
+        await upsertLeads(tx, kept, at);
         await addNotes(tx, boardId, recent.notes, recent.rows.map((row) => row.id));
+        return { leads: kept.length, linked };
       });
-      logger.info({ leads: leads.length, withoutPhone }, "Monday copy: recent leads done");
-      return leads.length;
+      logger.info({ ...saved, withoutPhone }, "Monday copy: recent leads done");
+      return saved.leads;
     } catch (err) {
       if (err instanceof MondayRateLimitError) logger.warn({ err }, "Monday copy: recent leads skipped, Monday is limiting calls");
       else logger.error({ err }, "Monday copy: recent leads failed");

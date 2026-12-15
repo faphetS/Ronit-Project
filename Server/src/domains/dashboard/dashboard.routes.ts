@@ -28,8 +28,7 @@ import {
 } from "./customers.service.js";
 import { can, loadAccess, requireAccess, staffOf } from "./dashboard.access.js";
 import { idParam, sendData } from "./dashboard.format.js";
-import { mirrorDepsFromEnv } from "./lead-status-mirror.cron.js";
-import { mirrorSoon, type MirrorDeps } from "./lead-status-mirror.js";
+import { addLead, addLeadPhone } from "./lead-add.service.js";
 import { addLeadNote, deleteLeadNote, editLeadNote } from "./lead-notes.service.js";
 import { setLeadStatus } from "./lead-status.service.js";
 import {
@@ -41,12 +40,14 @@ import {
   InviteSchema,
   LeadListQuerySchema,
   LeadNoteSchema,
+  LeadPhoneSchema,
   GroupPatchSchema,
   JoinGroupSchema,
   LeadStatusSchema,
   MentionsSeenSchema,
   MessagePatchSchema,
   NewGroupSchema,
+  NewLeadSchema,
   NewMessageSchema,
   NoteSchema,
   OptOutSchema,
@@ -163,8 +164,6 @@ function refuseDemo(req: Request, _res: Response, next: NextFunction): void {
 export interface DashboardOptions {
   /** The copy from Monday: whether it's on, and how to reach Monday. Tests pass a fake. */
   copy?: { enabled: boolean; deps: (db: Db) => CopyDeps };
-  /** Monday's label after a status change: whether it's sent, and how to reach Monday. Tests pass a fake. */
-  mirror?: { enabled: boolean; deps: (db: Db) => MirrorDeps };
   /** Requests per minute per session. */
   requestsPerMinute?: number;
   /** WhatsApp for greetings: Zernio (null while it isn't connected), and whether greetings go out. Tests pass a fake. */
@@ -194,7 +193,6 @@ const messagesFromEnv: NonNullable<DashboardOptions["messages"]> = {
 export function createDashboardRouter(resolveDeps: AuthDepsResolver, options: DashboardOptions = {}): Router {
   const copy = options.copy ?? { enabled: env.MONDAY_COPY_ENABLED, deps: copyDepsFromEnv };
   const whatsapp = options.whatsapp ?? whatsappFromEnv;
-  const mirror = options.mirror ?? { enabled: env.MONDAY_COPY_ENABLED, deps: mirrorDepsFromEnv };
   const messages = options.messages ?? messagesFromEnv;
   const router = express.Router();
   router.use(
@@ -232,7 +230,7 @@ export function createDashboardRouter(resolveDeps: AuthDepsResolver, options: Da
     showsLeads: can(req, "leads", "view"),
   });
 
-  // ---- Leads (copied from Monday; the status can change here too, and Monday's label follows) ----
+  // ---- Leads (copied from Monday, and written by the intake; a status changed here stays in the CRM) ----
   router.get("/leads", requireAccess("leads", "view"), async (req, res) => {
     const { tagged, ...filters } = LeadListQuerySchema.parse(req.query);
     sendData(res, await listLeads(db(res), { ...filters, taggedUserId: tagged === "me" ? staffOf(req).user.id : undefined }));
@@ -246,11 +244,20 @@ export function createDashboardRouter(resolveDeps: AuthDepsResolver, options: Da
   router.get("/leads/:id", requireAccess("leads", "view"), async (req, res) => {
     sendData(res, await getLead(db(res), idParam(req.params.id, "Lead")));
   });
+  // Add lead: for people who phone or walk in. LEAD_EXISTS carries the lead that already has her details.
+  router.post("/leads", requireAccess("leads", "full"), validate({ body: NewLeadSchema }), async (req, res) => {
+    const id = await addLead(db(res), req.body, staffOf(req).user.id, now(res));
+    sendData(res, { lead: await getLead(db(res), id) }, 201);
+  });
+  // Add phone: only for a lead without one.
+  router.post("/leads/:id/phone", requireAccess("leads", "full"), validate({ body: LeadPhoneSchema }), async (req, res) => {
+    const id = idParam(req.params.id, "Lead");
+    await addLeadPhone(db(res), id, req.body.phone, staffOf(req).user.id, now(res));
+    sendData(res, { lead: await getLead(db(res), id) });
+  });
   router.post("/leads/:id/status", requireAccess("leads", "full"), validate({ body: LeadStatusSchema }), async (req, res) => {
     const id = idParam(req.params.id, "Lead");
-    const deps = mirror.deps(db(res));
-    const change = await setLeadStatus(db(res), deps.crmBoardId, { leadId: id, status: req.body.status, byUserId: staffOf(req).user.id }, now(res));
-    if (change === "changed" && mirror.enabled) await mirrorSoon(deps, id);
+    await setLeadStatus(db(res), { leadId: id, status: req.body.status, byUserId: staffOf(req).user.id }, now(res));
     sendData(res, await getLead(db(res), id));
   });
   // "Don't send messages": by number, for every kind of message.
@@ -349,9 +356,7 @@ export function createDashboardRouter(resolveDeps: AuthDepsResolver, options: Da
     sendData(res, { removed: true });
   });
   router.post("/groups/:id/members", requireAccess("customers", "full"), requireAccess("leads", "full"), validate({ body: JoinGroupSchema }), async (req, res) => {
-    const deps = mirror.deps(db(res));
-    const joined = await joinGroup(db(res), deps.crmBoardId, idParam(req.params.id, "Group"), req.body.leadId, staffOf(req).user.id, now(res));
-    if (joined.statusChanged && mirror.enabled) await mirrorSoon(deps, req.body.leadId);
+    const joined = await joinGroup(db(res), idParam(req.params.id, "Group"), req.body.leadId, staffOf(req).user.id, now(res));
     sendData(res, { customerId: joined.customerId, alreadyMember: joined.alreadyMember });
   });
   router.post("/groups/:id/members/:memberId/remove", requireAccess("customers", "full"), async (req, res) => {

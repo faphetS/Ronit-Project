@@ -90,6 +90,7 @@ export const overview = {
     facebook: "פייסבוק",
     whatsapp: "וואטסאפ",
     referral: "המלצה",
+    manual: "ידני",
   } satisfies Record<LeadSource, string>,
 
   groups: {

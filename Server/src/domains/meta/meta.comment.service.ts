@@ -38,6 +38,7 @@ import {
   type PrivateReplyOutcome,
 } from "./meta.outbound.service.js";
 import { recordTripCommentLead } from "./meta.service.js";
+import { copyCommentRefreshToCrm, copyUmanCommentToCrm } from "./meta.comment.crm.js";
 
 const DEDUP_SOURCE = "ig_comment";
 const KNIFE_DM_SOURCE = "ig_knife_recipient";
@@ -410,6 +411,8 @@ async function updateExistingLead(
  * a sign of interest, so her row (if she has a live one) is refreshed. Never throws.
  */
 async function refreshExistingLead(commenterId: string, commentText: string): Promise<void> {
+  // The CRM's own copy, started first and never waited for (meta.comment.crm.ts).
+  copyCommentRefreshToCrm(commenterId, commentText);
   try {
     const known = findKnownSender("instagram", commenterId);
     if (!known) return;
@@ -493,6 +496,8 @@ async function processQueuedComment(input: QueuedInput): Promise<ProcessResult> 
  */
 async function recordUmanCommentLead(input: QueuedInput): Promise<void> {
   const { commentId, commentText, commenterId, commenterUsername } = input;
+  // The CRM's own copy of her lead, started first and never waited for (meta.comment.crm.ts).
+  copyUmanCommentToCrm(input);
 
   let stalePhone: string | null = null;
   const known = findKnownSender("instagram", commenterId);

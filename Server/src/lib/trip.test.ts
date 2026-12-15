@@ -5,6 +5,7 @@ import {
   detectTripTrigger,
   hasNegationWord,
   tripMentions,
+  TRIP_WORD,
   type Trip,
 } from "./trip.js";
 
@@ -718,5 +719,12 @@ describe("detectTrip — a single day inside a trip window", () => {
     expect(detectTrip("11-15/11")).toBe("kislev");
     expect(detectTrip("8-12/11")).toBe("kislev");
     expect(detectTrip("7-10/12")).toBe("hanukkah");
+  });
+});
+
+describe("TRIP_WORD", () => {
+  it("names each trip as the office writes it, with a real gershayim (U+05F4)", () => {
+    expect(TRIP_WORD).toEqual({ kislev: "ר\u05F4ח כסלו", hanukkah: "חנוכה" });
+    expect(TRIP_WORD.kislev.codePointAt(1)).toBe(0x05f4);
   });
 });

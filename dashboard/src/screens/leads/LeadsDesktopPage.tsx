@@ -10,6 +10,7 @@ import { Headline } from "../../ui/Headline";
 import { Icon } from "../../ui/Icon";
 import { ScreenFrame } from "../../ui/ScreenFrame";
 import { SelectChip, type SelectChipOption } from "../../ui/SelectChip";
+import { AddLeadButton } from "./AddLeadButton";
 import { LeadSidePanel } from "./LeadSidePanel";
 import { LeadsDayPanel } from "./LeadsDayPanel";
 import { LeadsKanban, type BoardPicking } from "./LeadsKanban";
@@ -136,7 +137,11 @@ export function LeadsDesktopPage({ leadId }: { leadId?: string }) {
         </div>
       </div>
 
-      <Headline title={copy.title} soft={copy.summary(openCount, newThisWeek)} inline size="display" className="px-1 pt-1.5" />
+      {/* The title, and Add lead at the end of its row, as the import screen lays out its title and intro. */}
+      <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-4 px-1 pt-1.5">
+        <Headline title={copy.title} soft={copy.summary(openCount, newThisWeek)} inline size="display" />
+        <AddLeadButton leadHref={url.leadHref} align="end" className="pb-1.5" />
+      </div>
 
       {/* The next trip beside the day chart from laptop width; above it, laid out flat, on narrower screens. */}
       <div className={cx("grid gap-[18px]", seesNextTrip && "xl:grid-cols-[minmax(0,22rem)_minmax(0,1fr)] 2xl:grid-cols-[minmax(0,26rem)_minmax(0,1fr)]")}>

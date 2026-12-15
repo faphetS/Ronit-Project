@@ -48,7 +48,7 @@ export interface LeadFilters {
   status?: LeadStatusFilter;
   service?: LeadService;
   source?: LeadSource;
-  /** Matches the name, or digits in the phone number. A search also finds archived leads. */
+  /** Matches the name, digits in the phone number, or the Instagram username (with or without "@"). A search also finds archived leads. */
   search?: string;
   /** Only the leads that came in on this day (YYYY-MM-DD in Israel), archived ones too. */
   day?: string;
@@ -57,6 +57,20 @@ export interface LeadFilters {
 }
 
 export type LeadCounts = Record<LeadStatusFilter, number>;
+
+/**
+ * A lead added by hand ("הוספת ליד"): her name, and a phone or an Instagram username (one is needed). The source is
+ * "manual" unless said otherwise; the note becomes her first note, by the person who added her.
+ */
+export interface NewLead {
+  name: string;
+  phone?: string;
+  /** With or without the "@"; the API keeps it lowercase. */
+  instagramUsername?: string;
+  service?: LeadService;
+  source?: LeadSource;
+  note?: string;
+}
 
 export type CustomerFilter = "all" | "whatsapp-today" | "expiring" | "missing-passport";
 
@@ -168,16 +182,16 @@ export interface SessionService {
   signOut(): Promise<void>;
 }
 
-/** Leads are copied from Monday. Their status can also change here: the server saves it, then sets Monday's label. */
+/** The CRM's leads: every source adds them on the server, and their status and notes are kept there. */
 export interface LeadsService {
-  /** The open pipeline, newest Monday update first. */
+  /** The open pipeline, the most recently updated first. */
   list(filters?: LeadFilters): Promise<Lead[]>;
   counts(): Promise<LeadCounts>;
   /** How many leads came in on each day, oldest first; days without leads are left out. */
   days(): Promise<LeadDay[]>;
-  /** With its Monday notes. */
+  /** With all her notes, newest first. */
   get(id: string): Promise<Lead>;
-  /** Gives the lead a new status. Resolves with the lead as saved; mondayPending until Monday has the label. */
+  /** Gives the lead a new status. Resolves with the lead as saved. */
   setStatus(id: string, status: SettableLeadStatus): Promise<Lead>;
   /** Stops (`optedOut`) or restarts messages to the lead's number; resolves with the lead as saved. Refused with NO_NUMBER when it has no number messages can go to. */
   setOptOut(id: string, optedOut: boolean): Promise<Lead>;
@@ -190,6 +204,10 @@ export interface LeadsService {
   mentions(): Promise<MentionFeed>;
   /** Marks the signed-in user's tags in these notes as read, or all of them without `noteIds`. Resolves with how many stay unread. */
   markMentionsSeen(noteIds?: string[]): Promise<{ unread: number }>;
+  /** Adds a lead by hand; resolves with her card. Refused with LEAD_EXISTS, and that lead's id in `details.leadId`, when a lead has this phone or username. */
+  add(input: NewLead): Promise<Lead>;
+  /** Gives a lead with no phone her number; resolves with her card. Refused with HAS_PHONE when she has one, and LEAD_EXISTS when another lead has it. */
+  addPhone(id: string, phone: string): Promise<Lead>;
 }
 
 export interface CustomersService {
@@ -219,7 +237,7 @@ export interface GroupsService {
   create(input: GroupInput): Promise<GroupSummary>;
   update(id: string, patch: Partial<GroupInput>): Promise<GroupSummary>;
   remove(id: string): Promise<void>;
-  /** Registers a lead in the group, making her customer card if she has none. */
+  /** Registers a lead in the group, making her customer card if she has none. Refused with PHONE_REQUIRED for a lead with no phone. */
   addLead(id: string, leadId: string): Promise<{ customerId: string; alreadyMember: boolean }>;
   removeMember(id: string, memberId: string): Promise<void>;
 }

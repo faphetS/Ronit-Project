@@ -15,6 +15,9 @@ vi.mock("../../config/logger.js", () => ({
 vi.mock("../../lib/dedup.js", () => ({
   isMessageProcessed: vi.fn().mockReturnValue(false),
   markMessageProcessed: vi.fn(),
+  // The per-phone check (uman-welcome.phone.test.ts tests it on real marks).
+  isMessageProcessedWithin: vi.fn().mockReturnValue(false),
+  markMessageProcessedNow: vi.fn(),
 }));
 // Keep the real toMsisdn + isValidMsisdn, mock only the network send.
 vi.mock("./whatsapp.gateway.js", async (importOriginal) => ({

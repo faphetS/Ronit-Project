@@ -8,7 +8,8 @@ import { toMsisdn } from "../whatsapp/whatsapp.gateway.js";
 
 export type BoardKind = "crm" | "crm-archive" | "flight" | "challah";
 export type LeadStatus = "new" | "no-answer" | "talking" | "details-sent" | "registered" | "not-relevant";
-export type LeadSource = "landing-page" | "instagram" | "facebook" | "whatsapp" | "referral";
+/** Where a lead came from. "manual": the office added her by hand (Add lead). */
+export type LeadSource = "landing-page" | "instagram" | "facebook" | "whatsapp" | "referral" | "manual";
 export type Service = "uman" | "challah";
 export type MondayPassport = "yes" | "in-progress";
 
@@ -159,6 +160,12 @@ export function leadStatus(groupTitle: string, contactStatus: string): LeadStatu
   if (FOLLOW_UP.some((spelling) => group.includes(spelling))) return "talking";
   return "new";
 }
+
+/**
+ * The sources leadSource gives. A lead with any other (Add lead, WhatsApp, a referral) got it in the CRM, and keeps it
+ * when a row joins her.
+ */
+export const BOARD_SOURCES: readonly LeadSource[] = ["facebook", "instagram", "landing-page"];
 
 /** Paid ads (ממומן) come from Facebook; a row with an Instagram message came from Instagram; the rest from the website. */
 export function leadSource(sourceLabel: string, instagramMessage: string): LeadSource {

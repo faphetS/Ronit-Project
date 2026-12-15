@@ -71,3 +71,49 @@ describe("LeadsKanban", () => {
     expect(screen.queryByRole("link", { name: "יעל דהן" })).not.toBeInTheDocument();
   });
 });
+
+describe("LeadsKanban cards without a phone", () => {
+  it("shows the username in place of the phone, and WhatsApp and a call only with a phone", () => {
+    renderBoard(
+      [
+        testLead({ id: "a", name: "יעל דהן", phone: null, instagramUsername: "test.user1" }),
+        testLead({ id: "b", name: "מאיה לוי", phone: "0500000102" }),
+        testLead({ id: "c", name: "פנייה מאינסטגרם", phone: null }),
+      ],
+      [],
+      true,
+    );
+    const card = (name: string) => screen.getByText(name).closest("li") as HTMLElement;
+    expect(within(card("יעל דהן")).getByText("@test.user1")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "וואטסאפ ליעל דהן" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "שיחה ליעל דהן" })).not.toBeInTheDocument();
+    expect(within(card("מאיה לוי")).getByText("050-000-0102")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "וואטסאפ למאיה לוי" })).toHaveAttribute("href", "https://wa.me/972500000102");
+    // With neither, the card has only the link that opens it.
+    expect(within(card("פנייה מאינסטגרם")).getAllByRole("link")).toHaveLength(1);
+  });
+});
+
+describe("LeadsKanban Instagram link", () => {
+  it("links a lead who has only Instagram to her profile, in a new tab", () => {
+    renderBoard([testLead({ id: "a", name: "יעל דהן", phone: null, instagramUsername: "test.user1" })], [], true);
+    const link = screen.getByRole("link", { name: "פתיחה באינסטגרם: יעל דהן" });
+    expect(link).toHaveAttribute("href", "https://instagram.com/test.user1");
+    expect(link).toHaveAttribute("target", "_blank");
+  });
+});
+
+describe("LeadsKanban notes the CRM writes", () => {
+  it("marks a call with a phone and an automatic note with its label", () => {
+    renderBoard(
+      [
+        testLead({ id: "a", name: "יעל דהן", lastNote: "שיחה יוצאת · 4:12", lastNoteCategory: "call" }),
+        testLead({ id: "b", name: "מאיה לוי", lastNote: "התעניינה בטיסה חנוכה", lastNoteCategory: "auto" }),
+      ],
+      [],
+      true,
+    );
+    expect(screen.getByText("שיחה יוצאת · 4:12").querySelector('[data-note-kind="call"] svg')).not.toBeNull();
+    expect(screen.getByText("התעניינה בטיסה חנוכה").closest("p")).toHaveTextContent(/^אוטומטי/);
+  });
+});

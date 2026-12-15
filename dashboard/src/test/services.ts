@@ -163,6 +163,9 @@ export function createTestServices({ failing = [], signedIn = false }: TestServi
       // Nobody tagged Ronit yet.
       mentions: async () => ({ unread: 0, items: [] }),
       markMentionsSeen: async () => ({ unread: 0 }),
+      // A test that adds a lead gives its own.
+      add: () => Promise.reject(new Error("The test services add no leads")),
+      addPhone: missing("Lead"),
     },
     customers: {
       list: async (query = {}) => ({ items: [], total: 0, page: query.page ?? 1, pageSize: query.pageSize ?? 25 }),

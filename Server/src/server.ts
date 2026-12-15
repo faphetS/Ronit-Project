@@ -7,6 +7,9 @@ import { startMondayCrons } from "./domains/monday/monday.cron.js";
 import { startCallsCrons } from "./domains/calls/calls.cron.js";
 import { startCrmAutomations } from "./db/startup.js";
 import { startLeadSheetSync } from "./domains/lead-sheet/lead-sheet.cron.js";
+import { startLeadIntakeRetryCron } from "./domains/leads-intake/lead-intake.retry.js";
+import { crmWritesSettled } from "./domains/leads-intake/lead-intake.beside.js";
+import { shutDownGracefully } from "./lib/graceful-shutdown.js";
 
 // --- Graceful shutdown ---
 const server = app.listen(env.PORT, () => {
@@ -16,22 +19,19 @@ const server = app.listen(env.PORT, () => {
   startMondayCrons();
   startCallsCrons();
   startLeadSheetSync();
+  // Every minute: leads and calls the CRM couldn't take go in once it's back.
+  startLeadIntakeRetryCron();
   // Never throws: without a CRM database the passport and greeting crons just stay off.
   void startCrmAutomations();
 });
 
+// The CRM writes in flight finish before the exit, within the same 10 s force-exit (lib/graceful-shutdown.ts).
 function shutdown(signal: string) {
-  logger.info(`${signal} received — shutting down gracefully`);
-  server.close(() => {
-    logger.info("HTTP server closed");
-    process.exit(0);
+  shutDownGracefully(signal, {
+    closeServer: (done) => server.close(() => done()),
+    writesSettled: crmWritesSettled,
+    exit: (code) => process.exit(code),
   });
-
-  // Force exit after 10s if connections won't close
-  setTimeout(() => {
-    logger.error("Forced shutdown after timeout");
-    process.exit(1);
-  }, 10_000);
 }
 
 process.on("SIGTERM", () => shutdown("SIGTERM"));

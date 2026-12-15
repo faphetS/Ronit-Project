@@ -70,6 +70,7 @@ import {
   sendUmanPhoneAsk,
 } from "./meta.outbound.service.js";
 import { fetchIgProfile } from "./meta.profile.service.js";
+import { copyDmToCrm, copyTripCommentToCrm } from "./meta.crm.js";
 
 // Cap on how many times we re-ask "challah or uman?" when she keeps replying
 // without naming a service. After the cap we stay silent (the pending row is
@@ -1319,8 +1320,10 @@ export async function recordTripCommentLead(input: {
   commentText: string;
   trip: Trip;
 }): Promise<void> {
-  await runForSender(input.senderId, () =>
-    dmSuppression.run(true, () =>
+  await runForSender(input.senderId, () => {
+    // The CRM's own copy of her lead, started first and never waited for (meta.crm.ts).
+    copyTripCommentToCrm(input);
+    return dmSuppression.run(true, () =>
       processClassifiedMessage(
         { messageText: input.commentText, senderId: input.senderId, senderUsername: input.senderUsername },
         {
@@ -1333,8 +1336,8 @@ export async function recordTripCommentLead(input: {
         },
         { tripHint: input.trip },
       ),
-    ),
-  );
+    );
+  });
 }
 
 // The first DM she can actually receive after a trip-word comment: the flyer the private
@@ -1378,6 +1381,9 @@ async function handleCommentFollowUp(
   if (input.messageId) {
     markMessageProcessed("meta", input.messageId);
   }
+
+  // The CRM's own copy of her message, started first and never waited for (meta.crm.ts).
+  copyDmToCrm(input, classification, { tripHint: trigger ?? owed[0] });
 
   try {
     return await dmSuppression.run(true, () =>
@@ -1442,6 +1448,9 @@ async function handleOneMessage(input: {
   if (input.messageId) {
     markMessageProcessed("meta", input.messageId);
   }
+
+  // The CRM's own copy of her message, started first and never waited for (meta.crm.ts).
+  copyDmToCrm(input, classification);
 
   try {
     return trip

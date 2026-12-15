@@ -14,6 +14,7 @@ import { moveClosedItem } from "./monday.webhook.service.js";
 import { getItemServiceAndPhone } from "./monday.service.js";
 import { maybeSendUmanWelcome } from "../whatsapp/uman-welcome.service.js";
 import { leadChangedInMonday } from "../monday-copy/monday-copy.cron.js";
+import { copyFallbackLeadToCrm } from "./monday.fallback.crm.js";
 
 export async function handleWebhook(
   req: Request,
@@ -120,6 +121,9 @@ export async function handleLeadFallback(
 ): Promise<void> {
   const { full_name, phone972, email } = req.body;
   const senderId = `n8n:${phone972 ?? email}`;
+
+  // The CRM's own copy of the lead, started first and never waited for (monday.fallback.crm.ts).
+  copyFallbackLeadToCrm(req.body);
 
   enqueueMondayLead({
     platform: "n8n",

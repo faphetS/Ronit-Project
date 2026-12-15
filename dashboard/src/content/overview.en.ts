@@ -79,6 +79,7 @@ export const overview: Widen<typeof he> = {
     facebook: "Facebook",
     whatsapp: "WhatsApp",
     referral: "Referral",
+    manual: "Manual",
   },
 
   groups: {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  BOARD_SOURCES,
   classifyBoard,
   columnReader,
   dayOf,
@@ -110,6 +111,11 @@ describe("leadSource", () => {
     expect(leadSource("אורגני", "היי, אשמח לפרטים")).toBe("instagram");
     expect(leadSource("אורגני", "")).toBe("landing-page");
     expect(leadSource("", "")).toBe("landing-page");
+  });
+
+  it("gives only the sources the copy leaves to the board (BOARD_SOURCES)", () => {
+    const given = new Set(["ממומן", "אורגני", ""].flatMap((label) => ["היי", ""].map((message) => leadSource(label, message))));
+    expect([...given].sort()).toEqual([...BOARD_SOURCES].sort());
   });
 });
 

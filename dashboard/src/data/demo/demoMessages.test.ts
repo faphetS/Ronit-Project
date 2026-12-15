@@ -170,3 +170,25 @@ describe("the demo's custom messages", () => {
     expect(historyFor({ id: "c-3", groupIds: [], whatsappConnected: true }).map((message) => message.title)).toEqual(["מקומות אחרונים לאומן בחנוכה"]);
   });
 });
+
+describe("leads with no phone in messages", () => {
+  /** The demo's messages with one more lead: she wrote only on Instagram, so she has no number. */
+  function withPhonelessLead() {
+    const { people } = setup();
+    const noPhone = { id: "l-5", name: "פנייה מאינסטגרם", phone: null, status: "no-answer" as const, archived: false };
+    return createDemoMessages({ ...people, leads: [...people.leads, noPhone] }).service;
+  }
+
+  it("leaves her out of every audience, as having no phone", async () => {
+    const service = withPhonelessLead();
+    const leftOut = { noPhone: 1, optedOut: 0, noFirstName: 0, duplicates: 0 };
+    expect(await service.count({ ...EMPTY_AUDIENCE, leadIds: ["l-5"] }, "שלום")).toEqual({ recipients: 0, leftOut });
+    expect(await service.count({ ...EMPTY_AUDIENCE, leadStatuses: ["no-answer"] }, "שלום")).toEqual({ recipients: 0, leftOut });
+  });
+
+  it("keeps her on a message picked by hand, with no number", async () => {
+    const service = withPhonelessLead();
+    const message = await service.create({ title: "בדיקה", leadIds: ["l-5"] });
+    expect(message.picked.leads).toEqual([{ id: "l-5", name: "פנייה מאינסטגרם", phone: "" }]);
+  });
+});

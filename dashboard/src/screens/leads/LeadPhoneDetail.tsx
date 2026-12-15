@@ -5,7 +5,18 @@ import { Button } from "../../ui/Button";
 import { ScreenFrame } from "../../ui/ScreenFrame";
 import { EmptyState, ErrorState } from "../../ui/states";
 import { Surface } from "../../ui/Surface";
-import { LeadBodySkeleton, LeadContactLinks, LeadExtras, LeadFacts, LeadHeader, LeadHeaderSkeleton, LeadGroups, LeadHistory, LeadOptOut } from "./LeadDetailParts";
+import {
+  LeadAddPhone,
+  LeadBodySkeleton,
+  LeadContactLinks,
+  LeadExtras,
+  LeadFacts,
+  LeadHeader,
+  LeadHeaderSkeleton,
+  LeadGroups,
+  LeadHistory,
+  LeadOptOut,
+} from "./LeadDetailParts";
 import { useLeadDetail } from "./leads-data";
 
 /**
@@ -23,7 +34,8 @@ export function LeadPhoneDetail({ leadId }: { leadId: string }) {
       <>
         <Surface variant="glass" compact className="flex flex-col gap-4">
           <LeadHeader lead={lead} level={1} />
-          <LeadContactLinks phone={lead.phone} />
+          <LeadContactLinks lead={lead} />
+          <LeadAddPhone key={lead.id} lead={lead} surface="glass" />
           <LeadFacts lead={lead} surface="glass" />
           <LeadOptOut lead={lead} surface="glass" />
         </Surface>

@@ -51,6 +51,8 @@ export const groupsCopy = {
       joined: (name: string) => `${name} הצטרפה לקבוצה`,
       already: "כבר בקבוצה",
       failed: "לא הצלחנו להוסיף לקבוצה.",
+      /** PHONE_REQUIRED: a lead without a phone can't join a trip or an event yet. */
+      needsPhone: "הוסיפו טלפון קודם",
     },
     member: {
       remove: (name: string) => `הסרה: ${name}`,

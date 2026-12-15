@@ -9,6 +9,8 @@ export class AppError extends Error {
     message: string,
     public code?: string,
     public isOperational = true,
+    /** More fields for the error's body, such as the lead that already has these details. They never replace status, code or message. */
+    public extra?: Record<string, unknown>,
   ) {
     super(message);
     this.name = "AppError";
@@ -72,6 +74,7 @@ export const globalErrorHandler: ErrorRequestHandler = (
     }
 
     res.status(err.statusCode).json({
+      ...err.extra,
       status: "error",
       code: err.code,
       message: err.message,

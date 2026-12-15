@@ -263,6 +263,24 @@ describe("syncLeadSheet", () => {
     expect(created.map((l) => l.leadId)).toEqual(["first"]);
   });
 
+  // The CRM keeps leads that are no row of the leads board; none of them stops her new form row from reaching Monday.
+  it.each([
+    ["a lead only the CRM has (its own copy, Add lead)", null, null],
+    ["a lead the close flow moved into a trip", "t-1", "trip"],
+    ["a lead whose row is gone", "gone-1", null],
+  ])("still adds her new form row to Monday when she has %s", async (_case, itemId, boardId) => {
+    await db.query("INSERT INTO monday_boards (id, name, kind) VALUES ('trip', 'טיסה טסט', 'flight')");
+    await db.query(
+      `INSERT INTO leads (monday_item_id, monday_board_id, monday_group, name, phone, status, source, created_at, updated_at)
+       VALUES ($1, $2, $3, 'x', '972521111111', 'registered', 'instagram', '2026-06-15T16:33:00Z', '2026-06-15T16:33:00Z')`,
+      [itemId, boardId, boardId ? "g" : null],
+    );
+    const result = await syncLeadSheet(deps([metaRow("again", hourAgo, "fb", "A", "+972521111111")]));
+    expect(result).toMatchObject({ added: [{ leadId: "again", itemId: "item-again" }], alreadyInMonday: 0 });
+    expect(created.map((l) => l.leadId)).toEqual(["again"]);
+    expect(notes[0].html).not.toContain("פנייה חוזרת");
+  });
+
   it("never adds a lead twice when only its note fails", async () => {
     const rows = [metaRow("only", hourAgo, "fb", "A", "+972521111111")];
     const result = await syncLeadSheet(

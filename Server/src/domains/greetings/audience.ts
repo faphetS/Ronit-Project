@@ -95,7 +95,8 @@ export async function resolveAudience(db: Queryable, audience: Audience, options
      ORDER BY c.created_at, c.id`,
     [audience.allCustomers, audience.groupIds, audience.customerIds],
   );
-  const { rows: leads } = await db.query<{ id: string; name: string; phone: string }>(
+  // A lead known only on Instagram has no phone: she is counted under noPhone below, like a customer card without one.
+  const { rows: leads } = await db.query<{ id: string; name: string; phone: string | null }>(
     `SELECT l.id, l.name, l.phone FROM leads l
      WHERE NOT l.archived AND l.removed_at IS NULL AND (l.status = ANY($1::text[]) OR l.id = ANY($2::uuid[]))
      ORDER BY l.created_at, l.id`,

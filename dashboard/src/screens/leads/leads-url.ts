@@ -12,7 +12,7 @@ export const TODAY = "today";
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 export const LEAD_STATUS_FILTERS: readonly LeadStatusFilter[] = ["all", "new", "no-answer", "talking", "details-sent", "registered", "not-relevant"];
-export const LEAD_SOURCES: readonly LeadSource[] = ["instagram", "facebook", "landing-page", "whatsapp", "referral"];
+export const LEAD_SOURCES: readonly LeadSource[] = ["instagram", "facebook", "landing-page", "whatsapp", "referral", "manual"];
 export const LEAD_SERVICES: readonly LeadService[] = ["uman", "challah"];
 const SOURCE_FILTERS: ReadonlyArray<LeadSource | typeof ALL> = [ALL, ...LEAD_SOURCES];
 const SERVICE_FILTERS: ReadonlyArray<LeadService | typeof ALL> = [ALL, ...LEAD_SERVICES];

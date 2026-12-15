@@ -3,10 +3,16 @@ import { AppError, NotFoundError } from "../../lib/errors.js";
 import type { Role } from "../auth/auth.service.js";
 import { mentionsByNote, setNoteMentions } from "./mentions.service.js";
 
-/** A lead's own notes, kept in the CRM only (Monday's notes are read-only). Spec: 2026-11-24-lead-notes-and-crm-groups-design.md */
+/**
+ * A lead's own notes, kept in the CRM only (the old board's notes are read-only). Spec: 2026-11-24-lead-notes-and-crm-groups-design.md.
+ * The intake adds call and automatic notes (spec 2026-12-14): they have no author, and nobody edits or deletes them.
+ */
 
-/** A plain note, a question, or an answer to one (migration 012). */
-export type NoteCategory = "note" | "question" | "answer";
+/** A plain note, a question or an answer to one (migration 012); a call's note, or an automatic note (migration 015). */
+export type NoteCategory = "note" | "question" | "answer" | "call" | "auto";
+
+/** The kinds staff write. */
+export type StaffNoteCategory = Exclude<NoteCategory, "call" | "auto">;
 
 export interface LeadNoteDto {
   id: string;
@@ -50,7 +56,7 @@ export async function addLeadNote(
   text: string,
   now: Date,
   mentions: readonly string[] = [],
-  category: NoteCategory = "note",
+  category: StaffNoteCategory = "note",
 ): Promise<LeadNoteDto> {
   return db.transaction(async (tx) => {
     const lead = await tx.query("SELECT 1 FROM leads WHERE id = $1 AND removed_at IS NULL", [leadId]);
@@ -63,13 +69,19 @@ export async function addLeadNote(
   });
 }
 
-/** Checks the note is on that lead and that this editor may change it. Inside a transaction, holds the note until it ends. */
+/**
+ * Checks the note is on that lead and that this editor may change it: never a call or automatic note, and otherwise only
+ * its author or an admin. Inside a transaction, holds the note until it ends.
+ */
 async function checkOwn(db: Queryable, editor: Editor, leadId: string, noteId: string): Promise<void> {
-  const { rows } = await db.query<{ by_user_id: string | null }>(
-    "SELECT n.by_user_id FROM lead_notes n JOIN leads l ON l.id = n.lead_id WHERE n.id = $1 AND n.lead_id = $2 AND l.removed_at IS NULL FOR UPDATE OF n",
+  const { rows } = await db.query<{ by_user_id: string | null; category: NoteCategory }>(
+    "SELECT n.by_user_id, n.category FROM lead_notes n JOIN leads l ON l.id = n.lead_id WHERE n.id = $1 AND n.lead_id = $2 AND l.removed_at IS NULL FOR UPDATE OF n",
     [noteId, leadId],
   );
   if (!rows[0]) throw new NotFoundError("Note");
+  if (rows[0].category === "call" || rows[0].category === "auto") {
+    throw new AppError(403, "Call and automatic notes can't be changed", "NOTE_LOCKED");
+  }
   if (rows[0].by_user_id !== editor.id && editor.role !== "admin") {
     throw new AppError(403, "Only the note's author or an admin can change it", "NOT_YOUR_NOTE");
   }
@@ -87,7 +99,7 @@ export async function editLeadNote(
   text: string,
   now: Date,
   mentions?: readonly string[],
-  category?: NoteCategory,
+  category?: StaffNoteCategory,
 ): Promise<LeadNoteDto> {
   return db.transaction(async (tx) => {
     await checkOwn(tx, editor, leadId, noteId);

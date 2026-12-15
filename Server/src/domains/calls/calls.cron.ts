@@ -6,6 +6,7 @@ import {
   expireOldPendingRecordings,
 } from "../../config/db.js";
 import { processRecordingJob } from "./calls.service.js";
+import { copyMissingSummaryToCrm } from "./calls.crm.js";
 import type { PendingRecording } from "../../config/db.js";
 
 const BATCH_SIZE = 20;
@@ -53,6 +54,7 @@ async function runCatchupSweep(): Promise<void> {
     const expired = expireOldPendingRecordings();
     for (const callId of expired) {
       logger.warn({ callId }, "Recording never arrived within 7 days — giving up, no summary");
+      copyMissingSummaryToCrm(callId);
     }
     const jobs = getCatchupPendingRecordings(BATCH_SIZE);
     if (jobs.length > 0) {

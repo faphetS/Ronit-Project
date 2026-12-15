@@ -1,13 +1,14 @@
 import { z } from "zod";
 import { ACCESS_LEVELS, PERMISSION_AREAS, ROLES } from "./dashboard.access.js";
 import { SECURITY_SWITCHES } from "./users.service.js";
-import { SETTABLE_STATUSES } from "./lead-status-mirror.js";
+import { SETTABLE_STATUSES } from "./lead-status.service.js";
 import { LEAD_STATUSES as AUDIENCE_LEAD_STATUSES } from "../greetings/audience.js";
+import { normalizePhone } from "../monday-copy/monday-copy.mapping.js";
 
 // Query strings are parsed in the handlers: Express 5 makes req.query read-only.
 
 const LEAD_STATUSES = ["all", "new", "no-answer", "talking", "details-sent", "registered", "not-relevant"] as const;
-const LEAD_SOURCES = ["landing-page", "instagram", "facebook", "whatsapp", "referral"] as const;
+const LEAD_SOURCES = ["landing-page", "instagram", "facebook", "whatsapp", "referral", "manual"] as const;
 
 /** A real calendar day as YYYY-MM-DD: "2026-02-30" is refused, not rolled over into March. */
 function isDay(value: string): boolean {
@@ -42,6 +43,42 @@ export const NoteCategorySchema = z.enum(["note", "question", "answer"]);
 export const LeadNoteSchema = z
   .object({ text: z.string().trim().min(1).max(2000), mentions: MentionsSchema.optional(), category: NoteCategorySchema.optional() })
   .strict();
+
+/** A blank optional text counts as left out, so a form can send its empty fields. */
+const optionalText = <T extends z.ZodTypeAny>(schema: T) =>
+  z.preprocess((value) => (typeof value === "string" && value.trim() === "" ? undefined : value), schema.optional());
+
+/** A phone as people type it (05…, 972…, +972 …): at least 7 digits. */
+const PhoneSchema = z
+  .string()
+  .max(40)
+  .refine((value) => normalizePhone(value) !== null, "Expected a phone number with at least 7 digits");
+
+/** An Instagram username, a leading "@" dropped. */
+const InstagramUsernameSchema = z
+  .string()
+  .trim()
+  .transform((value) => value.replace(/^@/, ""))
+  .pipe(z.string().regex(/^[A-Za-z0-9._]{1,30}$/, "Expected an Instagram username"));
+
+/** Add lead: a name, and a phone or an Instagram username (or both). */
+export const NewLeadSchema = z
+  .object({
+    name: z.string().trim().min(1).max(120),
+    phone: optionalText(PhoneSchema),
+    instagramUsername: optionalText(InstagramUsernameSchema),
+    service: optionalText(z.enum(["uman", "challah"])),
+    source: z.enum(LEAD_SOURCES).default("manual"),
+    note: optionalText(z.string().trim().min(1).max(2000)),
+  })
+  .strict()
+  .refine((lead) => lead.phone !== undefined || lead.instagramUsername !== undefined, {
+    message: "Add a phone or an Instagram username",
+    path: ["phone"],
+  });
+
+/** Add phone: the number for a lead that has none. */
+export const LeadPhoneSchema = z.object({ phone: PhoneSchema }).strict();
 
 /** The notes whose mentions you've seen; without a list, all of yours. */
 export const MentionsSeenSchema = z.object({ noteIds: z.array(z.string().uuid()).max(100).optional() }).strict();

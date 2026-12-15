@@ -109,6 +109,17 @@ describe("resolveAudience", () => {
     expect(recipients.map((r) => r.phone)).toEqual(["972501111111"]);
     expect(leftOut.optedOut).toBe(1);
   });
+
+  it("leaves out a lead known only on Instagram, as one without a phone", async () => {
+    await db.query(
+      `INSERT INTO leads (name, phone, instagram_id, instagram_username, status, source, created_at, updated_at)
+       VALUES ('ליד בדיקה', NULL, 'ig-100', 'test.user1', 'new', 'instagram', $1, $1)`,
+      [NOW],
+    );
+    const { recipients, leftOut } = await resolveAudience(db, audience({ leadStatuses: ["new"] }), { needsFirstName: false });
+    expect(recipients.map((r) => r.leadId)).toEqual([avi, nameless]);
+    expect(leftOut).toEqual({ noPhone: 1, optedOut: 0, noFirstName: 0, duplicates: 0 });
+  });
 });
 
 describe("audience helpers", () => {

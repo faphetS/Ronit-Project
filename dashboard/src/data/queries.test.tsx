@@ -2,7 +2,8 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TestProviders, createTestClient, createTestServices, signedInAs } from "../test/app";
-import { queryKeys, useCopyNow, useImportRun, useOverview, useSession, useAddLeadNote, useAddLeadToGroup, useFreshLeads, useGroupParticipants, useLead, useLeads, useSetLeadStatus, useStartGoogle, useVerifyCode } from "./queries";
+import { queryKeys, useCopyNow, useImportRun, useOverview, useSession, useAddLead, useAddLeadNote, useAddLeadPhone, useAddLeadToGroup, useFreshLeads, useGroupParticipants, useLead, useLeads, useSetLeadStatus, useStartGoogle, useVerifyCode } from "./queries";
+import type { LeadsService } from "./services";
 import type { GroupParticipant, Lead, LeadEvent, MondayCopy } from "./types";
 import { testLead } from "../test/leads";
 
@@ -235,5 +236,35 @@ describe("useFreshLeads", () => {
     const { counts } = await openPage({ leadAccess: "none" });
     await act(async () => {});
     expect(counts).not.toHaveBeenCalled();
+  });
+});
+
+describe("adding leads and phones", () => {
+  it("has a lead added by hand ready to open, and refreshes the leads and the overview", async () => {
+    const { services, client, wrapper } = setup();
+    const added = testLead({ id: "lead-7", phone: null, instagramUsername: "test.user1", source: "manual", status: "new" });
+    const add = vi.fn<LeadsService["add"]>(async () => added);
+    services.leads.add = add;
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    const { result } = renderHook(() => useAddLead(), { wrapper });
+    await act(() => result.current.mutateAsync({ name: "דנה טסט", instagramUsername: "test.user1" }));
+    expect(add).toHaveBeenCalledWith({ name: "דנה טסט", instagramUsername: "test.user1" });
+    expect(client.getQueryData(queryKeys.lead("lead-7"))).toEqual(added);
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["leads"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["overview"] });
+  });
+
+  it("shows a phone given to a lead at once, and refreshes the leads and the message counts", async () => {
+    const { services, client, wrapper } = setup();
+    const saved = testLead({ id: "lead-7", phone: "0500000101" });
+    const addPhone = vi.fn<LeadsService["addPhone"]>(async () => saved);
+    services.leads.addPhone = addPhone;
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    const { result } = renderHook(() => useAddLeadPhone(), { wrapper });
+    await act(() => result.current.mutateAsync({ id: "lead-7", phone: "050-000-0101" }));
+    expect(addPhone).toHaveBeenCalledWith("lead-7", "050-000-0101");
+    expect(client.getQueryData(queryKeys.lead("lead-7"))).toEqual(saved);
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["leads"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["messages", "count"] });
   });
 });

@@ -17,6 +17,7 @@ import {
   addNoteToItem,
 } from "../monday/monday.service.js";
 import { salestrailClient } from "./salestrail.client.js";
+import { copyCallSummaryToCrm, copyCallToCrm } from "./calls.crm.js";
 import { transcribeAudio } from "../../lib/transcribe.js";
 import type { SalestrailWebhookPayload } from "./calls.validator.js";
 import type { CallTestInjectBody } from "./calls.validator.js";
@@ -49,6 +50,9 @@ export async function handleSalestrailCall(
     { callId: payload.callId, phone, sourceDetail: payload.sourceDetail, duration: payload.duration, answered: payload.answered, inbound: payload.inbound, startTime: payload.startTime, userName: payload.userName, userPhone: payload.userPhone },
     "Processing Salestrail call",
   );
+
+  // The CRM's own copy of the call, started first and never waited for (calls.crm.ts).
+  copyCallToCrm(payload, toEpochMs(payload.startTime));
 
   // Salestrail "backsync" (a SIM newly ticked in Track SIM Cards, a reinstall) replays
   // weeks of old calls as fresh webhooks. 2026-10-05: 369 such calls in 5 minutes bumped
@@ -168,6 +172,9 @@ async function runRecordingJob(job: PendingRecording): Promise<void> {
     // Persist immediately: a later Monday failure must not cost another Gemini call.
     saveRecordingSummary(job.id, summary);
   }
+
+  // The CRM's own copy of the summary, on this call's note (calls.crm.ts). Never waited for.
+  copyCallSummaryToCrm(job.call_id, summary);
 
   // Latest-call-wins. An uncertain/unparseable timestamp is treated as "now" so a
   // real summary is never silently dropped (and can't collapse to epoch 0).

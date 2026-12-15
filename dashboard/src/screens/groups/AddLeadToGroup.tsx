@@ -9,11 +9,16 @@ import { SectionHeader } from "../../ui/SectionHeader";
 import { EmptyState } from "../../ui/states";
 import { Surface } from "../../ui/Surface";
 import { useToast } from "../../ui/toast-context";
+import { errorText } from "../greetings/messages-model";
+import { contactLine } from "../leads/leads-model";
 
 const MIN_CHARS = 2;
 const MAX_RESULTS = 8;
 
-/** Finds a lead by name or phone and registers her in this group, making her customer card if she has none. */
+/**
+ * Finds a lead by name, phone or Instagram username and registers her in this group, making her customer card if she
+ * has none. A lead without a phone can't join yet: her row says to add one first.
+ */
 export function AddLeadToGroup({ groupId }: { groupId: string }) {
   const { groupsCopy: copy, leadsCopy } = useCopy();
   const text = copy.manage.addLead;
@@ -30,7 +35,7 @@ export function AddLeadToGroup({ groupId }: { groupId: string }) {
       { id: groupId, leadId: lead.id },
       {
         onSuccess: ({ alreadyMember }) => toast.show({ message: alreadyMember ? text.already : text.joined(lead.name) }),
-        onError: () => toast.show({ message: text.failed, tone: "warning" }),
+        onError: (error) => toast.show({ message: errorText({ "phone-required": text.needsPhone }, error, text.failed), tone: "warning" }),
       },
     );
 
@@ -46,12 +51,18 @@ export function AddLeadToGroup({ groupId }: { groupId: string }) {
                 <div className="min-w-0">
                   <p className="truncate text-small font-medium text-ink">{lead.name}</p>
                   <p className="truncate text-caption text-mute">
-                    <Ltr>{lead.phone}</Ltr>
-                    {copy.sep}
+                    {contactLine(lead) ? (
+                      <>
+                        <Ltr>{contactLine(lead)}</Ltr>
+                        {copy.sep}
+                      </>
+                    ) : null}
                     {leadsCopy.status[lead.status]}
                   </p>
+                  {/* A trip needs her number: it's added on her card first. */}
+                  {lead.phone ? null : <p className="text-caption text-status-warning">{text.needsPhone}</p>}
                 </div>
-                <Button variant="outline" size="sm" disabled={add.isPending} onClick={() => join(lead)}>
+                <Button variant="outline" size="sm" disabled={add.isPending || !lead.phone} onClick={() => join(lead)}>
                   {text.add}
                 </Button>
               </li>

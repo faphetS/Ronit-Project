@@ -9,6 +9,7 @@ import { addDays, dayAt, isoDay, monthDays, now, shiftMonth, weekStart } from ".
 import { formatMonthYear } from "../../lib/format";
 import { hebrewDateParts } from "../../lib/hebrew";
 import { holidayOn, nextHoliday, type HolidayKey } from "../../lib/holidays";
+import { ApiError } from "../http/client";
 import { MESSAGE_TOKENS } from "../messages";
 import { estimateSendMinutes, isOpenLead, passportExpiresSoon } from "../rules";
 import { NotFoundError, type CustomerCounts, type CustomerQuery, type LeadCounts, type LeadFilters, type Services } from "../services";
@@ -42,7 +43,7 @@ import type {
   UserDirectory,
   UserInvite,
 } from "../types";
-import { createDemoMessages, createOptOuts, type DemoOptOuts } from "./demoMessages";
+import { createDemoMessages, createOptOuts, phoneKey, type DemoOptOuts } from "./demoMessages";
 
 /** Everything but the session, which stays on the API. */
 export type DataServices = Omit<Services, "session">;
@@ -65,14 +66,6 @@ const LEAD_NAMES = [
   "אורית חדד", "רחל אוחיון", "מירב סויסה", "מאיה לוי", "הדס כץ", "אפרת ששון", "ליאת בן דוד", "שרית אלון", "גלית רוזן", "נעמה פישר",
 ];
 const SOURCES: LeadSource[] = ["facebook", "instagram", "facebook", "landing-page", "instagram", "referral"];
-const MONDAY_GROUP: Record<LeadStatus, string> = {
-  new: "לידים חדשים",
-  talking: "פולואפ",
-  "details-sent": "פולואפ",
-  "no-answer": "אין מענה",
-  registered: "נסגרו",
-  "not-relevant": "לא רלוונטי",
-};
 const LEAD_NOTE: Record<LeadStatus, string> = {
   new: "מילאה את טופס חנוכה",
   talking: "ביקשה שיחזרו אליה אחרי 16:00",
@@ -86,6 +79,12 @@ const NEXT_STEP: Partial<Record<LeadStatus, string>> = {
   "details-sent": "לוודא שקיבלה את הפרטים",
   "no-answer": "לנסות שוב בערב",
 };
+/** Made-up people who wrote only on Instagram: the CRM has their username, or for one of them not even that. */
+const INSTAGRAM_ONLY: ReadonlyArray<{ name: string; username: string | null; status: LeadStatus; age: number; time: string; note: string }> = [
+  { name: "שירה קליין", username: "demo.shira.k", status: "new", age: 0, time: "08:40", note: "התעניינה בטיסה חנוכה" },
+  { name: "רוני אלמוג", username: "demo.roni.a", status: "talking", age: 1, time: "21:15", note: "בחרה בטיסה: ר״ח כסלו" },
+  { name: "פנייה מאינסטגרם", username: null, status: "no-answer", age: 3, time: "12:05", note: "פנתה שוב דרך אינסטגרם" },
+];
 
 function statusFor(age: number, index: number): LeadStatus {
   if (age <= 1) return index % 3 === 2 ? "talking" : "new";
@@ -107,14 +106,12 @@ function buildLeads(): Lead[] {
         id: `demo-${leads.length}`,
         name: LEAD_NAMES[(offset * 5 + index * 3) % LEAD_NAMES.length],
         phone: `05${(offset + index) % 9}${String(1_000_000 + ((offset * 7919 + index * 104_729) % 9_000_000)).slice(0, 7)}`,
+        instagramUsername: null,
         source,
         status,
         service: (offset + index) % 5 === 0 ? "challah" : "uman",
         groupId: null,
         assigneeId: null,
-        mondayBoard: BOARD.crm,
-        mondayGroup: MONDAY_GROUP[status],
-        mondayUrl: "https://example.monday.com/boards/1/pulses/1",
         createdAt: at,
         updatedAt: at,
         lastNote: LEAD_NOTE[status],
@@ -125,13 +122,41 @@ function buildLeads(): Lead[] {
         inquiryOn: day,
         lastMessage: source === "instagram" ? "היי, אשמח לפרטים על הטיסה לאומן בחנוכה" : null,
         nextStep: NEXT_STEP[status] ?? null,
-        mondayPending: false,
         customerId: null,
         tagged: [],
         history: [],
       });
     }
   });
+  // And the people who wrote only on Instagram, with no phone yet.
+  for (const seed of INSTAGRAM_ONLY) {
+    const day = isoDay(addDays(dayAt(today), -seed.age));
+    const at = iso(dayAt(day, seed.time));
+    leads.push({
+      id: `demo-ig-${leads.length}`,
+      name: seed.name,
+      phone: null,
+      instagramUsername: seed.username,
+      source: "instagram",
+      status: seed.status,
+      service: "uman",
+      groupId: null,
+      assigneeId: null,
+      createdAt: at,
+      updatedAt: at,
+      lastNote: seed.note,
+      lastNoteCategory: "auto",
+      archived: false,
+      calls: 0,
+      lastCallOn: null,
+      inquiryOn: day,
+      lastMessage: "היי, אפשר פרטים על הטיסה לאומן?",
+      nextStep: null,
+      customerId: null,
+      tagged: [],
+      history: [],
+    });
+  }
   return leads;
 }
 
@@ -139,14 +164,52 @@ function buildLeads(): Lead[] {
 const tagsOf = (ids: readonly string[] = []) => [...new Set(ids)].slice(0, 20);
 const copyNote = (note: LeadEvent): LeadEvent => ({ ...note, mentions: [...note.mentions] });
 
+/** A note the CRM writes itself: a call with its summary, or an automatic one. Nobody wrote it, so nobody edits it. */
+const systemNote = (at: string, text: string, category: "call" | "auto"): LeadEvent => ({
+  id: nextId("ln"),
+  at,
+  text,
+  byUserId: null,
+  author: null,
+  mondayBoard: null,
+  source: "crm",
+  editedAt: null,
+  mentions: [],
+  category,
+});
+
+/** As the API refuses an edit or a delete of a call or an automatic note. */
+function refuseLockedNote(note: LeadEvent): void {
+  if (note.category === "call" || note.category === "auto") throw new ApiError(403, "NOTE_LOCKED", "NOTE_LOCKED");
+}
+
+// ---- Leads added by hand, with the API's rules ----
+
+const NAME_LIMIT = 120;
+const NOTE_LIMIT = 2000;
+const USERNAME = /^[A-Za-z0-9._]{1,30}$/;
+
+/** As the API refuses a form it can't take. */
+const invalid = () => new ApiError(400, "VALIDATION_ERROR", "VALIDATION_ERROR");
+
+/** At least 7 digits, as the API asks of a phone. */
+const enoughDigits = (phone: string) => phone.replace(/\D/g, "").length >= 7;
+
+/** Whether the lead has this number or this (lowercase) Instagram username. Archived leads count, as in the API. */
+function sameContact(lead: Lead, phone: string | null, username: string | null): boolean {
+  if (phone && lead.phone && phoneKey(lead.phone) === phoneKey(phone)) return true;
+  return Boolean(username && lead.instagramUsername && lead.instagramUsername.toLowerCase() === username);
+}
+
 function createLeads(leads: Lead[], me: StaffUser, optOuts: DemoOptOuts, log: (entry: AuditEntry) => void): DataServices["leads"] {
   // The notes written in the CRM, newest first, per lead.
   const crmNotes = new Map<string, LeadEvent[]>();
   const notesOf = (id: string) => crmNotes.get(id) ?? [];
   // The notes whose tag of the demo user was opened from the bell, or marked read.
   const seen = new Set<string>();
-  // Each lead's made-up Monday note, kept apart: a CRM note updates lastNote, and must not reappear as Monday's.
-  const mondayNote = new Map(leads.map((lead) => [lead.id, { text: lead.lastNote, at: lead.updatedAt }]));
+  // Each lead's made-up Monday note, kept apart: a CRM note updates lastNote, and must not reappear as Monday's. Leads
+  // who wrote only on Instagram came in after the copy stopped: their first note is the CRM's own.
+  const mondayNote = new Map(leads.filter((lead) => lead.phone !== null).map((lead) => [lead.id, { text: lead.lastNote, at: lead.updatedAt }]));
   const findLead = (id: string) => {
     const lead = leads.find((entry) => entry.id === id);
     if (!lead) throw new NotFoundError("Lead", id);
@@ -163,7 +226,8 @@ function createLeads(leads: Lead[], me: StaffUser, optOuts: DemoOptOuts, log: (e
     leads[leads.indexOf(lead)] = { ...lead, lastNote: note.text, lastNoteCategory: note.category, updatedAt: note.at };
   };
   // A teammate tagged the demo user on a lead in conversation 40 minutes ago, so the bell has one to show.
-  const tagged = leads.findLast((lead) => lead.status === "talking");
+  // On a lead with a phone, so everything on the demo's first card works, a group and the opt-out too.
+  const tagged = leads.findLast((lead) => lead.status === "talking" && lead.phone !== null);
   if (tagged) {
     write(tagged, {
       id: nextId("ln"),
@@ -179,7 +243,7 @@ function createLeads(leads: Lead[], me: StaffUser, optOuts: DemoOptOuts, log: (e
     });
   }
   // And the demo user passed a new lead to Michal two hours ago, so the board shows a teammate's face on a card too.
-  const passed = leads.findLast((lead) => lead.status === "new");
+  const passed = leads.findLast((lead) => lead.status === "new" && lead.phone !== null);
   if (passed) {
     write(passed, {
       id: nextId("ln"),
@@ -194,6 +258,14 @@ function createLeads(leads: Lead[], me: StaffUser, optOuts: DemoOptOuts, log: (e
       category: "note",
     });
   }
+  // The notes the CRM writes itself: what a lead from Instagram asked, and two calls with their summaries. Each lead is
+  // found again before it's written, since a write replaces it in the list.
+  for (const lead of leads.filter((entry) => entry.phone === null)) write(lead, systemNote(lead.createdAt, lead.lastNote, "auto"));
+  const hourAfter = (lead: Lead) => iso(new Date(new Date(lead.createdAt).getTime() + 60 * 60_000));
+  const outbound = leads.find((lead) => lead.status === "details-sent" && lead.phone !== null);
+  if (outbound) write(outbound, systemNote(hourAfter(outbound), "שיחה יוצאת · 4:12 · מיכל לוי\n\nביקשה לשמוע על חדר יחיד ועל הטיסה חזרה. לחזור אליה ביום ראשון.", "call"));
+  const inbound = leads.find((lead) => lead.status === "registered" && lead.phone !== null);
+  if (inbound) write(inbound, systemNote(hourAfter(inbound), "שיחה נכנסת · 2:05\n\nשאלה מתי לשלוח את הדרכון. הוסבר לה שעד שבועיים לפני הטיסה.", "call"));
   // Who a lead's notes tag, each once, the most recently tagged first (notes are kept newest first).
   const taggedOf = (id: string) => [...new Set(notesOf(id).flatMap((note) => note.mentions))];
   // The notes that tag the demo user, newest first. Tagging yourself doesn't ring the bell.
@@ -207,25 +279,49 @@ function createLeads(leads: Lead[], me: StaffUser, optOuts: DemoOptOuts, log: (e
       .sort((a, b) => b.at.localeCompare(a.at));
   const unread = () => myMentions().filter((mention) => !mention.seen).length;
   const arrived = (lead: Lead) => lead.inquiryOn ?? isoDay(new Date(lead.createdAt));
+  // The made-up notes from before the CRM kept its own leads; a lead added since has none.
+  const olderNotes = (lead: Lead): LeadEvent[] => {
+    const older = mondayNote.get(lead.id);
+    if (!older) return [];
+    const copied = (id: string, at: string, text: string): LeadEvent => ({
+      id,
+      at,
+      text,
+      byUserId: null,
+      author: OFFICE_NOTES,
+      mondayBoard: BOARD.crm,
+      source: "monday",
+      editedAt: null,
+      mentions: [],
+      category: "note",
+    });
+    const latest = copied(`${lead.id}-note`, older.at, older.text);
+    return lead.status === "new" ? [latest] : [latest, copied(`${lead.id}-first`, lead.createdAt, "פנתה דרך הטופס, ביקשה פרטים על הטיסה")];
+  };
   const get = async (id: string): Promise<Lead> => {
-    const lead = leads.find((entry) => entry.id === id);
-    if (!lead) throw new NotFoundError("Lead", id);
-    const first = { id: `${id}-first`, at: lead.createdAt, text: "פנתה דרך הטופס, ביקשה פרטים על הטיסה", byUserId: null, author: OFFICE_NOTES, mondayBoard: lead.mondayBoard, source: "monday" as const, editedAt: null, mentions: [], category: "note" as const };
-    const monday = mondayNote.get(id) ?? { text: lead.lastNote, at: lead.updatedAt };
-    const latest = { id: `${id}-note`, at: monday.at, text: monday.text, byUserId: null, author: OFFICE_NOTES, mondayBoard: lead.mondayBoard, source: "monday" as const, editedAt: null, mentions: [], category: "note" as const };
-    const fromMonday = lead.status === "new" ? [latest] : [latest, first];
-    return { ...lead, tagged: taggedOf(id), messagesOptOut: optOuts.has(lead.phone), history: [...notesOf(id).map(copyNote), ...fromMonday] };
+    const lead = findLead(id);
+    // A lead with no number has no number to stop messages to.
+    const messagesOptOut = lead.phone !== null && optOuts.has(lead.phone);
+    return { ...lead, tagged: taggedOf(id), messagesOptOut, history: [...notesOf(id).map(copyNote), ...olderNotes(lead)] };
   };
   return {
     list: async (filters: LeadFilters = {}) => {
       const term = filters.search?.trim() ?? "";
       const digits = term.replace(/\D/g, "");
+      // A username is found with or without its "@", in any case.
+      const handle = term.replace(/^@/, "").toLowerCase();
       return leads
         .filter((lead) => (filters.day ? arrived(lead) === filters.day : term ? true : !lead.archived))
         .filter((lead) => (!filters.status || filters.status === "all" ? lead.status !== "not-relevant" : lead.status === filters.status))
         .filter((lead) => !filters.source || lead.source === filters.source)
         .filter((lead) => !filters.service || lead.service === filters.service)
-        .filter((lead) => !term || lead.name.includes(term) || (digits.length > 0 && lead.phone.includes(digits)))
+        .filter(
+          (lead) =>
+            !term ||
+            lead.name.includes(term) ||
+            (digits.length > 0 && lead.phone !== null && lead.phone.includes(digits)) ||
+            (handle.length > 0 && lead.instagramUsername !== null && lead.instagramUsername.includes(handle)),
+        )
         .filter((lead) => filters.tagged !== "me" || taggedOf(lead.id).includes(me.id))
         .map((lead) => ({ ...lead, tagged: taggedOf(lead.id) }))
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -245,15 +341,17 @@ function createLeads(leads: Lead[], me: StaffUser, optOuts: DemoOptOuts, log: (e
       return [...tally.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([day, count]) => ({ day, count }));
     },
     get,
-    // In memory only, like every change in the demo: there's no Monday behind it, so nothing waits.
+    // In memory only, like every change in the demo.
     setStatus: async (id, status) => {
       const index = leads.findIndex((entry) => entry.id === id);
       if (index < 0) throw new NotFoundError("Lead", id);
-      leads[index] = { ...leads[index], status, mondayPending: false };
+      leads[index] = { ...leads[index], status };
       return get(id);
     },
     setOptOut: async (id, optedOut) => {
       const lead = findLead(id);
+      // As the API answers: a lead with no number has no messages to stop.
+      if (!lead.phone) throw new ApiError(400, "NO_NUMBER", "NO_NUMBER");
       optOuts.set(lead.phone, optedOut);
       log({ id: nextId("a"), at: iso(now()), byUserId: me.id, action: "message-opt-out", name: lead.name, optedOut, customerId: null, leadId: lead.id });
       return get(id);
@@ -277,6 +375,7 @@ function createLeads(leads: Lead[], me: StaffUser, optOuts: DemoOptOuts, log: (e
     },
     editNote: async (id, noteId, text, mentions, category) => {
       const note = findNote(id, noteId);
+      refuseLockedNote(note);
       note.text = text;
       note.editedAt = iso(now());
       if (mentions) note.mentions = tagsOf(mentions);
@@ -288,6 +387,7 @@ function createLeads(leads: Lead[], me: StaffUser, optOuts: DemoOptOuts, log: (e
     },
     deleteNote: async (id, noteId) => {
       const note = findNote(id, noteId);
+      refuseLockedNote(note);
       crmNotes.set(id, notesOf(id).filter((entry) => entry !== note));
     },
     mentions: async () => {
@@ -297,6 +397,57 @@ function createLeads(leads: Lead[], me: StaffUser, optOuts: DemoOptOuts, log: (e
     markMentionsSeen: async (noteIds) => {
       for (const mention of myMentions()) if (!noteIds || noteIds.includes(mention.noteId)) seen.add(mention.noteId);
       return { unread: unread() };
+    },
+    // As the API adds a lead by hand: a name, and a phone or an Instagram username that no other lead has.
+    add: async (input) => {
+      const name = input.name.trim();
+      const phone = input.phone?.trim() || null;
+      const username = input.instagramUsername?.trim().replace(/^@/, "").toLowerCase() || null;
+      const note = input.note?.trim() || null;
+      if (!name || name.length > NAME_LIMIT || (note?.length ?? 0) > NOTE_LIMIT) throw invalid();
+      if (!phone && !username) throw invalid();
+      if (phone && !enoughDigits(phone)) throw invalid();
+      if (username && !USERNAME.test(username)) throw invalid();
+      const existing = leads.find((lead) => sameContact(lead, phone, username));
+      if (existing) throw new ApiError(409, "LEAD_EXISTS", "LEAD_EXISTS", { leadId: existing.id });
+      const at = iso(now());
+      const lead: Lead = {
+        id: nextId("demo-new"),
+        name,
+        phone: phone ? phoneKey(phone) : null,
+        instagramUsername: username,
+        source: input.source ?? "manual",
+        status: "new",
+        service: input.service ?? null,
+        groupId: null,
+        assigneeId: null,
+        createdAt: at,
+        updatedAt: at,
+        lastNote: "",
+        lastNoteCategory: "note",
+        archived: false,
+        calls: 0,
+        lastCallOn: null,
+        inquiryOn: isoDay(now()),
+        lastMessage: null,
+        nextStep: null,
+        customerId: null,
+        tagged: [],
+        history: [],
+      };
+      leads.push(lead);
+      if (note) write(lead, { id: nextId("ln"), at, text: note, byUserId: me.id, author: me.name, mondayBoard: null, source: "crm", editedAt: null, mentions: [], category: "note" });
+      return get(lead.id);
+    },
+    // As the API gives a lead with no phone her number, unless another lead has it.
+    addPhone: async (id, phone) => {
+      const lead = findLead(id);
+      if (!enoughDigits(phone)) throw invalid();
+      if (lead.phone) throw new ApiError(409, "HAS_PHONE", "HAS_PHONE");
+      const other = leads.find((entry) => entry.id !== id && sameContact(entry, phone, null));
+      if (other) throw new ApiError(409, "LEAD_EXISTS", "LEAD_EXISTS", { leadId: other.id });
+      leads[leads.indexOf(lead)] = { ...lead, phone: phoneKey(phone) };
+      return get(id);
     },
   };
 }
@@ -1030,14 +1181,17 @@ export function createDemoServices(me: StaffUser): DataServices {
         const leadIndex = leads.findIndex((entry) => entry.id === leadId);
         if (leadIndex < 0) throw new NotFoundError("Lead", leadId);
         const lead = leads[leadIndex];
-        let customer = customers.find((entry) => entry.id === lead.customerId) ?? customers.find((entry) => entry.phone === lead.phone);
+        // As the API answers: her customer card is made from her number, so a group needs one.
+        const phone = lead.phone;
+        if (!phone) throw new ApiError(409, "PHONE_REQUIRED", "PHONE_REQUIRED");
+        let customer = customers.find((entry) => entry.id === lead.customerId) ?? customers.find((entry) => entry.phone === phone);
         if (!customer) {
           const [firstName = lead.name, ...rest] = lead.name.split(" ");
           customer = {
             id: nextId("c"),
             firstName,
             lastName: rest.join(" "),
-            phone: lead.phone,
+            phone,
             whatsappConnected: false,
             groupIds: [],
             source: "monday",
@@ -1065,7 +1219,6 @@ export function createDemoServices(me: StaffUser): DataServices {
         leads[leadIndex] = {
           ...lead,
           status: "registered",
-          mondayPending: false,
           customerId: customer.id,
           groups: joined.some((entry) => entry.id === id) ? joined : [...joined, { id, name: group.name, type: group.type }],
         };

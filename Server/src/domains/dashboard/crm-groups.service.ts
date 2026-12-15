@@ -63,25 +63,25 @@ const SAME_NAME = "regexp_replace(btrim(first_name || ' ' || last_name), '\\s+',
 /**
  * Puts a lead in a group, in one transaction: the customer card (the lead's own, else the newest with the same phone and name,
  * else a new one), the membership, the link on the lead, the "registered" status and the audit row.
- * statusChanged tells the route whether Monday's label needs a push.
+ * A lead without a phone is refused with PHONE_REQUIRED before anything changes: a trip needs her number.
  */
 export async function joinGroup(
   db: Db,
-  crmBoardId: string,
   groupId: string,
   leadId: string,
   byUserId: string,
   now: Date,
-): Promise<{ customerId: string; alreadyMember: boolean; statusChanged: boolean }> {
+): Promise<{ customerId: string; alreadyMember: boolean }> {
   return db.transaction(async (tx) => {
     const group = await tx.query("SELECT 1 FROM groups WHERE id = $1 AND removed_at IS NULL", [groupId]);
     if (!group.rows[0]) throw new NotFoundError("Group");
-    const found = await tx.query<{ name: string; phone: string; source: string; customer_id: string | null }>(
+    const found = await tx.query<{ name: string; phone: string | null; source: string; customer_id: string | null }>(
       "SELECT name, phone, source, customer_id FROM leads WHERE id = $1 AND removed_at IS NULL FOR UPDATE",
       [leadId],
     );
     const lead = found.rows[0];
     if (!lead) throw new NotFoundError("Lead");
+    if (!lead.phone) throw new AppError(409, "Add a phone to this lead before adding her to a group", "PHONE_REQUIRED");
 
     let customerId = lead.customer_id;
     if (customerId) {
@@ -114,14 +114,14 @@ export async function joinGroup(
     );
     const alreadyMember = inserted.rows.length === 0;
     await tx.query("UPDATE leads SET customer_id = $2 WHERE id = $1", [leadId, customerId]);
-    const status = await applyStatusChange(tx, crmBoardId, { leadId, status: "registered", byUserId }, now);
+    await applyStatusChange(tx, { leadId, status: "registered", byUserId }, now);
     await tx.query("INSERT INTO audit_log (at, by_user_id, action, customer_id, details) VALUES ($1, $2, 'lead-joined-group', $3, $4::text::jsonb)", [
       now,
       byUserId,
       customerId,
       JSON.stringify({ leadId, groupId }),
     ]);
-    return { customerId, alreadyMember, statusChanged: status === "changed" };
+    return { customerId, alreadyMember };
   });
 }
 
