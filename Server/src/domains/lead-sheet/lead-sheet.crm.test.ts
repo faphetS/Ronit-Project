@@ -55,7 +55,7 @@ import { receiveLead } from "../leads-intake/lead-intake.service.js";
 import type { ReceiveLeadInput, ReceiveLeadResult } from "../leads-intake/lead-intake.types.js";
 import { MondayRateLimitError, gql } from "../monday/monday.client.js";
 import { createLeadRow, findLeadByPhone } from "../monday/monday.service.js";
-import { leadNoteText } from "./lead-sheet.crm.js";
+import { copySheetsToCrm, leadNoteText } from "./lead-sheet.crm.js";
 import { startLeadSheetSync } from "./lead-sheet.cron.js";
 import { sheetLeads } from "./lead-sheet.parse.js";
 
@@ -67,6 +67,7 @@ const row = (id: string, created: string, platform: string, name: string, phone:
 const SHEET_1 = "https://sheets.test/form-1.csv";
 const SHEET_2 = "https://sheets.test/form-2.csv";
 const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+const fetchCsv = async (url: string) => state.sheets.get(url) ?? "";
 
 let db: TestDb;
 let job: () => Promise<void>;
@@ -225,5 +226,82 @@ describe("form leads from the sheets also go into the CRM", () => {
 
     expect(receiveLead).toHaveBeenCalledTimes(2);
     expect(state.crmLeads).toBe(1);
+  });
+
+  it("a row is marked for the CRM only once its write is done, and a second run meanwhile doesn't write it again", async () => {
+    state.sheets.set(SHEET_1, csv([row("fresh", minutesAgo(5), "fb", "רות טסט", "+972500000102")]));
+    state.sheets.set(SHEET_2, csv([]));
+    let finish!: () => void;
+    vi.mocked(receiveLead).mockImplementationOnce(async (input) => {
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      return crmWrite(input);
+    });
+
+    try {
+      await job();
+      await vi.waitFor(() => expect(receiveLead).toHaveBeenCalledTimes(1));
+      // Still writing: a restart now would leave the row unmarked, so it is written after the restart.
+      expect(state.marks.has("crm_lead_sheet:fresh")).toBe(false);
+      await job();
+    } finally {
+      finish();
+      await crmWritesSettled();
+    }
+
+    expect(state.marks.has("crm_lead_sheet:fresh")).toBe(true);
+    expect(receiveLead).toHaveBeenCalledTimes(1);
+    expect(state.crmLeads).toBe(1);
+  });
+});
+
+describe("nothing old is replayed into the CRM", () => {
+  const daysAgo = (days: number) => minutesAgo(days * 24 * 60);
+
+  it("at go-live, every row main's own memory handled counts as done for the CRM", async () => {
+    state.sheets.set(SHEET_1, csv([row("handled-1", minutesAgo(60), "fb", "א טסט", "+972500000101"), row("handled-2", daysAgo(1), "ig", "ב טסט", "+972500000102")]));
+    state.sheets.set(SHEET_2, csv([row("handled-3", minutesAgo(30), "fb", "ג טסט", "+972500000103")]));
+    for (const id of ["handled-1", "handled-2", "handled-3"]) state.marks.add(`lead_sheet:${id}`);
+
+    await job();
+    await crmWritesSettled();
+
+    expect(receiveLead).not.toHaveBeenCalled();
+  });
+
+  it("the first read of a sheet marks its rows older than 3 days as done without writing them; newer ones go in", async () => {
+    state.sheets.set(SHEET_1, csv([row("old", daysAgo(4), "fb", "א טסט", "+972500000101"), row("recent", daysAgo(2), "fb", "ב טסט", "+972500000102")]));
+    state.sheets.set(SHEET_2, csv([row("old-2", daysAgo(30), "ig", "ג טסט", "+972500000103")]));
+
+    await job();
+    await crmWritesSettled();
+
+    expect(vi.mocked(receiveLead).mock.calls.map(([lead]) => lead.phone)).toEqual(["0500000102"]);
+    expect(state.marks.has("crm_lead_sheet:old")).toBe(true);
+    expect(state.marks.has("crm_lead_sheet:old-2")).toBe(true);
+
+    // Main's own pass is unchanged: it still looks at the old rows for Monday.
+    expect(vi.mocked(createLeadRow).mock.calls.map(([lead]) => lead.phone).sort()).toEqual(["0500000101", "0500000102", "0500000103"]);
+    // Later runs never write them either.
+    await job();
+    await crmWritesSettled();
+    expect(receiveLead).toHaveBeenCalledTimes(1);
+  });
+
+  it("a sheet added later: its old rows are marked on its first read, while an old row new to a sheet read before goes in", async () => {
+    const added = "https://sheets.test/form-3.csv";
+    state.sheets.set(SHEET_1, csv([row("recent", minutesAgo(60), "fb", "א טסט", "+972500000101")]));
+    await copySheetsToCrm([SHEET_1], fetchCsv, "uman");
+    await crmWritesSettled();
+    expect(receiveLead).toHaveBeenCalledTimes(1);
+
+    state.sheets.set(SHEET_1, csv([row("recent", minutesAgo(60), "fb", "א טסט", "+972500000101"), row("late", daysAgo(5), "fb", "ב טסט", "+972500000102")]));
+    state.sheets.set(added, csv([row("added-old", daysAgo(10), "fb", "ג טסט", "+972500000103"), row("added-new", minutesAgo(5), "ig", "ד טסט", "+972500000104")]));
+    await copySheetsToCrm([SHEET_1, added], fetchCsv, "uman");
+    await crmWritesSettled();
+
+    expect(vi.mocked(receiveLead).mock.calls.map(([lead]) => lead.phone)).toEqual(["0500000101", "0500000102", "0500000104"]);
+    expect(state.marks.has("crm_lead_sheet:added-old")).toBe(true);
   });
 });
