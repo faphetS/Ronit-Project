@@ -16,12 +16,14 @@ vi.mock("../whatsapp/uman-welcome.service.js", () => ({
   maybeSendUmanWelcome: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("../../config/db.js", () => ({ enqueueMondayLead: vi.fn() }));
+vi.mock("../monday-copy/monday-copy.cron.js", () => ({ leadChangedInMonday: vi.fn() }));
 
 import { handleLeadReady, handleLeadFallback, verifyMondaySecret } from "./monday.controller.js";
 import { UnauthorizedError } from "../../lib/errors.js";
 import * as mondayService from "./monday.service.js";
 import * as umanWelcome from "../whatsapp/uman-welcome.service.js";
 import * as db from "../../config/db.js";
+import { leadChangedInMonday } from "../monday-copy/monday-copy.cron.js";
 
 const mockReq = (body: unknown, query: Record<string, string> = {}): Request =>
   ({ body, query, ip: "127.0.0.1" }) as unknown as Request;
@@ -168,6 +170,24 @@ describe("handleLeadReady", () => {
     expect(umanWelcome.maybeSendUmanWelcome).not.toHaveBeenCalled();
     expect(res.status).toHaveBeenCalledWith(200);
     expect(res.json).toHaveBeenCalledWith({ status: "ignored" });
+  });
+
+  it("asks for the recent leads to be copied into the CRM, whatever the row's service or phone", async () => {
+    vi.mocked(mondayService.getItemServiceAndPhone).mockResolvedValue({ service: "challah", phone: null });
+    await handleLeadReady(mockReq({ event: { pulseId: 12345 } }), mockRes() as unknown as Response);
+    expect(leadChangedInMonday).toHaveBeenCalledOnce();
+  });
+
+  it("asks for them also when reading the row fails", async () => {
+    vi.mocked(mondayService.getItemServiceAndPhone).mockRejectedValue(new Error("network error"));
+    await handleLeadReady(mockReq({ event: { pulseId: 12345 } }), mockRes() as unknown as Response);
+    expect(leadChangedInMonday).toHaveBeenCalledOnce();
+  });
+
+  it("a challenge or an unknown payload doesn't ask for a copy", async () => {
+    await handleLeadReady(mockReq({ challenge: "abc123" }), mockRes() as unknown as Response);
+    await handleLeadReady(mockReq({ unexpected: "data" }), mockRes() as unknown as Response);
+    expect(leadChangedInMonday).not.toHaveBeenCalled();
   });
 
   it("getItemServiceAndPhone throws → logs error, still returns 200", async () => {

@@ -6,7 +6,8 @@ vi.mock("../../config/logger.js", () => ({
 
 import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.js";
 import { MondayRateLimitError } from "../monday/monday.client.js";
-import { copyFromMonday, copyIfStale, latestRun, nextScheduledCopy, startManualCopy, type CopyDeps } from "./monday-copy.service.js";
+import { logger } from "../../config/logger.js";
+import { copyFromMonday, copyIfStale, copyRecentLeads, latestRun, nextScheduledCopy, startManualCopy, type CopyDeps } from "./monday-copy.service.js";
 import { ARCHIVE, CHALLAH, CRM, FLIGHT, fakeAccount, fakeMonday, type FakeMonday } from "./monday-copy.fake.js";
 
 // ---- The tests ----
@@ -210,6 +211,110 @@ describe("copyFromMonday", () => {
     expect(run.error).toContain("limit of 3");
     expect((await leads())[0].name).toBe("יעל פרץ");
     expect((await latestRun(db))?.id).toBe(run.id);
+  });
+});
+
+/** A lead added to Monday now, at the top of the board. */
+function addLead(id: string, name: string, phone: string | null, at: string) {
+  board(CRM).rows.unshift({ id, name, group: phone ? "g_new" : "g_nophone", created: at, updated: at, values: phone ? { phone } : { ig: "היי, אפשר פרטים?" } });
+}
+
+describe("copyRecentLeads", () => {
+  it("adds a new lead with its note and follows a changed one in a single call, and leaves every other lead and note as it is", async () => {
+    await copyFromMonday(deps(), "schedule");
+    clock = new Date("2026-11-02T08:10:00Z");
+    addLead("104", "דנה לוי", "0521234567", "2026-11-02T08:09:00Z");
+    board(CRM).rows.find((row) => row.id === "103")!.values.contact = "אין מענה";
+    board(CRM).rows.find((row) => row.id === "103")!.updated = "2026-11-02T08:05:00Z";
+    board(CRM).notes.unshift({ id: "n4", item_id: "104", created_at: "2026-11-02T08:09:30Z", text_body: "מבקשת פרטים על חנוכה", creator: { name: "Ronit" } });
+    const before = monday.calls.length;
+
+    expect(await copyRecentLeads(deps())).toBe(2);
+
+    expect(monday.calls.slice(before)).toEqual(["recent"]);
+    expect(await leads()).toEqual([
+      expect.objectContaining({ monday_item_id: "101", status: "talking", removed: false }),
+      expect.objectContaining({ monday_item_id: "103", status: "no-answer", removed: false }),
+      expect.objectContaining({ monday_item_id: "104", name: "דנה לוי", status: "new", archived: false, removed: false }),
+      expect.objectContaining({ monday_item_id: "91", archived: true, removed: false }),
+    ]);
+    expect((await db.query("SELECT id, monday_item_id FROM monday_notes ORDER BY id")).rows).toEqual([
+      { id: "n1", monday_item_id: "101" },
+      { id: "n2", monday_item_id: "101" },
+      { id: "n4", monday_item_id: "104" },
+    ]);
+  });
+
+  it("brings an Instagram lead over once it has a phone", async () => {
+    await copyFromMonday(deps(), "schedule");
+    addLead("104", "dana.l", null, "2026-11-02T08:09:00Z");
+    await copyRecentLeads(deps());
+    expect((await leads()).map((lead) => lead.monday_item_id)).toEqual(["101", "103", "91"]);
+
+    board(CRM).rows[0].values.phone = "0521234567";
+    await copyRecentLeads(deps());
+    expect((await leads()).map((lead) => lead.monday_item_id)).toEqual(["101", "103", "104", "91"]);
+  });
+
+  it("keeps a status changed in the CRM that Monday doesn't have yet", async () => {
+    await copyFromMonday(deps(), "schedule");
+    await db.query("UPDATE leads SET status = 'registered', monday_label_pending = 'נסגר', status_changed_at = $1 WHERE monday_item_id = '103'", [clock]);
+    clock = new Date("2026-11-02T08:10:00Z");
+    await copyRecentLeads(deps());
+    expect((await leads()).find((lead) => lead.monday_item_id === "103")).toMatchObject({ status: "registered" });
+  });
+
+  it("isn't a run: the last full copy stays the latest one", async () => {
+    const full = await copyFromMonday(deps(), "schedule");
+    clock = new Date("2026-11-02T08:10:00Z");
+    await copyRecentLeads(deps());
+    expect((await latestRun(db))?.id).toBe(full.id);
+  });
+
+  it("waits for the first full copy", async () => {
+    expect(await copyRecentLeads(deps())).toBeNull();
+    expect(monday.calls).toEqual([]);
+    expect(await leads()).toEqual([]);
+  });
+
+  it("changes nothing and only warns while Monday is limiting calls", async () => {
+    await copyFromMonday(deps(), "schedule");
+    const before = await leads();
+    monday.fail = new MondayRateLimitError("daily", 3600, "DAILY_LIMIT_EXCEEDED");
+    expect(await copyRecentLeads(deps())).toBeNull();
+    expect(await leads()).toEqual(before);
+    expect(vi.mocked(logger.warn)).toHaveBeenLastCalledWith(expect.anything(), expect.stringContaining("Monday is limiting calls"));
+  });
+
+  it("takes turns with a full copy, so a lead that came in while it was reading isn't hidden", async () => {
+    await copyFromMonday(deps(), "schedule");
+    let recent: Promise<number | null> | undefined;
+    const gql = (async (query: string, variables?: Record<string, unknown>) => {
+      const answer = await monday.gql(query, variables);
+      // The full copy has read the CRM board's rows and reads its notes: now a lead comes in, with Monday's notice.
+      if (monday.calls.at(-1) === "notes" && !recent) {
+        addLead("104", "דנה לוי", "0521234567", "2026-11-02T08:09:00Z");
+        recent = copyRecentLeads(deps());
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      return answer;
+    }) as CopyDeps["gql"];
+
+    const run = await copyFromMonday(deps({ gql }), "schedule");
+    expect(run.status).toBe("completed");
+    expect(await recent).toBe(2);
+    expect((await leads()).find((lead) => lead.monday_item_id === "104")).toMatchObject({ name: "דנה לוי", removed: false });
+  });
+
+  it("doesn't stop a full copy from starting: that one waits a moment and runs", async () => {
+    await copyFromMonday(deps(), "schedule");
+    const before = monday.calls.length;
+    const recent = copyRecentLeads(deps());
+    const run = await copyFromMonday(deps(), "schedule");
+    expect(run.status).toBe("completed");
+    // The 2 rows changed last are 103 and 102, and 102 has no phone.
+    expect(await recent).toBe(1);
+    expect(monday.calls.slice(before, before + 2)).toEqual(["recent", "list"]);
   });
 });
 
