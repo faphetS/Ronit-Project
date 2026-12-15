@@ -98,6 +98,36 @@ describe("drainIntakeRetries", () => {
     ]);
   });
 
+  it("keeps a call's summary, or its missing one, waiting while the call still waits, then writes it under the note", async () => {
+    // Each row backs off on its own clock, so a call that failed a few times is due after a summary queued later
+    // (review 2, important 1). The CRM is down from minute 0 to minute 9.
+    await db.query("INSERT INTO leads (name, phone, status, source) VALUES ('דנה טסט', '972500000101', 'talking', 'landing-page')");
+    const start = soon();
+    const minute = (n: number) => new Date(start.getTime() + n * 60_000);
+    vi.mocked(crmDatabase).mockResolvedValue(null);
+    queueIntake("call", call, "timeout");
+    queueIntake("call", { ...call, callId: "call-2" }, "timeout");
+    for (const n of [0, 1, 3, 7]) expect(await drainIntakeRetries(minute(n))).toEqual({ replayed: 0, failed: 2, gaveUp: 0 });
+    // Minute 8: the summary and the pipeline's "no summary" come in while both calls wait until minute 15.
+    queueIntake("summary", { callId: "call-1", summary: "סיכום השיחה" }, "Its call waits on the retry list");
+    queueIntake("no-summary", { callId: "call-2" }, "Its call waits on the retry list");
+    vi.mocked(crmDatabase).mockResolvedValue(db);
+    expect(await drainIntakeRetries(minute(9))).toEqual({ replayed: 0, failed: 2, gaveUp: 0 });
+    const waiting = getDb().prepare("SELECT kind, last_error FROM lead_intake_retry WHERE kind != 'call' ORDER BY id").all();
+    expect(waiting).toEqual([
+      { kind: "summary", last_error: "Its call waits on the retry list" },
+      { kind: "no-summary", last_error: "Its call waits on the retry list" },
+    ]);
+    expect((await db.query("SELECT 1 FROM lead_notes")).rows).toEqual([]);
+    expect(await drainIntakeRetries(minute(16))).toEqual({ replayed: 4, failed: 0, gaveUp: 0 });
+    const notes = await db.query<{ call_id: string; text: string }>("SELECT call_id, text FROM lead_notes ORDER BY call_id");
+    expect(notes.rows).toEqual([
+      { call_id: "call-1", text: "שיחה נכנסת · 0:30\n\nסיכום השיחה" },
+      { call_id: "call-2", text: "שיחה נכנסת · 0:30\n\n(ללא סיכום)" },
+    ]);
+    expect(getDb().prepare("SELECT COUNT(*) AS n FROM lead_intake_retry").get()).toEqual({ n: 0 });
+  });
+
   it("waits longer after each failure, up to an hour", async () => {
     vi.mocked(crmDatabase).mockResolvedValue(null);
     queueIntake("call", call, "timeout");

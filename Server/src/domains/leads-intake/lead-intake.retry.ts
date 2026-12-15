@@ -2,7 +2,15 @@ import type { Db } from "../../config/pg.js";
 import { logger } from "../../config/logger.js";
 import { crmDatabase } from "../../db/startup.js";
 import { scheduleExclusive } from "../../lib/cron-job.js";
-import { dueRetries, retryDone, retryFailed, retryGaveUp, type RetryRow, type SummaryInput } from "./lead-intake.retry-list.js";
+import {
+  dueRetries,
+  isCallQueued,
+  retryDone,
+  retryFailed,
+  retryGaveUp,
+  type RetryRow,
+  type SummaryInput,
+} from "./lead-intake.retry-list.js";
 import { addCallSummary, markCallSummaryMissing, saveCall, saveReceivedLead } from "./lead-intake.service.js";
 import type { CallInput, ReceiveLeadInput } from "./lead-intake.types.js";
 
@@ -28,9 +36,12 @@ function sqliteDate(text: string): Date {
 }
 
 async function replay(db: Db, row: RetryRow): Promise<void> {
-  // A call's summary is replayed after the call (rows go oldest first), so its note is there by then.
   if (row.kind === "summary" || row.kind === "no-summary") {
     const { callId, summary } = JSON.parse(row.payload) as SummaryInput;
+    // Each row backs off on its own clock, so a call that failed a few times can be due after its summary. Its note
+    // comes with the call: until the call is written, the summary stays on the list (when both are due, id order runs
+    // the call first).
+    if (isCallQueued(callId)) throw new Error("Its call waits on the retry list");
     if (row.kind === "summary") await addCallSummary(callId, summary ?? "", { db });
     else await markCallSummaryMissing(callId, { db });
     return;
