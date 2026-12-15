@@ -19,7 +19,6 @@ import type {
   AuditEntry,
   BirthdayEntry,
   BirthdaySettings,
-  CopiedBoard,
   CopyRun,
   CopyTotals,
   Customer,
@@ -49,7 +48,7 @@ import { createDemoMessages, createOptOuts, phoneKey, type DemoOptOuts } from ".
 /** Everything but the session, which stays on the API. */
 export type DataServices = Omit<Services, "session">;
 
-const BOARD = { crm: "רונית  - CRM", trip: "טיסה חנוכה 26", tubav: "טיסה טו באב 26", challah: "הפרשות חלה" };
+const BOARD = { crm: "רונית  - CRM", archive: "רונית -CRM ישן", trip: "טיסה חנוכה 26", tubav: "טיסה טו באב 26", challah: "הפרשות חלה" };
 const OFFICE_NOTES = "צוות המשרד";
 const DEMO_PHONE = "0501234567";
 
@@ -871,13 +870,12 @@ function birthdayEntry(customer: Customer, day: string, settings: BirthdaySettin
 
 // ---- The copy from Monday ----
 
-/** The totals as the server counts them: the copied boards' rows, and the CRM's own leads as they stand. */
-function copyTotals(leads: Lead[], customers: Customer[], groups: GroupSummary[], boards: CopiedBoard[]): CopyTotals {
+function copyTotals(leads: Lead[], customers: Customer[], groups: GroupSummary[]): CopyTotals {
   return {
-    itemsFound: boards.reduce((sum, board) => sum + board.items, 0),
-    leads: leads.filter((lead) => !lead.archived).length,
-    archivedLeads: leads.filter((lead) => lead.archived).length,
-    withoutPhone: leads.filter((lead) => lead.phone === null).length,
+    itemsFound: leads.length + 650 + customers.length + 30,
+    leads: leads.length,
+    archivedLeads: 650,
+    withoutPhone: 41,
     customers: customers.length,
     groups: groups.length,
     duplicatesMerged: 3,
@@ -917,12 +915,7 @@ export function createDemoServices(me: StaffUser): DataServices {
     templateReview: null,
   };
   const times = copyTimes(now());
-  // Only the trip and challah boards are copied: the CRM owns its leads.
-  const boards: CopiedBoard[] = [
-    { id: "b-trip", name: BOARD.trip, kind: "flight", items: trips.participants.get(TRIP_HANUKKAH)?.length ?? 0, groups: 2, copiedAt: iso(times.last) },
-    { id: "b-challah", name: BOARD.challah, kind: "challah", items: 30, groups: 12, copiedAt: iso(times.last) },
-  ];
-  const totals = copyTotals(leads, customers, trips.groups, boards);
+  const totals = copyTotals(leads, customers, trips.groups);
   const finishedRun = (id: string, trigger: CopyRun["trigger"], byUserId: string | null, startedAt: Date): CopyRun => ({
     id,
     trigger,
@@ -930,7 +923,7 @@ export function createDemoServices(me: StaffUser): DataServices {
     status: "completed",
     startedAt: iso(startedAt),
     finishedAt: iso(new Date(startedAt.getTime() + 21_000)),
-    boardsRead: boards.length,
+    boardsRead: 4,
     apiCalls: 9,
     totals,
     error: null,
@@ -940,7 +933,12 @@ export function createDemoServices(me: StaffUser): DataServices {
     lastRun: finishedRun("run-scheduled", "schedule", null, times.last),
     lastCopiedAt: iso(new Date(times.last.getTime() + 21_000)),
     nextRunAt: iso(times.next),
-    boards,
+    boards: [
+      { id: "b-crm", name: BOARD.crm.replace("  ", " "), kind: "crm", items: leads.length + 41, groups: 6, copiedAt: iso(times.last) },
+      { id: "b-archive", name: BOARD.archive, kind: "crm-archive", items: 650, groups: 3, copiedAt: iso(times.last) },
+      { id: "b-trip", name: BOARD.trip, kind: "flight", items: trips.participants.get(TRIP_HANUKKAH)?.length ?? 0, groups: 2, copiedAt: iso(times.last) },
+      { id: "b-challah", name: BOARD.challah, kind: "challah", items: 30, groups: 12, copiedAt: iso(times.last) },
+    ],
     totals,
   };
 

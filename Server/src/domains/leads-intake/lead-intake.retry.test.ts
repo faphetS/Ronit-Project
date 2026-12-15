@@ -43,8 +43,12 @@ const soon = () => new Date(Date.now() + 1000);
 const sqliteDate = (text: string) => new Date(`${text.replace(" ", "T")}Z`);
 
 describe("drainIntakeRetries", () => {
-  it("replays a saved arrival at her arrival time and links her Instagram memory", async () => {
+  it("replays a saved arrival at her arrival time, and leaves the server's Instagram memory as it was", async () => {
     getDb().prepare("INSERT INTO pending_clarifications (platform, sender_id, monday_item_id) VALUES ('instagram', 'ig-100', '')").run();
+    const memoryBefore = {
+      senders: getDb().prepare("SELECT * FROM known_senders").all(),
+      clarifications: getDb().prepare("SELECT * FROM pending_clarifications").all(),
+    };
     queueIntake(
       "receive",
       { source: "instagram", instagram: { id: "ig-100", username: "test.user1" }, message: "היי", inquiry: true, arrivedAt: new Date("2026-12-14T08:00:00Z") },
@@ -55,11 +59,11 @@ describe("drainIntakeRetries", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].name).toBe("test.user1");
     expect(rows[0].created_at.toISOString()).toBe("2026-12-14T08:00:00.000Z");
-    expect(getDb().prepare("SELECT lead_id, sender_username FROM known_senders WHERE sender_id = 'ig-100'").get()).toEqual({
-      lead_id: rows[0].id,
-      sender_username: "test.user1",
-    });
-    expect(getDb().prepare("SELECT lead_id FROM pending_clarifications WHERE sender_id = 'ig-100'").get()).toEqual({ lead_id: rows[0].id });
+    // The Instagram memory stays keyed by Monday rows: the CRM's copy of her lead is a separate one.
+    expect({
+      senders: getDb().prepare("SELECT * FROM known_senders").all(),
+      clarifications: getDb().prepare("SELECT * FROM pending_clarifications").all(),
+    }).toEqual(memoryBefore);
     expect(getDb().prepare("SELECT COUNT(*) AS n FROM lead_intake_retry").get()).toEqual({ n: 0 });
   });
 

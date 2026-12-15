@@ -8,8 +8,6 @@ vi.mock("../../config/logger.js", () => ({ logger: { info: vi.fn(), warn: vi.fn(
 
 import { getDb } from "../../config/db.js";
 import { logger } from "../../config/logger.js";
-import { linkPendingClarificationLead } from "../../lib/conversation.js";
-import { linkKnownSenderLead } from "../../lib/dedup.js";
 import {
   dueRetries,
   isCallQueued,
@@ -33,7 +31,7 @@ const call: CallInput = {
 const soon = () => new Date(Date.now() + 1000);
 
 beforeEach(() => {
-  getDb().exec("DELETE FROM lead_intake_retry; DELETE FROM known_senders; DELETE FROM pending_clarifications;");
+  getDb().exec("DELETE FROM lead_intake_retry;");
   vi.mocked(logger.warn).mockClear();
 });
 
@@ -80,30 +78,5 @@ describe("the retry list", () => {
 
   it("writes SQLite's own time text", () => {
     expect(sqliteTime(new Date("2026-12-14T08:05:09.123Z"))).toBe("2026-12-14 08:05:09");
-  });
-});
-
-describe("the Instagram memory's lead links", () => {
-  it("links a known sender to her lead, keeping a username already known", () => {
-    getDb()
-      .prepare("INSERT INTO known_senders (platform, sender_id, sender_username, monday_item_id) VALUES ('instagram', 'ig-100', 'test.user1', '5001')")
-      .run();
-    linkKnownSenderLead("instagram", "ig-100", "lead-1");
-    linkKnownSenderLead("instagram", "ig-101", "lead-2", "test.user2");
-    expect(getDb().prepare("SELECT sender_id, sender_username, monday_item_id, lead_id FROM known_senders ORDER BY sender_id").all()).toEqual([
-      { sender_id: "ig-100", sender_username: "test.user1", monday_item_id: "5001", lead_id: "lead-1" },
-      { sender_id: "ig-101", sender_username: "test.user2", monday_item_id: "", lead_id: "lead-2" },
-    ]);
-  });
-
-  it("links a waiting question to her lead without restarting its clock", () => {
-    getDb()
-      .prepare("INSERT INTO pending_clarifications (platform, sender_id, monday_item_id, updated_at) VALUES ('instagram', 'ig-100', '', '2026-12-01 10:00:00')")
-      .run();
-    linkPendingClarificationLead("instagram", "ig-100", "lead-1");
-    linkPendingClarificationLead("instagram", "ig-999", "lead-9");
-    expect(getDb().prepare("SELECT sender_id, lead_id, updated_at FROM pending_clarifications").all()).toEqual([
-      { sender_id: "ig-100", lead_id: "lead-1", updated_at: "2026-12-01 10:00:00" },
-    ]);
   });
 });

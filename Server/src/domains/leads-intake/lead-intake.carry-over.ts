@@ -1,71 +1,66 @@
 import { getDb, getSetting, setSetting } from "../../config/db.js";
 import { logger } from "../../config/logger.js";
 import type { Db, Queryable } from "../../config/pg.js";
-import { addCallNote } from "./lead-intake.repository.js";
+import { isMessageProcessed, markMessageProcessed } from "../../lib/dedup.js";
+import type { IntakeService, ReceiveLeadInput } from "./lead-intake.types.js";
 
 /**
- * The one-time carry-over at the switch (spec 2026-12-14, part 5). The server's Instagram memory (known_senders,
- * pending_clarifications) and its waiting recordings pointed at the old board's row ids; from now on they point at CRM
- * leads. A lead copied from the board kept its row id, so each row finds its lead by it. Recorded in settings, so it runs
- * once; running it again anyway is safe. Logs counts only.
+ * The one-time carry-over when every source starts writing its leads into the CRM beside Monday (2026-12-15). The
+ * server's Instagram memory stays as it is, keyed by Monday row ids, for main's own flows. From it the CRM takes:
  *
- * It imports neither the intake service nor the calls service: db/startup.ts runs it, and both of those import startup.
+ * - the Instagram id and username of each sender whose Monday row the CRM already copied, so a returning Instagram
+ *   person matches her CRM lead;
+ * - the people main holds without a phone (held_leads), who are on no Monday row, as quiet CRM leads without a phone.
+ *
+ * Recorded in settings, so it runs once. A held lead that fails is tried again at the next start; each one goes through
+ * the intake once. Logs counts only.
+ *
+ * db/startup.ts runs it, and the intake service imports startup, so the service is loaded only when a held lead needs it.
  */
 
 export const CARRY_OVER_KEY = "crm_leads_carry_over_done";
 
-/** The note a waiting recording's summary goes under. The call came before the switch, so the CRM has no note for it yet. */
-const OLD_CALL_NOTE = "שיחה";
+/** The mark a held lead gets once she is in the CRM, so a second start never saves her twice. */
+export const HELD_LEAD_MARK = "crm_carry_over_held_lead";
 
 const INSTAGRAM = "instagram";
+
+/** The names main gives a held lead it knows nothing about. In the CRM she is named by the intake instead. */
+const MAIN_PLACEHOLDER_NAMES = new Set(["Unknown IG lead", "IG commenter"]);
 
 export interface CarryOverCounts {
   /** It was recorded as done before: nothing was looked at. */
   alreadyDone: boolean;
-  /** linked: rows now on a lead. unmatched: rows without a live lead, kept and treated as new next time. conflicts: Instagram ids not given. */
-  knownSenders: { linked: number; unmatched: number; conflicts: number };
-  clarifications: { linked: number; deleted: number };
-  recordings: { linked: number; dropped: number };
+  /** given: leads that got an id. conflicts: ids not given (on another lead, or her lead has another). unmatched: rows without a live lead. */
+  instagramIds: { given: number; conflicts: number; unmatched: number };
+  /** added: new CRM leads. found: people the CRM already had. failed: tried again at the next start. */
+  heldLeads: { added: number; found: number; failed: number };
 }
 
 interface SenderRow {
-  id: number;
-  platform: string;
   sender_id: string;
   sender_username: string | null;
   monday_item_id: string;
 }
 
-interface ClarificationRow {
-  id: number;
-  monday_item_id: string;
-}
-
-interface RecordingRow {
-  id: number;
-  call_id: string;
-  item_id: string;
-  call_time: string;
+interface HeldRow {
+  sender_id: string;
+  sender_username: string | null;
+  display_name: string;
+  service: IntakeService | null;
+  messages: string;
+  first_contact_at: string;
 }
 
 function noCounts(alreadyDone: boolean): CarryOverCounts {
   return {
     alreadyDone,
-    knownSenders: { linked: 0, unmatched: 0, conflicts: 0 },
-    clarifications: { linked: 0, deleted: 0 },
-    recordings: { linked: 0, dropped: 0 },
+    instagramIds: { given: 0, conflicts: 0, unmatched: 0 },
+    heldLeads: { added: 0, found: 0, failed: 0 },
   };
 }
 
-/** A recording's call time as Salestrail sent it: epoch seconds or milliseconds, or a date text (calls.service's toEpochMs). */
-function callMoment(callTime: string, fallback: Date): Date {
-  const text = callTime.trim();
-  if (/^\d+$/.test(text)) return new Date(text.length <= 10 ? Number(text) * 1000 : Number(text));
-  const parsed = Date.parse(text);
-  return Number.isNaN(parsed) ? fallback : new Date(parsed);
-}
-
-/** The live lead (archived ones count) of each old board row id. */
+/** The live lead (archived ones count) of each Monday row id. */
 async function liveLeadsByItem(db: Queryable, itemIds: string[]): Promise<Map<string, string>> {
   if (itemIds.length === 0) return new Map();
   const { rows } = await db.query<{ id: string; monday_item_id: string }>(
@@ -76,16 +71,20 @@ async function liveLeadsByItem(db: Queryable, itemIds: string[]): Promise<Map<st
 }
 
 /**
- * Gives each lead the Instagram id and username of her first row. An id that's on another live lead, or a lead that
- * already has a different id, is a conflict: it changes nothing and is counted. Returns the number of conflicts.
+ * Gives each lead the Instagram id and username of her first sender row. An id that's on another live lead (the unique
+ * index allows one), or a lead that already has a different id, is a conflict: it changes nothing and is counted.
  */
-async function giveInstagramIds(tx: Queryable, senders: SenderRow[], leadByItem: Map<string, string>): Promise<number> {
+async function giveInstagramIds(tx: Queryable, senders: SenderRow[], leadByItem: Map<string, string>): Promise<CarryOverCounts["instagramIds"]> {
+  const counts = { given: 0, conflicts: 0, unmatched: 0 };
   const offers = senders.flatMap((row) => {
     const leadId = leadByItem.get(row.monday_item_id);
-    if (row.platform !== INSTAGRAM || !leadId) return [];
+    if (!leadId) {
+      counts.unmatched++;
+      return [];
+    }
     return [{ leadId, instagramId: row.sender_id, username: row.sender_username?.replace(/^@/, "") || null }];
   });
-  if (offers.length === 0) return 0;
+  if (offers.length === 0) return counts;
   const { rows } = await tx.query<{ id: string; instagram_id: string | null }>(
     "SELECT id, instagram_id FROM leads WHERE removed_at IS NULL AND (id = ANY($1::uuid[]) OR instagram_id = ANY($2::text[])) FOR UPDATE",
     [[...new Set(offers.map((offer) => offer.leadId))], [...new Set(offers.map((offer) => offer.instagramId))]],
@@ -93,13 +92,12 @@ async function giveInstagramIds(tx: Queryable, senders: SenderRow[], leadByItem:
   const idOfLead = new Map(rows.map((row) => [row.id, row.instagram_id]));
   const leadOfId = new Map(rows.flatMap((row) => (row.instagram_id ? [[row.instagram_id, row.id] as const] : [])));
   const given: Array<{ id: string; instagram_id: string; instagram_username: string | null }> = [];
-  let conflicts = 0;
   for (const offer of offers) {
     const current = idOfLead.get(offer.leadId) ?? null;
     if (current === offer.instagramId) continue;
     const holder = leadOfId.get(offer.instagramId);
     if (current !== null || (holder !== undefined && holder !== offer.leadId)) {
-      conflicts++;
+      counts.conflicts++;
       continue;
     }
     idOfLead.set(offer.leadId, offer.instagramId);
@@ -114,78 +112,76 @@ async function giveInstagramIds(tx: Queryable, senders: SenderRow[], leadByItem:
       [JSON.stringify(given)],
     );
   }
-  return conflicts;
+  counts.given = given.length;
+  return counts;
+}
+
+/** SQLite's datetime('now') text (UTC, no zone) as a time. */
+function sqliteMoment(text: string): Date {
+  return new Date(`${text.replace(" ", "T")}Z`);
+}
+
+/** What the intake gets for a held lead: her first message as the inquiry, then each later one, oldest first. */
+function heldLeadInputs(row: HeldRow): ReceiveLeadInput[] {
+  const username = row.sender_username?.replace(/^@/, "") || null;
+  const instagram = { id: row.sender_id, username };
+  const messages = (JSON.parse(row.messages) as unknown[]).filter((message): message is string => typeof message === "string");
+  const [first, ...later] = messages;
+  return [
+    {
+      source: "instagram",
+      name: MAIN_PLACEHOLDER_NAMES.has(row.display_name.trim()) ? null : row.display_name,
+      instagram,
+      service: row.service,
+      message: first ?? null,
+      arrivedAt: sqliteMoment(row.first_contact_at),
+      inquiry: true,
+      quiet: true,
+    },
+    ...later.map((message): ReceiveLeadInput => ({ source: "instagram", instagram, message, quiet: true })),
+  ];
+}
+
+async function carryOverHeldLeads(db: Db): Promise<CarryOverCounts["heldLeads"]> {
+  const counts = { added: 0, found: 0, failed: 0 };
+  const rows = getDb()
+    .prepare(
+      `SELECT sender_id, sender_username, display_name, service, messages, first_contact_at
+       FROM held_leads WHERE platform = ? ORDER BY first_contact_at, id`,
+    )
+    .all(INSTAGRAM) as HeldRow[];
+  const waiting = rows.filter((row) => !isMessageProcessed(HELD_LEAD_MARK, row.sender_id));
+  if (waiting.length === 0) return counts;
+  const { saveReceivedLead } = await import("./lead-intake.service.js");
+  for (const row of waiting) {
+    try {
+      const [first, ...later] = heldLeadInputs(row);
+      const { created } = await saveReceivedLead(db, first);
+      for (const input of later) await saveReceivedLead(db, input);
+      markMessageProcessed(HELD_LEAD_MARK, row.sender_id);
+      if (created) counts.added++;
+      else counts.found++;
+    } catch (err) {
+      counts.failed++;
+      logger.warn({ err }, "CRM leads carry-over: a held Instagram lead couldn't be saved; it's tried again at the next start");
+    }
+  }
+  return counts;
 }
 
 export async function carryOverInstagramMemory(db: Db): Promise<CarryOverCounts> {
   if (getSetting(CARRY_OVER_KEY)) return noCounts(true);
-  const now = new Date();
-  const sqlite = getDb();
-  // The rows the old code wrote: a board row id and no lead yet. Rows the new code wrote ('' for the board) stay as they are.
-  const senders = sqlite
-    .prepare(
-      "SELECT id, platform, sender_id, sender_username, monday_item_id FROM known_senders WHERE (lead_id IS NULL OR lead_id = '') AND monday_item_id <> '' ORDER BY id",
-    )
-    .all() as SenderRow[];
-  const clarifications = sqlite
-    .prepare("SELECT id, monday_item_id FROM pending_clarifications WHERE (lead_id IS NULL OR lead_id = '') AND monday_item_id <> '' ORDER BY id")
-    .all() as ClarificationRow[];
-  const recordings = sqlite
-    .prepare("SELECT id, call_id, item_id, call_time FROM pending_recordings WHERE (lead_id IS NULL OR lead_id = '') AND item_id <> '' ORDER BY id")
-    .all() as RecordingRow[];
-  const leadByItem = await liveLeadsByItem(db, [
-    ...new Set([...senders.map((row) => row.monday_item_id), ...clarifications.map((row) => row.monday_item_id), ...recordings.map((row) => row.item_id)]),
-  ]);
   const counts = noCounts(false);
 
-  // The CRM first: the leads' Instagram ids, and a note for each waiting recording. Both are safe to repeat.
-  await db.transaction(async (tx) => {
-    counts.knownSenders.conflicts = await giveInstagramIds(tx, senders, leadByItem);
-    for (const row of recordings) {
-      const leadId = leadByItem.get(row.item_id);
-      if (leadId) await addCallNote(tx, leadId, row.call_id, OLD_CALL_NOTE, callMoment(row.call_time, now));
-    }
-  });
+  const senders = getDb()
+    .prepare("SELECT sender_id, sender_username, monday_item_id FROM known_senders WHERE platform = ? AND monday_item_id <> '' ORDER BY id")
+    .all(INSTAGRAM) as SenderRow[];
+  const leadByItem = await liveLeadsByItem(db, [...new Set(senders.map((row) => row.monday_item_id))]);
+  counts.instagramIds = await db.transaction((tx) => giveInstagramIds(tx, senders, leadByItem));
 
-  // Then the server's own memory, and the mark that it's done, in one SQLite transaction.
-  sqlite.transaction(() => {
-    const linkSender = sqlite.prepare("UPDATE known_senders SET lead_id = ? WHERE id = ?");
-    for (const row of senders) {
-      const leadId = leadByItem.get(row.monday_item_id);
-      if (leadId) {
-        linkSender.run(leadId, row.id);
-        counts.knownSenders.linked++;
-      } else {
-        counts.knownSenders.unmatched++;
-      }
-    }
-    const linkClarification = sqlite.prepare("UPDATE pending_clarifications SET lead_id = ? WHERE id = ?");
-    const deleteClarification = sqlite.prepare("DELETE FROM pending_clarifications WHERE id = ?");
-    for (const row of clarifications) {
-      const leadId = leadByItem.get(row.monday_item_id);
-      if (leadId) {
-        linkClarification.run(leadId, row.id);
-        counts.clarifications.linked++;
-      } else {
-        deleteClarification.run(row.id);
-        counts.clarifications.deleted++;
-      }
-    }
-    const linkRecording = sqlite.prepare("UPDATE pending_recordings SET lead_id = ? WHERE id = ?");
-    const dropRecording = sqlite.prepare("DELETE FROM pending_recordings WHERE id = ?");
-    for (const row of recordings) {
-      const leadId = leadByItem.get(row.item_id);
-      if (leadId) {
-        linkRecording.run(leadId, row.id);
-        counts.recordings.linked++;
-      } else {
-        dropRecording.run(row.id);
-        counts.recordings.dropped++;
-      }
-    }
-    setSetting(CARRY_OVER_KEY, now.toISOString());
-  })();
+  counts.heldLeads = await carryOverHeldLeads(db);
+  if (counts.heldLeads.failed === 0) setSetting(CARRY_OVER_KEY, new Date().toISOString());
 
-  logger.info({ knownSenders: counts.knownSenders, clarifications: counts.clarifications, recordings: counts.recordings }, "CRM leads carry-over done");
+  logger.info({ instagramIds: counts.instagramIds, heldLeads: counts.heldLeads }, "CRM leads carry-over done");
   return counts;
 }

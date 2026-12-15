@@ -9,7 +9,8 @@ import { migrate } from "./migrate.js";
 let ready: Promise<Db | null> | null = null;
 
 /**
- * The one-time carry-over of the server's Instagram memory to CRM leads (lead-intake.carry-over.ts). A failure is logged
+ * The one-time carry-over (lead-intake.carry-over.ts): Instagram ids onto CRM leads, and the held Instagram leads into
+ * the CRM; the server's own Instagram memory stays as it is. A failure is logged
  * and the database is still handed out; the carry-over isn't marked done, so it runs again at the next start.
  */
 async function carryOverOnce(db: Db): Promise<void> {

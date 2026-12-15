@@ -21,8 +21,7 @@ import { pathToFileURL } from "node:url";
 import { env } from "../config/env.js";
 import { logger } from "../config/logger.js";
 import { closeCrmDb, getCrmDb } from "../config/pg.js";
-import { enqueuePendingRecording } from "../config/db.js";
-import { isMessageProcessed, linkKnownSenderLead, markMessageProcessed } from "../lib/dedup.js";
+import { isMessageProcessed, markMessageProcessed } from "../lib/dedup.js";
 import { extractPhoneFallback } from "../lib/classify.js";
 import { addDays, israelDay, israelMoment } from "../lib/israel-time.js";
 import { AppError, ValidationError } from "../lib/errors.js";
@@ -43,10 +42,13 @@ import { igTimestampToMs } from "./backfill-trip-comments.js";
 
 const GRAPH = "https://graph.instagram.com/v23.0";
 
-// The mark each recovered item gets, so a second run skips it. A call gets the live handler's own.
+// The mark each recovered item gets, so a second run skips it. A call gets the CRM's call mark, the one the live
+// webhook's CRM write uses, so neither records it twice. MONDAY_CALL_MARK: the live webhook put the call on Monday,
+// and the copy of Monday brings it to the CRM.
 export const COMMENT_MARK = "lead_recovery_comment";
 export const DM_MARK = "lead_recovery_dm";
-export const CALL_MARK = "salestrail_call";
+export const CALL_MARK = "crm_salestrail_call";
+export const MONDAY_CALL_MARK = "salestrail_call";
 
 // The log lines it reads. The second and third comment lines are the old flow's other two ways
 // of losing a commenter's lead: both parked it on the outside board's queue, which kept failing.
@@ -270,9 +272,6 @@ export interface RecoveryDeps {
   recordCall(call: CallInput): Promise<RecordCallResult>;
   isProcessed(source: string, id: string): boolean;
   markProcessed(source: string, id: string): void;
-  linkSender(senderId: string, leadId: string, username: string | null): void;
-  /** Queues an answered call's recording for its summary; a null lead = the call waits on the retry list. */
-  queueSummary(callId: string, leadId: string | null, callTime: string): void;
 }
 
 export interface KindCounts {
@@ -295,8 +294,8 @@ export interface RecoveryReport {
   comments: KindCounts;
   /** Counted per sender; `noReply` = senders the logs show no "IG DM sent" to after her message. */
   dms: KindCounts & { noReply: number };
-  /** `summaries` = answered calls queued for their summary. */
-  calls: KindCounts & { summaries: number };
+  /** A recovered call's note has no AI summary: the recording pipeline writes summaries for Monday's calls. */
+  calls: KindCounts;
   igReadFailed: number;
 }
 
@@ -313,7 +312,7 @@ export async function recoverLostLeads(
     apply,
     comments: emptyCounts(),
     dms: { ...emptyCounts(), noReply: 0 },
-    calls: { ...emptyCounts(), summaries: 0 },
+    calls: emptyCounts(),
     igReadFailed: 0,
   };
 
@@ -380,7 +379,6 @@ export async function recoverLostLeads(
       },
       { kind: "comment", commentId: event.commentId, commenterId: event.commenterId },
     );
-    if (outcome.kind === "saved") deps.linkSender(event.commenterId, outcome.leadId, event.username);
     if (outcome.kind === "saved" || outcome.kind === "queued") deps.markProcessed(COMMENT_MARK, event.commentId);
   }
 
@@ -432,7 +430,6 @@ export async function recoverLostLeads(
       },
       { kind: "dm", senderId, messages: pending.length, replied },
     );
-    if (outcome.kind === "saved") deps.linkSender(senderId, outcome.leadId, instagram.username);
     if (outcome.kind === "saved" || outcome.kind === "queued") {
       for (const event of pending) deps.markProcessed(DM_MARK, event.messageId);
       for (const message of lastThree.slice(1)) {
@@ -449,7 +446,7 @@ export async function recoverLostLeads(
   for (const event of [...events.calls].sort((a, b) => a.at - b.at)) {
     const counts = report.calls;
     counts.found += 1;
-    if (deps.isProcessed(CALL_MARK, event.callId)) {
+    if (deps.isProcessed(CALL_MARK, event.callId) || deps.isProcessed(MONDAY_CALL_MARK, event.callId)) {
       counts.skipped += 1;
       continue;
     }
@@ -485,19 +482,13 @@ export async function recoverLostLeads(
         logger.info(logged, "Lost-leads recovery: no lead has that number — call skipped");
         continue;
       }
-      // As the live webhook does: marked either way, so it is counted once. A queued call is counted by
-      // the retry list later, and its recording waits for it.
-      const leadId = result.queued ? null : result.leadId;
+      // Marked either way, so it is counted once. A queued call is counted by the retry list later.
       if (result.queued) {
         counts.queued += 1;
         logger.warn(logged, "Lost-leads recovery: the CRM could not be reached — the call waits on the retry list");
       } else {
         counts.updated += 1;
-        logger.info({ ...logged, leadId }, "Lost-leads recovery: call recorded");
-      }
-      if (event.answered) {
-        deps.queueSummary(event.callId, leadId, event.startTime);
-        counts.summaries += 1;
+        logger.info({ ...logged, leadId: result.leadId }, "Lost-leads recovery: call recorded");
       }
       deps.markProcessed(CALL_MARK, event.callId);
     } catch (err) {
@@ -602,8 +593,6 @@ async function main(): Promise<void> {
         recordCall: (call) => recordCall(call, { db }),
         isProcessed: isMessageProcessed,
         markProcessed: markMessageProcessed,
-        linkSender: (senderId, leadId, username) => linkKnownSenderLead("instagram", senderId, leadId, username),
-        queueSummary: enqueuePendingRecording,
       },
       options.apply,
     );

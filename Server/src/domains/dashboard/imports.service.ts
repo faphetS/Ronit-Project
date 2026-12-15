@@ -3,7 +3,7 @@ import type { BoardKind } from "../monday-copy/monday-copy.mapping.js";
 import { copyTotals, type CopyTotals } from "../monday-copy/monday-copy.repository.js";
 import { latestRun, lastCompletedRun, nextScheduledCopy, type CopyRun } from "../monday-copy/monday-copy.service.js";
 
-/** The Import page: how the copy of the trip and challah boards stands. The lead boards aren't copied any more. */
+/** The Import page: how the copy of Monday stands. */
 
 export interface CopiedBoardDto {
   id: string;
@@ -28,8 +28,8 @@ export interface MondayCopyDto {
 
 export async function mondayCopyStatus(db: Queryable, enabled: boolean, now: Date): Promise<MondayCopyDto> {
   const { rows } = await db.query<{ id: string; name: string; kind: BoardKind; items: number; groups: number; copied_at: Date | null }>(
-    `SELECT id, name, kind, items, groups, copied_at FROM monday_boards WHERE removed_at IS NULL AND kind IN ('flight', 'challah')
-     ORDER BY CASE kind WHEN 'flight' THEN 0 ELSE 1 END, name`,
+    `SELECT id, name, kind, items, groups, copied_at FROM monday_boards WHERE removed_at IS NULL
+     ORDER BY CASE kind WHEN 'crm' THEN 0 WHEN 'flight' THEN 1 WHEN 'challah' THEN 2 ELSE 3 END, name`,
   );
   const completed = await lastCompletedRun(db);
   return {

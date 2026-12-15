@@ -13,6 +13,7 @@ import type {
   InviteInput,
   LeadFilters,
   MessagePatch,
+  NewLead,
   NewMessageInput,
   PassportPart,
   PermissionChange,
@@ -397,6 +398,35 @@ export function useSetLeadStatus() {
       if (client.isMutating({ mutationKey: setStatusKey }) > 1) return;
       await client.invalidateQueries({ queryKey: ["leads"] });
       await client.invalidateQueries({ queryKey: ["overview"] });
+    },
+  });
+}
+
+/** Adds a lead by hand. Her card is ready to open at once; the leads, their counts and the overview refresh. */
+export function useAddLead() {
+  const { leads } = useServices();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: NewLead) => leads.add(input),
+    onSuccess: (lead) => client.setQueryData(queryKeys.lead(lead.id), lead),
+    onSettled: async () => {
+      await client.invalidateQueries({ queryKey: ["leads"] });
+      await client.invalidateQueries({ queryKey: ["overview"] });
+    },
+  });
+}
+
+/** Gives a lead with no phone her number. Her card shows it at once; the leads and the message counts refresh. */
+export function useAddLeadPhone() {
+  const { leads } = useServices();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, phone }: { id: string; phone: string }) => leads.addPhone(id, phone),
+    onSuccess: (lead) => client.setQueryData(queryKeys.lead(lead.id), lead),
+    onSettled: async () => {
+      // With a number she can be in a message's audience now.
+      await client.invalidateQueries({ queryKey: ["leads"] });
+      await client.invalidateQueries({ queryKey: ["messages", "count"] });
     },
   });
 }

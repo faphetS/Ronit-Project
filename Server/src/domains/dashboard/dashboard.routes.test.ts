@@ -107,8 +107,8 @@ let shira: Person;
 let moran: Person;
 
 /**
- * The leads and their old board notes, as the copy left them before the CRM owned its leads. The copy no longer
- * brings leads, so every test starts from these rows.
+ * The leads and their old board notes, as the copy leaves them. Seeded before each copy, which brings the same rows
+ * from the fake board (and its lead without a phone).
  */
 async function seedLeads(): Promise<void> {
   await db.query(
@@ -1252,10 +1252,9 @@ describe("the copy from Monday", () => {
       lastCopiedAt: "2026-11-02T08:00:00.000Z",
       // 09:00 UTC is 11:00 in Israel: the next copy is at 13:00 there.
       nextRunAt: "2026-11-02T11:00:00.000Z",
-      totals: { leads: 2, archivedLeads: 1, withoutPhone: 0, customers: 2, groups: 2 },
+      totals: { leads: 2, archivedLeads: 1, withoutPhone: 1, customers: 2, groups: 2 },
     });
-    // The trip and challah boards only: the lead boards aren't copied any more.
-    expect(status.boards.map((b: { kind: string }) => b.kind)).toEqual(["flight", "challah"]);
+    expect(status.boards.map((b: { kind: string }) => b.kind)).toEqual(["crm", "flight", "challah", "crm-archive"]);
 
     // The last copy started an hour ago (08:00 → 09:00).
     const run = (await post(ronit, "/imports/run").expect(202)).body.data;

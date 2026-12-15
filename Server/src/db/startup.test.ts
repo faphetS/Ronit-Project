@@ -13,9 +13,8 @@ import { createTestDb, TEST_DB_TIMEOUT_MS } from "./test-db.js";
 
 const NOTHING_CARRIED: CarryOverCounts = {
   alreadyDone: false,
-  knownSenders: { linked: 0, unmatched: 0, conflicts: 0 },
-  clarifications: { linked: 0, deleted: 0 },
-  recordings: { linked: 0, dropped: 0 },
+  instagramIds: { given: 0, conflicts: 0, unmatched: 0 },
+  heldLeads: { added: 0, found: 0, failed: 0 },
 };
 
 beforeEach(() => {

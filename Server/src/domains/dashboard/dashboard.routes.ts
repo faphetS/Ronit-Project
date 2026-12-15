@@ -230,7 +230,7 @@ export function createDashboardRouter(resolveDeps: AuthDepsResolver, options: Da
     showsLeads: can(req, "leads", "view"),
   });
 
-  // ---- Leads (the CRM's own; a status changes here and nowhere else) ----
+  // ---- Leads (copied from Monday, and written by the intake; a status changed here stays in the CRM) ----
   router.get("/leads", requireAccess("leads", "view"), async (req, res) => {
     const { tagged, ...filters } = LeadListQuerySchema.parse(req.query);
     sendData(res, await listLeads(db(res), { ...filters, taggedUserId: tagged === "me" ? staffOf(req).user.id : undefined }));

@@ -262,8 +262,6 @@ describe("recoverLostLeads", () => {
       markProcessed: vi.fn<RecoveryDeps["markProcessed"]>((source, id) => {
         processed.add(`${source}:${id}`);
       }),
-      linkSender: vi.fn<RecoveryDeps["linkSender"]>(),
-      queueSummary: vi.fn<RecoveryDeps["queueSummary"]>(),
     };
     return deps;
   }
@@ -284,17 +282,17 @@ describe("recoverLostLeads", () => {
       apply: false,
       comments: { found: 1, added: 1, updated: 0, skipped: 0, failed: 0, queued: 0 },
       dms: { found: 2, added: 1, updated: 1, skipped: 0, failed: 0, queued: 0, noReply: 1 },
-      calls: { found: 2, added: 0, updated: 1, skipped: 1, failed: 0, queued: 0, summaries: 0 },
+      calls: { found: 2, added: 0, updated: 1, skipped: 1, failed: 0, queued: 0 },
       igReadFailed: 1, // ig-300's profile
     });
     expect(deps.reads.comment).toHaveBeenCalledWith("c-100");
     expect(deps.reads.message).toHaveBeenCalledTimes(2); // never the made-up id
-    for (const write of [deps.receiveLead, deps.recordCall, deps.markProcessed, deps.linkSender, deps.queueSummary]) {
+    for (const write of [deps.receiveLead, deps.recordCall, deps.markProcessed]) {
       expect(write).not.toHaveBeenCalled();
     }
   });
 
-  it("--apply: a comment becomes a quiet new inquiry with its recovery note, linked and marked", async () => {
+  it("--apply: a comment becomes a quiet new inquiry with its recovery note, and is marked", async () => {
     const deps = fakeDeps();
 
     const report = await recoverLostLeads({ ...lostEvents(), dms: [], calls: [] }, deps, true);
@@ -310,7 +308,6 @@ describe("recoverLostLeads", () => {
       inquiry: true,
       quiet: true,
     });
-    expect(deps.linkSender).toHaveBeenCalledWith("ig-100", "lead-1", "test.user1");
     expect(deps.markProcessed).toHaveBeenCalledWith("lead_recovery_comment", "c-100");
     expect(report.comments).toEqual({ found: 1, added: 1, updated: 0, skipped: 0, failed: 0, queued: 0 });
   });
@@ -371,10 +368,6 @@ describe("recoverLostLeads", () => {
         quiet: true,
       },
     ]);
-    expect(deps.linkSender.mock.calls).toEqual([
-      ["ig-200", "lead-2", "test.user2"],
-      ["ig-300", "lead-1", null],
-    ]);
     expect(deps.markProcessed.mock.calls).toEqual([
       ["lead_recovery_dm", "m-201"],
       ["lead_recovery_dm", "m-202"],
@@ -384,7 +377,7 @@ describe("recoverLostLeads", () => {
     expect(report.igReadFailed).toBe(1);
   });
 
-  it("--apply: calls go through recordCall; an answered one queues its summary; a number no lead has is skipped and not marked", async () => {
+  it("--apply: calls go through recordCall and get the CRM's call mark; a number no lead has is skipped and not marked", async () => {
     const deps = fakeDeps();
     deps.recordCall.mockImplementation(async (call) => ({
       queued: false,
@@ -402,9 +395,8 @@ describe("recoverLostLeads", () => {
       durationSec: 125,
       agentName: "test.agent",
     });
-    expect(deps.queueSummary).toHaveBeenCalledWith("call-100", "lead-9", "2026-12-10T19:58:00.000Z");
-    expect(deps.markProcessed.mock.calls).toEqual([["salestrail_call", "call-100"]]);
-    expect(report.calls).toEqual({ found: 2, added: 0, updated: 1, skipped: 1, failed: 0, queued: 0, summaries: 1 });
+    expect(deps.markProcessed.mock.calls).toEqual([["crm_salestrail_call", "call-100"]]);
+    expect(report.calls).toEqual({ found: 2, added: 0, updated: 1, skipped: 1, failed: 0, queued: 0 });
   });
 
   it("a call Salestrail replayed more than 48 hours after it happened is skipped, as the live webhook does", async () => {
@@ -416,15 +408,16 @@ describe("recoverLostLeads", () => {
     const applied = await recoverLostLeads({ ...events, comments: [], dms: [], calls: [old] }, deps, true);
 
     expect(dryRun.calls.skipped).toBe(1);
-    expect(applied.calls).toEqual({ found: 1, added: 0, updated: 0, skipped: 1, failed: 0, queued: 0, summaries: 0 });
+    expect(applied.calls).toEqual({ found: 1, added: 0, updated: 0, skipped: 1, failed: 0, queued: 0 });
     expect(deps.findLead).not.toHaveBeenCalled();
     expect(deps.recordCall).not.toHaveBeenCalled();
     expect(deps.markProcessed).not.toHaveBeenCalled();
   });
 
-  it("a call the live webhook already recorded is skipped without asking the CRM", async () => {
+  // salestrail_call: the live webhook put it on Monday (the copy brings it); crm_salestrail_call: the CRM has it.
+  it.each(["salestrail_call", "crm_salestrail_call"])("a call marked %s is skipped without asking the CRM", async (mark) => {
     const deps = fakeDeps();
-    deps.isProcessed.mockImplementation((source, id) => source === "salestrail_call" && id === "call-100");
+    deps.isProcessed.mockImplementation((source, id) => source === mark && id === "call-100");
 
     const report = await recoverLostLeads({ ...lostEvents(), comments: [], dms: [] }, deps, true);
 
@@ -448,7 +441,7 @@ describe("recoverLostLeads", () => {
     expect(second.calls.skipped).toBe(2);
   });
 
-  it("a save the CRM can't take waits on the retry list, marked; an answered call's recording waits with no lead", async () => {
+  it("a save the CRM can't take waits on the retry list, marked", async () => {
     const deps = fakeDeps();
     deps.receiveLead.mockResolvedValue({ queued: true });
     deps.recordCall.mockResolvedValue({ queued: true });
@@ -456,13 +449,11 @@ describe("recoverLostLeads", () => {
     const report = await recoverLostLeads({ ...lostEvents(), dms: [] }, deps, true);
 
     expect(report.comments.queued).toBe(1);
-    expect(report.calls).toEqual({ found: 2, added: 0, updated: 0, skipped: 0, failed: 0, queued: 2, summaries: 1 });
-    expect(deps.linkSender).not.toHaveBeenCalled();
-    expect(deps.queueSummary.mock.calls).toEqual([["call-100", null, "2026-12-10T19:58:00.000Z"]]);
+    expect(report.calls).toEqual({ found: 2, added: 0, updated: 0, skipped: 0, failed: 0, queued: 2 });
     expect(deps.markProcessed.mock.calls).toEqual([
       ["lead_recovery_comment", "c-100"],
-      ["salestrail_call", "call-100"],
-      ["salestrail_call", "call-101"],
+      ["crm_salestrail_call", "call-100"],
+      ["crm_salestrail_call", "call-101"],
     ]);
   });
 

@@ -236,8 +236,30 @@ export function getDb(): Database.Database {
   if (!leadQueueCols.some((c) => c.name === "open_clarification_stage")) {
     db.exec("ALTER TABLE monday_lead_queue ADD COLUMN open_clarification_stage TEXT NOT NULL DEFAULT 'service'");
   }
+  applyLeadIntakeSchema(db);
   logger.info({ path: env.DB_FILE_PATH }, "SQLite DB opened and schema applied");
   return db;
+}
+
+/**
+ * The CRM intake's retry list (leads-intake/lead-intake.retry-list.ts): leads and calls the CRM couldn't take wait here
+ * until the worker replays them. Safe on every start. The Instagram memory above keeps its Monday row ids: the CRM's own
+ * copy of each lead is written beside Monday's, not instead of it.
+ */
+export function applyLeadIntakeSchema(target: Database.Database): void {
+  target.exec(`
+CREATE TABLE IF NOT EXISTS lead_intake_retry (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL CHECK (kind IN ('receive','call')),
+  payload TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT NOT NULL DEFAULT (datetime('now')),
+  last_error TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  gave_up_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_lead_intake_retry_due ON lead_intake_retry(gave_up_at, next_attempt_at, id);
+`);
 }
 
 export function getSetting(key: string): string | null {
