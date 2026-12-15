@@ -75,6 +75,11 @@ export async function findLiveLeadId(db: Queryable, contact: { phone?: string | 
   return rows[0]?.id ?? null;
 }
 
+/** The lock key of a phone as stored (972501234567). The Monday copy takes it too before it joins a row to a lead. */
+export function phoneLockKey(phone: string): string {
+  return `lead-phone:${phone}`;
+}
+
 /**
  * One lock per identity key (her phone, her Instagram id, her username) until the transaction ends. The keys are taken
  * in sorted order, so two arrivals for the same person make one lead, and no two arrivals wait on each other in a circle.

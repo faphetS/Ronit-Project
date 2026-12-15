@@ -1,4 +1,5 @@
 import type { Queryable } from "../../config/pg.js";
+import { lockIntakeKeys, phoneLockKey } from "../leads-intake/lead-intake.repository.js";
 import {
   splitName,
   type BoardKind,
@@ -161,13 +162,95 @@ export async function upsertLeads(tx: Queryable, leads: LeadRecord[], now: Date)
   }
 }
 
-/** Upserts every lead of a CRM board, and hides the ones no longer on it (or without a phone now). */
+/**
+ * Upserts every lead of a CRM board (but the rows leads followed before). A lead whose row is no longer on it (or has
+ * no phone now) stops following the board: its board is cleared, and it keeps its row id, so its notes still show.
+ * Nothing hides a lead any more but a whole board gone (spec 2026-12-15). Leads with no row are never touched.
+ */
 export async function saveLeads(tx: Queryable, boardId: string, leads: LeadRecord[], now: Date): Promise<void> {
-  await upsertLeads(tx, leads, now);
+  await upsertLeads(tx, await withoutEarlierRows(tx, leads), now);
   await tx.query(
-    "UPDATE leads SET removed_at = $3 WHERE monday_board_id = $1 AND removed_at IS NULL AND monday_item_id <> ALL($2::text[])",
-    [boardId, leads.map((lead) => lead.mondayItemId), now],
+    "UPDATE leads SET monday_board_id = NULL WHERE monday_board_id = $1 AND removed_at IS NULL AND monday_item_id <> ALL($2::text[])",
+    [boardId, leads.map((lead) => lead.mondayItemId)],
   );
+}
+
+// ---- One person, one lead (spec 2026-12-15, "The CRM follows the leads board") ----
+
+/**
+ * These rows without the ones a lead followed before (her old board row, or the row the close flow moved into a
+ * trip): those are never a lead again. Run it after linkNewRows, which can make a row an earlier one.
+ */
+export async function withoutEarlierRows(tx: Queryable, leads: LeadRecord[]): Promise<LeadRecord[]> {
+  if (leads.length === 0) return leads;
+  const { rows } = await tx.query<{ id: string }>(
+    "SELECT DISTINCT e AS id FROM leads, unnest(earlier_monday_item_ids) AS e WHERE e = ANY($1::text[])",
+    [leads.map((lead) => lead.mondayItemId)],
+  );
+  const earlier = new Set(rows.map((row) => row.id));
+  return leads.filter((lead) => !earlier.has(lead.mondayItemId));
+}
+
+/**
+ * Joins each new row of the leads board (one no lead follows now or followed before) to the lead of the same person,
+ * so the upsert updates her lead instead of adding a second one: the newest live lead with the row's phone and no row
+ * (the intake made her), else the newest live lead with that phone on the old board, which keeps its old row as an
+ * earlier one. Otherwise nothing: the upsert adds a lead, as before. A lead that follows another row of the leads
+ * board keeps it, so two rows there with one phone are two leads.
+ *
+ * Run it in the copy's transaction before anything else is written there. It first takes the intake's lock on every
+ * new row's phone, all of them, in the intake's order (lead-intake.repository.ts). The intake takes the same lock
+ * before any row lock, so an arrival at the same moment either is joined here or finds this lead, and the two never
+ * wait on each other in a circle. Returns how many rows joined a lead.
+ */
+export async function linkNewRows(tx: Queryable, rows: LeadRecord[], archiveBoardId: string): Promise<number> {
+  if (rows.length === 0) return 0;
+  const { rows: known } = await tx.query<{ id: string }>(
+    `SELECT monday_item_id AS id FROM leads WHERE monday_item_id = ANY($1::text[])
+     UNION SELECT e FROM leads, unnest(earlier_monday_item_ids) AS e WHERE e = ANY($1::text[])`,
+    [rows.map((row) => row.mondayItemId)],
+  );
+  const followed = new Set(known.map((row) => row.id));
+  // A person with several new rows: her first row joins her lead.
+  const fresh = rows
+    .filter((row) => !followed.has(row.mondayItemId))
+    .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.mondayItemId.localeCompare(b.mondayItemId));
+  await lockIntakeKeys(tx, fresh.map((row) => phoneLockKey(row.phone)));
+  let linked = 0;
+  for (const row of fresh) {
+    const { rows: joined } = await tx.query(
+      `UPDATE leads SET
+         earlier_monday_item_ids = CASE WHEN monday_item_id IS NULL THEN earlier_monday_item_ids
+                                        ELSE array_append(earlier_monday_item_ids, monday_item_id) END,
+         monday_item_id = $3, monday_board_id = $4
+       WHERE id = (
+         SELECT id FROM leads
+         WHERE phone = $1 AND removed_at IS NULL AND (monday_item_id IS NULL OR monday_board_id = $2)
+         ORDER BY (monday_item_id IS NULL) DESC, created_at DESC, id DESC
+         LIMIT 1
+       )
+       RETURNING id`,
+      [row.phone, archiveBoardId, row.mondayItemId, row.mondayBoardId],
+    );
+    linked += joined.length;
+  }
+  return linked;
+}
+
+/**
+ * The close flow moved her row into a trip (a new row on the trip board; the old one is deleted): her lead follows
+ * the new row, as registered, and keeps the old one as an earlier row, so its notes still show and it is never a lead
+ * again. Returns her lead's id, or null when no lead follows the old row.
+ */
+export async function followClosedRow(db: Queryable, fromItemId: string, toItemId: string, toBoardId: string): Promise<string | null> {
+  const { rows } = await db.query<{ id: string }>(
+    `UPDATE leads SET earlier_monday_item_ids = array_append(earlier_monday_item_ids, monday_item_id),
+            monday_item_id = $2, monday_board_id = $3, status = 'registered'
+     WHERE monday_item_id = $1
+     RETURNING id`,
+    [fromItemId, toItemId, toBoardId],
+  );
+  return rows[0]?.id ?? null;
 }
 
 /** Adds the notes that are on these rows, and returns them. A note already saved stays, or takes the new text with `overwrite`. */
@@ -186,18 +269,25 @@ export async function addNotes(tx: Queryable, boardId: string, notes: MondayNote
   return kept;
 }
 
+/** The note's row is a lead's, now or before: a lead stays when its row leaves the board, and so do the row's notes. */
+const ROW_OF_A_LEAD = `EXISTS (SELECT 1 FROM leads l
+  WHERE l.monday_item_id = monday_notes.monday_item_id OR monday_notes.monday_item_id = ANY(l.earlier_monday_item_ids))`;
+
 /**
- * Saves the notes of rows on the board, and forgets the notes of rows no longer on it. Monday's
+ * Saves the notes of rows on the board, and forgets the notes of rows no longer on it, but a lead's. Monday's
  * board feed also returns notes of rows deleted or moved off the board (leads closed into a trip):
- * those aren't kept. `everyNote` is a read of every row's own notes: notes edited in Monday take
- * the new text, and notes deleted there go.
+ * those aren't added. `everyNote` is a read of every row's own notes: notes edited in Monday take
+ * the new text, and notes deleted there go, on rows still on the board.
  */
 export async function saveNotes(tx: Queryable, boardId: string, notes: MondayNote[], rowIds: string[], everyNote: boolean): Promise<void> {
   const kept = await addNotes(tx, boardId, notes, rowIds, everyNote);
   if (everyNote) {
-    await tx.query("DELETE FROM monday_notes WHERE board_id = $1 AND id <> ALL($2::text[])", [boardId, kept.map((note) => note.id)]);
+    await tx.query(
+      `DELETE FROM monday_notes WHERE board_id = $1 AND id <> ALL($2::text[]) AND (monday_item_id = ANY($3::text[]) OR NOT ${ROW_OF_A_LEAD})`,
+      [boardId, kept.map((note) => note.id), rowIds],
+    );
   } else {
-    await tx.query("DELETE FROM monday_notes WHERE board_id = $1 AND monday_item_id <> ALL($2::text[])", [boardId, rowIds]);
+    await tx.query(`DELETE FROM monday_notes WHERE board_id = $1 AND monday_item_id <> ALL($2::text[]) AND NOT ${ROW_OF_A_LEAD}`, [boardId, rowIds]);
   }
 }
 

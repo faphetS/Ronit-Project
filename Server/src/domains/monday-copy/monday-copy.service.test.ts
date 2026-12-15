@@ -108,9 +108,11 @@ describe("copyFromMonday", () => {
     expect(await leads()).toEqual([
       expect.objectContaining({ monday_item_id: "101", status: "no-answer", removed: false }),
       expect.objectContaining({ monday_item_id: "102", status: "new", source: "instagram", removed: false }),
-      expect.objectContaining({ monday_item_id: "103", removed: true }),
+      expect.objectContaining({ monday_item_id: "103", removed: false }),
       expect.objectContaining({ monday_item_id: "91", archived: true, removed: false }),
     ]);
+    // Row 103 is gone: its lead stays, and no longer follows the board.
+    expect((await db.query("SELECT monday_board_id FROM leads WHERE monday_item_id = '103'")).rows).toEqual([{ monday_board_id: null }]);
     // מרים left the flight and has nothing of her own in the dashboard: gone.
     expect((await members()).map((m) => m.first_name)).toEqual(["שירה", "שירה"]);
     expect((await db.query("SELECT count(*)::int AS n FROM customers")).rows[0]).toEqual({ n: 1 });
@@ -138,18 +140,20 @@ describe("copyFromMonday", () => {
     ]);
   });
 
-  it("keeps a row's customer when Monday renames her, and drops the notes of rows that are gone", async () => {
+  it("keeps a row's customer when Monday renames her, and the notes of a row that's gone only when it's a lead's", async () => {
+    board(CRM).notes.unshift({ id: "n4", item_id: "102", created_at: "2026-10-29T09:00:00Z", text_body: "כתבה באינסטגרם", creator: { name: "Ronit" } });
     await copyFromMonday(deps(), "schedule");
     const before = (await db.query<{ id: string }>("SELECT id FROM customers WHERE first_name = 'מרים'")).rows[0].id;
     const miriam = board(FLIGHT).rows[1];
     miriam.name = "מרים דוק-לוי";
     miriam.updated = "2026-11-02T09:30:00Z";
-    board(CRM).rows.splice(0, 1);
+    board(CRM).rows.splice(0, 2);
     clock = new Date("2026-11-02T10:00:00Z");
     await copyFromMonday(deps(), "schedule");
     expect((await db.query("SELECT id, first_name, last_name FROM customers WHERE id = $1", [before])).rows).toEqual([{ id: before, first_name: "מרים", last_name: "דוק-לוי" }]);
-    // Row 101 left the board: its notes go. The note on row 555 (not on the board) was never kept.
-    expect((await db.query("SELECT count(*)::int AS n FROM monday_notes")).rows[0]).toEqual({ n: 0 });
+    // Rows 101 and 102 left the board. Lead 101 stays, with its notes; row 102 was no lead (no phone), so its note goes.
+    // The note on row 555 (not on the board) was never kept.
+    expect((await db.query("SELECT id FROM monday_notes ORDER BY id")).rows).toEqual([{ id: "n1" }, { id: "n2" }]);
   });
 
   it("reads every row's notes once a day: edits and deletions in Monday come over", async () => {
