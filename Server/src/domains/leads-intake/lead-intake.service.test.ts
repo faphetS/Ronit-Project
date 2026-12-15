@@ -132,7 +132,8 @@ describe("receiveLead", () => {
   });
 
   it("lets the Instagram match win over the phone, and notes the number as an extra one", async () => {
-    const byPhone = await savedId({ source: "landing-page", name: "רחל טסט", phone: "0500000102" });
+    // The lead with the number is someone else's on Instagram, so the two stay apart (lead-intake.merge.test.ts).
+    const byPhone = await savedId({ source: "landing-page", name: "רחל טסט", phone: "0500000102", instagram: { id: "ig-200" } });
     const byInstagram = await savedId({ source: "instagram", instagram: { id: "ig-100", username: "test.user1" } });
     expect(await receive({ source: "instagram", instagram: { id: "ig-100" }, phone: "0500000102" })).toEqual({
       queued: false,

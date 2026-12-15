@@ -5,6 +5,7 @@ import { ValidationError } from "../../lib/errors.js";
 import { israelDay } from "../../lib/israel-time.js";
 import { normalizePhone } from "../monday-copy/monday-copy.mapping.js";
 import { addLastMessage } from "./last-messages.js";
+import { joinInstagramLead, joinsLeadWithHerNumber } from "./lead-intake.merge.js";
 import {
   addAutoNote,
   addCallNote,
@@ -12,11 +13,21 @@ import {
   lockIntakeKeys,
   lockLiveLeadByInstagramId,
   lockLiveLeadByPhone,
+  lockLiveLeadsByPhone,
   usernameKey,
   type IntakeLead,
 } from "./lead-intake.repository.js";
 import { queueIntake } from "./lead-intake.retry-list.js";
-import { callHeader, clipNote, extraPhoneNote, NO_SUMMARY, PLACEHOLDER_NAME, readablePhone, returningNote } from "./lead-intake.text.js";
+import {
+  callHeader,
+  clipNote,
+  extraPhoneNote,
+  nameRank,
+  NO_SUMMARY,
+  PLACEHOLDER_NAME,
+  readablePhone,
+  returningNote,
+} from "./lead-intake.text.js";
 import type {
   CallInput,
   IntakeService,
@@ -125,7 +136,15 @@ function lockKeys(arrival: Arrival): string[] {
 async function findOrAdd(tx: Queryable, arrival: Arrival): Promise<Saved> {
   await lockIntakeKeys(tx, lockKeys(arrival));
   const byInstagram = await findByInstagram(tx, arrival);
-  const byPhone = arrival.phone ? await lockLiveLeadByPhone(tx, arrival.phone) : null;
+  const onHerPhone = arrival.phone ? await lockLiveLeadsByPhone(tx, arrival.phone) : [];
+  const byPhone = onHerPhone[0] ?? null;
+  if (byInstagram) {
+    // Her number is on exactly one other lead: one person, one lead (lead-intake.merge.ts).
+    const others = onHerPhone.filter((lead) => lead.id !== byInstagram.id);
+    if (others.length === 1 && joinsLeadWithHerNumber(byInstagram, others[0], arrival.username)) {
+      return updateFound(tx, await joinInstagramLead(tx, byInstagram, others[0]), arrival, false);
+    }
+  }
   const lead = byInstagram ?? byPhone;
   if (!lead) return addNew(tx, arrival);
   return updateFound(tx, lead, arrival, byPhone !== null && byPhone.id !== lead.id);
@@ -154,18 +173,6 @@ async function addNew(tx: Queryable, arrival: Arrival): Promise<Saved> {
   if (arrival.note) await addAutoNote(tx, leadId, arrival.note);
   const welcome = arrival.service === "uman" && arrival.phone ? { phone: arrival.phone, mondayItemId: null } : null;
   return { leadId, created: true, welcome };
-}
-
-/**
- * How much a name says about her: "פנייה מאינסטגרם" (0) < her username or a number (1) < a real name (2). A lead's name
- * is replaced only by one that says more.
- */
-function nameRank(name: string, username: string | null): number {
-  const value = name.trim();
-  if (!value || value === PLACEHOLDER_NAME) return 0;
-  if (username && value.replace(/^@/, "").toLowerCase() === username.toLowerCase()) return 1;
-  if (/^[\d\s()+-]+$/.test(value)) return 1;
-  return 2;
 }
 
 /**

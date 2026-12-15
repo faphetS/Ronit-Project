@@ -23,9 +23,11 @@ export interface IntakeLead {
   last_message: string | null;
   archived: boolean;
   monday_item_id: string | null;
+  created_at: Date;
 }
 
-const INTAKE_LEAD_COLS = "id, name, phone, email, service, instagram_id, instagram_username, last_message, archived, monday_item_id";
+const INTAKE_LEAD_COLS =
+  "id, name, phone, email, service, instagram_id, instagram_username, last_message, archived, monday_item_id, created_at";
 
 /**
  * A lead added by hand with an Instagram username (with or without a phone) has no Instagram id yet. The username stands
@@ -106,6 +108,22 @@ export async function lockLiveLeadByPhone(tx: Queryable, phone: string): Promise
     [phone],
   );
   return rows[0] ?? null;
+}
+
+/** Every live lead on this number, in lockLiveLeadByPhone's order: the first is the one it picks. */
+export async function lockLiveLeadsByPhone(tx: Queryable, phone: string): Promise<IntakeLead[]> {
+  const { rows } = await tx.query<IntakeLead>(
+    `SELECT ${INTAKE_LEAD_COLS} FROM leads WHERE phone = $1 AND removed_at IS NULL
+     ORDER BY archived, updated_at DESC FOR UPDATE`,
+    [phone],
+  );
+  return rows;
+}
+
+/** A lead as the intake reads it, by id (one this transaction already holds). */
+export async function readIntakeLead(tx: Queryable, id: string): Promise<IntakeLead> {
+  const { rows } = await tx.query<IntakeLead>(`SELECT ${INTAKE_LEAD_COLS} FROM leads WHERE id = $1`, [id]);
+  return rows[0];
 }
 
 /**

@@ -17,6 +17,18 @@ export const NO_SUMMARY = "(ללא סיכום)";
 /** The notes' own limit, in characters. */
 export const NOTE_MAX = 2000;
 
+/**
+ * How much a name says about her: "פנייה מאינסטגרם" (0) < her username or a number (1) < a real name (2). A lead's name
+ * is replaced only by one that says more.
+ */
+export function nameRank(name: string, username: string | null): number {
+  const value = name.trim();
+  if (!value || value === PLACEHOLDER_NAME) return 0;
+  if (username && value.replace(/^@/, "").toLowerCase() === username.toLowerCase()) return 1;
+  if (/^[\d\s()+-]+$/.test(value)) return 1;
+  return 2;
+}
+
 export function returningNote(source: IntakeSource): string {
   return `פנתה שוב דרך ${SOURCE_WORD[source]}`;
 }
