@@ -15,6 +15,24 @@ export function markMessageProcessed(source: string, externalId: string): void {
     .run(source, externalId);
 }
 
+/** Whether the mark was set in the last `days` days (a mark set again with markMessageProcessedNow counts from then). */
+export function isMessageProcessedWithin(source: string, externalId: string, days: number): boolean {
+  const row = getDb()
+    .prepare("SELECT id FROM processed_webhooks WHERE source = ? AND external_id = ? AND processed_at >= datetime('now', ?)")
+    .get(source, externalId, `-${days} days`);
+  return row !== undefined;
+}
+
+/** Sets the mark with the time now, also when it was set before. */
+export function markMessageProcessedNow(source: string, externalId: string): void {
+  getDb()
+    .prepare(
+      `INSERT INTO processed_webhooks (source, external_id) VALUES (?, ?)
+       ON CONFLICT(source, external_id) DO UPDATE SET processed_at = datetime('now')`,
+    )
+    .run(source, externalId);
+}
+
 export function unmarkMessageProcessed(source: string, externalId: string): void {
   getDb()
     .prepare("DELETE FROM processed_webhooks WHERE source = ? AND external_id = ?")
