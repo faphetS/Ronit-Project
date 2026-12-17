@@ -67,10 +67,11 @@ export const messagesCopy: Widen<typeof he> = {
     textPlaceholder: "Write the message here",
     tokens: { firstName: "First name", groupName: "Group name" },
     length: (count, limit) => `${count} of ${limit} characters`,
+    paragraphNote: "WhatsApp sends the text as one paragraph: line breaks become spaces.",
     groupNameMisplaced: "The group's name only goes in a message to one trip or group, with nobody else.",
     ad: {
       label: "Advertisement",
-      note: "The line פרסומת opens the message, and the sender and how to opt out close it. Turn it off only for a plain update, like a flight time for its passengers.",
+      note: "When it's on, the message opens with the line פרסומת and invites people to sign up, and the sender and how to opt out close it. When it's off, it's a plain update that invites questions. Turn it off only for an update like that, such as a flight time for its passengers.",
     },
     save: "Save",
     saved: "Changes saved",
@@ -169,6 +170,7 @@ export const messagesCopy: Widen<typeof he> = {
     title: "Preview",
     sampleName: "שרה",
     empty: "The text shows here",
+    frameOnSave: "The opening and closing lines update once you save.",
   },
 
   send: {

@@ -8,6 +8,13 @@ import { createDemoMessages, createOptOuts, phoneKey, type DemoPeople } from "./
 
 const ME = { id: "u-me", name: "חשבון הדגמה", initial: "ח", role: "admin" as const, passportAccess: true, demo: true };
 const { firstName, groupName } = MESSAGE_TOKENS;
+/** The ready templates' lines as the server sends them for the sender רונית ברש (the contract's demo strings). */
+const AD_FRAME = {
+  before: "פרסומת\nשלום {שם פרטי}, יש עדכון מרונית ברש (אור הצדיק) על הנסיעות לאומן:",
+  after: "לפרטים ולהרשמה אפשר להשיב להודעה הזאת.",
+  footer: "רונית ברש. להסרה השיבו הסר",
+};
+const PLAIN_FRAME = { before: "שלום {שם פרטי}, עדכון מרונית ברש (אור הצדיק) לגבי הנסיעה לאומן:", after: "לשאלות אפשר להשיב להודעה הזאת.", footer: null };
 
 /** The demo's messages over three made-up customers, four leads and two groups; `log` is the security log, newest first. */
 function setup() {
@@ -71,6 +78,16 @@ describe("the demo's custom messages", () => {
     });
     expect((await service.get(list[0].id)).audience.leadIds).toEqual(["l-3"]);
     expect((await service.get(list[3].id)).media).toMatchObject({ kind: "document", fileName: "תוכנית הטיסה.pdf" });
+  });
+
+  it("frames a message in its wording's ready template lines, and follows the saved switch", async () => {
+    const { service } = setup();
+    const list = await service.list();
+    expect((await service.get(list[1].id)).frame).toEqual(AD_FRAME);
+    expect((await service.get(list[2].id)).frame).toEqual(PLAIN_FRAME);
+    const { id } = await service.create({ title: "עדכון לנוסעים" });
+    expect((await service.update(id, { isAd: false })).frame).toEqual(PLAIN_FRAME);
+    expect((await service.update(id, { isAd: true })).frame).toEqual(AD_FRAME);
   });
 
   it("counts each number once, and says why the others are left out", async () => {

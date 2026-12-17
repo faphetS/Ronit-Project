@@ -27,6 +27,7 @@ import type {
   Lead,
   LeftOut,
   MessageAudience,
+  MessageFrame,
   MessageMedia,
   MessageStats,
   MessageStatus,
@@ -95,8 +96,19 @@ const OPEN: ReadonlySet<MessageStatus> = new Set<MessageStatus>(["draft", "in-re
 const DELETABLE: ReadonlySet<MessageStatus> = new Set<MessageStatus>(["draft", "in-review", "awaiting-approval"]);
 const RATE = { messages: 50, everyMinutes: 10 };
 const DAILY_LIMIT = 250;
-/** The demo signs its advertisements with the brand; the server signs with its MESSAGES_SENDER_NAME. */
-const AD = { firstLine: "פרסומת", footer: "אור הצדיק. להסרה השיבו הסר" };
+/** The ready templates' lines around the text, as the server sends them (readyFrame) with MESSAGES_SENDER_NAME רונית ברש. */
+const FRAMES: Record<"ad" | "plain", MessageFrame> = {
+  ad: {
+    before: "פרסומת\nשלום {שם פרטי}, יש עדכון מרונית ברש (אור הצדיק) על הנסיעות לאומן:",
+    after: "לפרטים ולהרשמה אפשר להשיב להודעה הזאת.",
+    footer: "רונית ברש. להסרה השיבו הסר",
+  },
+  plain: {
+    before: "שלום {שם פרטי}, עדכון מרונית ברש (אור הצדיק) לגבי הנסיעה לאומן:",
+    after: "לשאלות אפשר להשיב להודעה הזאת.",
+    footer: null,
+  },
+};
 const APPROVED: TemplateReview = { status: "APPROVED", reason: null };
 const NO_STATS: MessageStats = { waiting: 0, sent: 0, delivered: 0, read: 0, failed: 0, skipped: 0 };
 const FILE_ERRORS: Record<FileProblem, readonly [number, string]> = {
@@ -309,7 +321,7 @@ export function createDemoMessages(people: DemoPeople): DemoMessages {
       ...summary(m),
       message: m.message,
       isAd: m.isAd,
-      ad: { ...AD },
+      frame: { ...FRAMES[m.isAd ? "ad" : "plain"] },
       media: m.media ? { ...m.media } : null,
       picked: pickedOf(m),
       groupNameAllowed: singleGroupId(m.audience) !== null,

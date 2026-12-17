@@ -72,11 +72,13 @@ export const messagesCopy = {
     textPlaceholder: "כאן כותבים את ההודעה",
     tokens: { firstName: "שם פרטי", groupName: "שם הקבוצה" },
     length: (count: string, limit: string) => `${count} מתוך ${limit} תווים`,
+    /** Under the text: the ready template takes it as one paragraph (readyText). */
+    paragraphNote: "WhatsApp שולח את הטקסט כפסקה אחת: ירידות שורה הופכות לרווחים.",
     groupNameMisplaced: "את שם הקבוצה אפשר לשים רק בהודעה לטיסה או לקבוצה אחת, בלי נמענים נוספים.",
-    /** The advertisement switch. */
+    /** The advertisement switch: which of the ready templates' two wordings the message goes out in. */
     ad: {
       label: "פרסומת",
-      note: "בראש ההודעה תופיע השורה פרסומת, ובסופה השולח ואיך מסירים את עצמם מהרשימה. מכבים רק בעדכון ענייני, כמו שעת טיסה לנוסעים בה.",
+      note: "כשהמתג דולק, ההודעה נפתחת בשורה פרסומת ומזמינה להירשם, ובסופה השולח ואיך מסירים את עצמם מהרשימה. כשהוא כבוי, זה עדכון ענייני שמזמין לשאול שאלות. מכבים רק בעדכון כזה, כמו שעת טיסה לנוסעים בה.",
     },
     save: "שמירה",
     saved: "השינויים נשמרו",
@@ -180,6 +182,8 @@ export const messagesCopy = {
     /** The first name the preview fills in: made up, the same in both languages because the messages are Hebrew. */
     sampleName: "שרה",
     empty: "הנוסח יופיע כאן",
+    /** Under the preview while the advertisement switch has an unsaved change: the server sends the saved wording's lines. */
+    frameOnSave: "שורות הפתיחה והסיום יתעדכנו אחרי השמירה.",
   },
 
   /** The send card: review, test, approve, follow it going out, stop, send again. */

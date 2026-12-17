@@ -55,7 +55,11 @@ function saved(fields: Partial<CustomMessage> = {}): CustomMessage {
     stats: null,
     message: "שלום {שם פרטי}",
     isAd: true,
-    ad: { firstLine: "פרסומת", footer: "אור הצדיק. להסרה השיבו הסר" },
+    frame: {
+      before: "פרסומת\nשלום {שם פרטי}, יש עדכון מרונית ברש (אור הצדיק) על הנסיעות לאומן:",
+      after: "לפרטים ולהרשמה אפשר להשיב להודעה הזאת.",
+      footer: "רונית ברש. להסרה השיבו הסר",
+    },
     media: null,
     picked: { customers: [], leads: [] },
     groupNameAllowed: false,

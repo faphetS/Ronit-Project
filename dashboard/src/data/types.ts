@@ -527,10 +527,10 @@ export interface CustomMessageSummary {
 /** A custom message, as its editor opens it. */
 export interface CustomMessage extends CustomMessageSummary {
   message: string;
-  /** "פרסומת" above the text, and the sender and how to stop below it. */
+  /** Which ready template's wording it goes out in: the advertisement (פרסומת, how to sign up, how to opt out) or a plain update. */
   isAd: boolean;
-  /** The advertisement's two lines; the editor shows them and never edits them. */
-  ad: { firstLine: string; footer: string };
+  /** The saved wording's lines around the text, as the server sends them; the editor shows them and never edits them. */
+  frame: MessageFrame;
   media: MessageMedia | null;
   /** The people picked by hand, for roles that see them; null for a role that doesn't. */
   picked: { customers: PickedPerson[] | null; leads: PickedPerson[] | null };
