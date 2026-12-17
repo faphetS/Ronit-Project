@@ -145,7 +145,7 @@ Migration `017_ready_templates`:
   - The `purpose` CHECK adds `ready`.
   - New column `ready_ad boolean`, with CHECK `(purpose = 'ready') = (ready_ad IS NOT NULL)`.
 - **`campaigns`:** new column `content_at timestamptz NOT NULL DEFAULT now()`, backfilled with `updated_at`.
-- **Open custom campaigns:** the reset described above.
+- **Open custom campaigns:** the reset described above. Their `content_at` becomes the migration's time, so each needs a new test before it can be approved.
 - **No new table**, so `lockdown.sql` needs no change.
 - **Numbering:** feat/trip-update, which is not live, also uses 017. It moves to 018 and is rebuilt on top of this.
 

@@ -34,11 +34,13 @@ ALTER TABLE campaigns ALTER COLUMN content_at SET DEFAULT now();
 ALTER TABLE campaigns ALTER COLUMN content_at SET NOT NULL;
 UPDATE campaigns
 SET status = 'draft', template_name = NULL, approved_at = NULL, approved_by = NULL,
-  send_at = CASE WHEN send_at <= now() THEN NULL ELSE send_at END, updated_at = now()
+  send_at = CASE WHEN send_at <= now() THEN NULL ELSE send_at END, content_at = now(), updated_at = now()
 WHERE kind = 'custom' AND status IN ('draft', 'in-review', 'awaiting-approval', 'scheduled');
 ```
 
 The planner checks the real column and constraint names against migrations 001, 005 and 014 and keeps the effect identical.
+
+The reset sets `content_at = now()` (changed 2026-12-17): a test never changes `updated_at`, so without it a test of a message's old template could count for the new wording. Every message the reset puts back needs a new test.
 
 ## New server module `Server/src/domains/greetings/ready-templates.ts` (server foundation)
 
@@ -81,7 +83,10 @@ export function readyFrame(isAd: boolean, senderName: string): ReadyFrame;
 ### Functions with I/O
 
 ```ts
-export const READY_SAMPLES_DIR: string;   // path.resolve(process.cwd(), "public/ready-samples")
+export const READY_SAMPLES_DIR: string;
+//   join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "public", "ready-samples"), resolved from the
+//   module like app.ts's PUBLIC_DIR, never from process.cwd(): the sandbox moves the working directory.
+//   This is Server/public/ready-samples in src/, and /app/public/ready-samples in the image.
 export interface ReadyTemplateDeps {
   db: Db; zernio: ZernioClient; language: string; senderName: string;
   mediaDir: string; mediaPublicUrl: string | undefined; samplesDir: string; now: () => Date;
