@@ -4,8 +4,8 @@ import { dashboardApi, segment } from "./api";
 import type { ApiClient } from "./client";
 
 /**
- * Custom messages: written, sent for WhatsApp's review, tested and approved here; the server sends them through Zernio
- * within quiet times and WhatsApp's daily limit.
+ * Custom messages: written, taken on to approval in a ready WhatsApp template, tested and approved here; the server
+ * sends them through Zernio within quiet times and WhatsApp's daily limit.
  */
 export function createHttpMessagesService(api: ApiClient): MessagesService {
   const http = dashboardApi(api);

@@ -1,7 +1,7 @@
 import { MESSAGE_TOKENS } from "../../data/messages";
-import { LEAD_STATUSES, normalizeAudience, sameAudience, singleGroupId } from "../../data/rules";
+import { LEAD_STATUSES, normalizeAudience, readyText, sameAudience, singleGroupId } from "../../data/rules";
 import type { MessagePatch } from "../../data/services";
-import type { CustomMessage, LeadStatus, MessageAudience, MessageStats, MessageStatus, WhatsAppStatus } from "../../data/types";
+import type { CustomMessage, LeadStatus, MessageAudience, MessageFrame, MessageStats, MessageStatus, WhatsAppStatus } from "../../data/types";
 import { addDays, isoDay, TIME_ZONE } from "../../lib/clock";
 import type { StatusTone } from "../../ui/StatusTag";
 import type { StepItem } from "../../ui/Steps";
@@ -9,18 +9,21 @@ import { errorCode } from "./greetings-model";
 
 // ---- Steps and statuses ----
 
-/** The steps a message shows, as the spec names them: Write, WhatsApp review, Approve, Sending, Sent. */
-export const MESSAGE_STEPS = ["write", "review", "approve", "sending", "sent"] as const;
+/**
+ * The steps a message shows: Write, Approve, Sending, Sent. A message waiting for WhatsApp's first approval of the
+ * ready templates ("in-review") is on Approve already, and moves on by itself.
+ */
+export const MESSAGE_STEPS = ["write", "approve", "sending", "sent"] as const;
 export type MessageStepName = (typeof MESSAGE_STEPS)[number];
 
 const STEP_AT: Record<MessageStatus, number> = {
   draft: 0,
   "in-review": 1,
-  "awaiting-approval": 2,
-  scheduled: 3,
-  sending: 3,
-  stopped: 3,
-  completed: 4,
+  "awaiting-approval": 1,
+  scheduled: 2,
+  sending: 2,
+  stopped: 2,
+  completed: 3,
 };
 
 /** The message's own step, from 0: what the phone's StageBar marks. */
@@ -77,7 +80,8 @@ export type SendNotice = "rejected" | "paused" | "disabled" | "not-connected" | 
 export function sendNotice(message: Pick<CustomMessage, "status" | "template" | "count">, whatsapp: WhatsAppStatus | undefined): SendNotice | null {
   const template = message.template?.status;
   const waiting = message.status === "awaiting-approval" || message.status === "scheduled" || message.status === "sending";
-  // Refused; or paused or disabled by Meta before it was approved here, which sends it back to writing.
+  // Back in writing because its ready template isn't approved now: refused by Meta, or paused or disabled before the
+  // message went out (queueing sends it back then). The words speak of the template that messages like it share.
   if (message.status === "draft" && (template === "REJECTED" || template === "PAUSED" || template === "DISABLED")) return "rejected";
   if (waiting && template === "PAUSED") return "paused";
   if (waiting && template === "DISABLED") return "disabled";
@@ -193,13 +197,20 @@ export function rebaseDraft(draft: Draft, before: CustomMessage, after: CustomMe
   };
 }
 
-/** What a save did to the message's step: nothing, back to writing (WhatsApp reviews it again), or back to approval. */
+/** What a save did to the message's step: nothing, back to writing (Continue to approval again), or back to approval. */
 export type SaveOutcome = "saved" | "back-to-writing" | "back-to-approval";
 
 export function afterSave(before: Pick<CustomMessage, "status">, after: Pick<CustomMessage, "status">): SaveOutcome {
   if (before.status !== "draft" && after.status === "draft") return "back-to-writing";
   if (before.status === "scheduled" && after.status === "awaiting-approval") return "back-to-approval";
   return "saved";
+}
+
+/** Where Continue to approval took the message: on to the approval, or waiting for WhatsApp's first approval of the ready templates. */
+export type SubmitOutcome = "ready" | "waiting";
+
+export function afterSubmit(after: Pick<CustomMessage, "status">): SubmitOutcome {
+  return after.status === "in-review" ? "waiting" : "ready";
 }
 
 /** The text greets by first name: people without one are left out. */
@@ -210,6 +221,16 @@ export function usesFirstName(text: string): boolean {
 /** {שם הקבוצה} in a message that isn't for one trip or group alone: the server refuses it. */
 export function groupNameMisplaced(text: string, audience: MessageAudience): boolean {
   return text.includes(MESSAGE_TOKENS.groupName) && singleGroupId(audience) === null;
+}
+
+/**
+ * The whole message as the preview shows it: the ready template's opening, the text as one paragraph the way WhatsApp
+ * takes it (or `empty` while there's none), and the closing line. Without a frame, the text alone. The footer goes
+ * under it, apart.
+ */
+export function previewText(frame: Pick<MessageFrame, "before" | "after"> | null, text: string, empty: string): string {
+  const body = readyText(text) || empty;
+  return frame ? `${frame.before}\n${body}\n${frame.after}` : body;
 }
 
 // ---- Israel's clock ----

@@ -18,3 +18,8 @@ export const ZERNIO_WEBHOOK_URL = `${ORIGIN}/api/zernio/webhook`;
 export const MESSAGE_MEDIA_DIR = join(DATA_DIR, "message-media");
 /** …and the server's public route the stand-in fetches them from (MEDIA_PUBLIC_URL). */
 export const MEDIA_PUBLIC_URL = `${ORIGIN}/api/media`;
+/**
+ * The ready templates' sample files, committed in Server/public/ready-samples. Found from this folder, not from
+ * the working directory: start.ts moves that to Server/sandbox before the server's code loads.
+ */
+export const SAMPLE_FILES_DIR = join(SANDBOX_DIR, "..", "public", "ready-samples");

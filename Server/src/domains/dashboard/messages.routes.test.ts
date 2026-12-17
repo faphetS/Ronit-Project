@@ -17,10 +17,13 @@ import { hashToken, newToken } from "../../lib/tokens.js";
 import { SESSION_COOKIE } from "../auth/auth.cookies.js";
 import type { AuthDeps, Role } from "../auth/auth.service.js";
 import { ZernioError, type TemplateDraft, type TemplateSend, type TemplateStatus, type ZernioClient } from "../greetings/zernio.client.js";
+import { adFooter } from "../greetings/custom-text.js";
 import { zernioChannel } from "../greetings/greetings.channels.js";
 import { runGreetingsTick } from "../greetings/greetings.cron.js";
 import { optIn, optOut } from "../greetings/opt-outs.js";
 import type { SenderDeps } from "../greetings/outbox.sender.js";
+import { seedReadyTemplates } from "../greetings/ready-templates.fixture.js";
+import { READY_VARIANTS, readyTemplateName } from "../greetings/ready-templates.js";
 import { applyTemplateStatus, refreshWaitingTemplates } from "../greetings/whatsapp-templates.js";
 import { createZernioWebhookRouter } from "../greetings/zernio.webhook.js";
 import { createDashboardRouter, type DashboardOptions } from "./dashboard.routes.js";
@@ -209,7 +212,6 @@ describe("writing a custom message", () => {
       stage: "write",
       message: "",
       isAd: true,
-      ad: { firstLine: "פרסומת", footer: "רונית ברש. להסרה השיבו הסר" },
       media: null,
       audience: { ...NOBODY, groups: [] },
       picked: { customers: [], leads: [] },
@@ -309,6 +311,108 @@ describe("writing a custom message", () => {
     // Someone who doesn't exist is not found.
     expect((await post(ronit, `/messages/${id}`, { audience: { ...same, customerIds: [sara, avi] } }).expect(404)).body.code).toBe("NOT_FOUND");
   });
+
+  it("frames the text in the chosen wording: an advertisement, or a plain update", async () => {
+    const draft = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
+    // Deprecated: the dashboard before the ready templates reads it. The new one reads the frame only.
+    expect(draft.ad).toEqual({ firstLine: "פרסומת", footer: adFooter("רונית ברש") });
+    expect(draft.ad).toEqual({ firstLine: "פרסומת", footer: "רונית ברש. להסרה השיבו הסר" });
+    expect(draft.frame).toEqual({
+      before: "פרסומת\nשלום {שם פרטי}, יש עדכון מרונית ברש (אור הצדיק) על הנסיעות לאומן:",
+      after: "לפרטים ולהרשמה אפשר להשיב להודעה הזאת.",
+      footer: "רונית ברש. להסרה השיבו הסר",
+    });
+    const plain = (await post(shira, `/messages/${draft.id}`, { isAd: false }).expect(200)).body.data;
+    expect(plain.frame).toEqual({
+      before: "שלום {שם פרטי}, עדכון מרונית ברש (אור הצדיק) לגבי הנסיעה לאומן:",
+      after: "לשאלות אפשר להשיב להודעה הזאת.",
+      footer: null,
+    });
+  });
+
+  it("takes up to 800 characters of text, in the editor and in its live count", async () => {
+    const { id } = (await post(shira, "/messages", { title: "הודעה ארוכה" }).expect(201)).body.data;
+    expect((await post(shira, `/messages/${id}`, { message: "א".repeat(800) }).expect(200)).body.data.message).toHaveLength(800);
+    expect((await post(shira, `/messages/${id}`, { message: "א".repeat(801) }).expect(400)).body.code).toBe("VALIDATION_ERROR");
+    const count = await post(shira, "/messages/audience-count", { audience: { ...NOBODY, allCustomers: true }, message: "א".repeat(801) }).expect(400);
+    expect(count.body.code).toBe("VALIDATION_ERROR");
+  });
+
+  it("records when the text, the advertisement switch or the file last changed", async () => {
+    const contentAt = async (id: string) =>
+      (await db.query<{ content_at: Date }>("SELECT content_at FROM campaigns WHERE id = $1", [id])).rows[0]!.content_at.toISOString();
+    const later = () => {
+      clock = new Date(clock.getTime() + 60_000);
+    };
+    const created = clock.toISOString();
+    const { id } = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
+    expect(await contentAt(id)).toBe(created);
+
+    // The title, the people and the time aren't what WhatsApp gets.
+    later();
+    await post(shira, `/messages/${id}`, { title: "עדכון 2", audience: { ...NOBODY, customerIds: [sara] }, sendAt: "2026-12-09T08:00:00.000Z" }).expect(200);
+    expect(await contentAt(id)).toBe(created);
+
+    // The text, the switch, a new file and taking the file off are.
+    for (const change of [{ message: "הטיסה זזה ל-10:00" }, { isAd: false }]) {
+      later();
+      await post(shira, `/messages/${id}`, change).expect(200);
+      expect(await contentAt(id)).toBe(clock.toISOString());
+    }
+    later();
+    await upload(shira, id, PNG, "image/png").expect(200);
+    expect(await contentAt(id)).toBe(clock.toISOString());
+    later();
+    await post(shira, `/messages/${id}`, { removeMedia: true }).expect(200);
+    expect(await contentAt(id)).toBe(clock.toISOString());
+  });
+
+  it("counts a test toward approval only when it went after the text, the switch or the file last changed", async () => {
+    const { id } = (await post(ronit, "/messages", { title: "עדכון" }).expect(201)).body.data;
+    await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון" }).expect(200);
+    const testedByYou = async (who: Person) => (await get(who, `/messages/${id}`).expect(200)).body.data.testedByYou;
+    // A test that reached Ronit a minute later ("sending a custom message" sends them for real).
+    clock = new Date(clock.getTime() + 60_000);
+    await db.query("UPDATE campaigns SET last_test_at = $2, last_test_by = $3 WHERE id = $1", [id, clock, ronit.id]);
+    expect(await testedByYou(ronit)).toBe(true);
+    expect(await testedByYou(shira)).toBe(false);
+
+    // New people or a new time keep it; a new text doesn't.
+    clock = new Date(clock.getTime() + 60_000);
+    await post(ronit, `/messages/${id}`, { audience: { ...NOBODY, customerIds: [sara] }, sendAt: "2026-12-09T08:00:00.000Z" }).expect(200);
+    expect(await testedByYou(ronit)).toBe(true);
+    await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון חדש" }).expect(200);
+    expect(await testedByYou(ronit)).toBe(false);
+  });
+
+  it("takes a test back when a change saved with an earlier clock lands after it", async () => {
+    const { id } = (await post(ronit, "/messages", { title: "עדכון" }).expect(201)).body.data;
+    await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון" }).expect(200);
+    const testedByYou = async () => (await get(ronit, `/messages/${id}`).expect(200)).body.data.testedByYou;
+    // A test claimed a minute after the edit's own clock, while the edit was still being saved.
+    const claimedLater = () =>
+      db.query("UPDATE campaigns SET last_test_at = $2, last_test_by = $3 WHERE id = $1", [id, new Date(clock.getTime() + 60_000), ronit.id]);
+
+    await claimedLater();
+    expect(await testedByYou()).toBe(true);
+    await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון חדש" }).expect(200);
+    expect(await testedByYou()).toBe(false);
+    // The cooldown still sees when the last test went.
+    const { rows } = await db.query<{ last_test_at: Date | null; last_test_by: string | null }>("SELECT last_test_at, last_test_by FROM campaigns WHERE id = $1", [id]);
+    expect(rows[0]).toEqual({ last_test_at: new Date(clock.getTime() + 60_000), last_test_by: null });
+
+    await claimedLater();
+    expect(await testedByYou()).toBe(true);
+    await upload(ronit, id, PNG, "image/png").expect(200);
+    expect(await testedByYou()).toBe(false);
+  });
+
+  it("counts a test sent at exactly the moment the content last changed", async () => {
+    const { id } = (await post(ronit, "/messages", { title: "עדכון" }).expect(201)).body.data;
+    await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון" }).expect(200);
+    await db.query("UPDATE campaigns SET last_test_at = content_at, last_test_by = $2 WHERE id = $1", [id, ronit.id]);
+    expect((await get(ronit, `/messages/${id}`).expect(200)).body.data.testedByYou).toBe(true);
+  });
 });
 
 describe("a message's file", () => {
@@ -395,26 +499,32 @@ describe("deleting and locking", () => {
 
 describe("sending a custom message", () => {
   const WEBHOOK_SECRET = "zernio-test-secret";
+  /** The 8 ready templates' names, sorted. */
+  const READY_NAMES = READY_VARIANTS.map(readyTemplateName).sort();
 
+  /** Meta approves every template in review, and the 5-minute job reads its verdicts. */
   const approveAll = async () => {
     for (const template of zernio.templates.values()) template.status = "APPROVED";
     await refreshWaitingTemplates({ db, zernio, now: () => clock });
   };
   /** The minute's run, as the server makes it, through the fake Zernio. */
   const tick = (overrides: Partial<SenderDeps> = {}) =>
-    runGreetingsTick({
-      db,
-      channel: zernioChannel(zernio),
-      isAllowed: () => true,
-      maxPerRun: 10,
-      pacingMs: 0,
-      now: () => clock,
-      sleep: async () => {},
-      quiet: () => false,
-      dailyLimit: 250,
-      mediaLink: (token) => `${MEDIA_URL}/${token}`,
-      ...overrides,
-    });
+    runGreetingsTick(
+      {
+        db,
+        channel: zernioChannel(zernio),
+        isAllowed: () => true,
+        maxPerRun: 10,
+        pacingMs: 0,
+        now: () => clock,
+        sleep: async () => {},
+        quiet: () => false,
+        dailyLimit: 250,
+        mediaLink: (token) => `${MEDIA_URL}/${token}`,
+        ...overrides,
+      },
+      "רונית ברש",
+    );
   const deliver = (event: object) => {
     const server = express();
     server.use(
@@ -429,7 +539,38 @@ describe("sending a custom message", () => {
       .set("X-Zernio-Signature", createHmac("sha256", WEBHOOK_SECRET).update(body).digest("hex"))
       .send(body);
   };
-  /** Written, reviewed, tested and approved by Ronit: it goes at the next run. */
+  /**
+   * Runs `change` right before (or, with `after`, right after) the first query that contains `marker`, as another tab
+   * or Meta's webhook landing in between would. Undone by the returned function.
+   */
+  const intercept = (marker: string, change: () => Promise<unknown>, when: "before" | "after" = "before") => {
+    const original = db.query;
+    db.query = (async (text: string, values?: unknown[]) => {
+      if (!text.includes(marker)) return original.call(db, text, values);
+      db.query = original;
+      if (when === "before") {
+        await change();
+        return original.call(db, text, values);
+      }
+      const result = await original.call(db, text, values);
+      await change();
+      return result;
+    }) as typeof db.query;
+    return () => {
+      db.query = original;
+    };
+  };
+  /** A message waiting for approval on an approved template, with the audience of one. */
+  async function waitingForApproval(extra: { isAd?: boolean } = {}): Promise<string> {
+    await approveAll();
+    const { id } = (await post(ronit, "/messages", { title: "עדכון" }).expect(201)).body.data;
+    await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון", audience: { ...NOBODY, customerIds: [sara] }, ...extra }).expect(200);
+    await post(ronit, `/messages/${id}/submit`).expect(200);
+    return id;
+  }
+  const testAudits = async () => (await db.query("SELECT 1 FROM audit_log WHERE action = 'message-test'")).rows.length;
+
+  /** Written, gone on to approval, tested and approved by Ronit: it goes at the next run. */
   async function approvedMessage(audience: object): Promise<string> {
     const { id } = (await post(ronit, "/messages", { title: "עדכון" }).expect(201)).body.data;
     await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון", audience }).expect(200);
@@ -443,155 +584,469 @@ describe("sending a custom message", () => {
   beforeEach(async () => {
     // Tests go to your own WhatsApp.
     await post(ronit, "/users/me", { name: "רונית", whatsappPhone: "050-111-2233" }).expect(200);
+    // The 5-minute job made the 8 ready templates, here and at WhatsApp; Meta hasn't decided on them yet.
+    for (const name of await seedReadyTemplates(db, "PENDING")) {
+      zernio.templates.set(name, { name, language: "he", body: "", examples: [], status: "PENDING" });
+    }
   });
 
-  it("is reviewed with its file, tested, approved, sent and tracked", async () => {
-    const { id } = (await post(shira, "/messages", { title: "הרשמה לאומן" }).expect(201)).body.data;
-    const at = (step = "") => `/messages/${id}${step}`;
-
-    // What WhatsApp would refuse is caught before it goes.
-    expect((await post(ronit, at("/submit")).expect(400)).body.code).toBe("EMPTY_MESSAGE");
-    await post(ronit, at(), { message: "{שם פרטי}, נפתחה הרשמה לאומן!" }).expect(200);
-    expect((await post(ronit, at("/submit")).expect(400)).body.code).toBe("EMPTY_AUDIENCE");
-    await post(ronit, at(), { isAd: false, audience: { ...NOBODY, customerIds: [sara], leadStatuses: ["new"] } }).expect(200);
-    expect((await post(ronit, at("/submit")).expect(400)).body.code).toBe("STARTS_WITH_PLACEHOLDER");
-    // An advertisement opens with פרסומת, so the name can open the office's own text.
-    await post(ronit, at(), { isAd: true }).expect(200);
-    await upload(ronit, id, PNG, "image/png").expect(200);
-    const { rows: files } = await db.query<{ token: string }>("SELECT token FROM message_media");
-    const link = `${MEDIA_URL}/${files[0]!.token}`;
-
-    const inReview = (await post(ronit, at("/submit")).expect(200)).body.data;
-    expect(inReview).toMatchObject({ status: "in-review", stage: "review", template: { status: "PENDING", reason: null } });
-    const [template] = [...zernio.templates.values()];
-    expect(template).toMatchObject({
-      language: "he",
-      body: "פרסומת\n{{1}}, נפתחה הרשמה לאומן!",
-      examples: ["שרה"],
-      header: { kind: "image", sampleLink: link },
-      footer: "רונית ברש. להסרה השיבו הסר",
-    });
-    expect((await post(ronit, at("/approve")).expect(409)).body.code).toBe("NOT_REVIEWED");
-
-    await approveAll();
-    expect((await get(shira, at()).expect(200)).body.data).toMatchObject({ status: "awaiting-approval", stage: "approve", template: { status: "APPROVED" } });
-    // Approving needs your own test of this very text and file.
-    expect((await post(ronit, at("/approve")).expect(409)).body.code).toBe("NEEDS_TEST");
-    const tested = (await post(ronit, at("/test")).expect(200)).body.data;
-    expect(tested).toMatchObject({ lastTest: { at: clock.toISOString(), toUserId: ronit.id }, testedByYou: true });
-    // The approved text and file, with a sample name: no customer's details.
-    expect(zernio.sent).toEqual([{ to: "972501112233", name: template!.name, language: "he", params: ["שרה"], headerLink: link }]);
-    expect((await post(ronit, at("/test")).expect(429)).body.code).toBe("TEST_TOO_SOON");
-    // Ronit's test is hers: Shira needs her own before she approves.
-    expect((await post(shira, at("/approve")).expect(409)).body.code).toBe("NEEDS_TEST");
-
-    const approved = (await post(ronit, at("/approve")).expect(200)).body.data;
-    expect(approved).toMatchObject({ status: "scheduled", stage: "track", approvedByUserId: ronit.id, sendAt: clock.toISOString() });
-
-    // The next minute's run sends it as the approved template, with the file, once per person.
-    await tick();
-    const sends = zernio.sent.slice(1).sort((a, b) => a.to.localeCompare(b.to));
-    expect(sends).toEqual([
-      { to: "972501111111", name: template!.name, language: "he", params: ["שרה"], headerLink: link },
-      { to: "972505555555", name: template!.name, language: "he", params: ["אבי"], headerLink: link },
-    ]);
-    const { rows: sent } = await db.query<{ provider_message_id: string }>(
-      "SELECT provider_message_id FROM messages WHERE campaign_id = $1 ORDER BY to_phone",
-      [id],
-    );
-    await deliver({ event: "message.read", message: { platformMessageId: sent[0]!.provider_message_id } }).expect(200);
-    await tick();
-    expect((await get(shira, at()).expect(200)).body.data).toMatchObject({
-      status: "completed",
-      count: null,
-      stats: { waiting: 0, sent: 2, delivered: 1, read: 1, failed: 0, skipped: 0 },
-    });
-    // The test and the approval are in the security log, by title.
-    const { rows: log } = await db.query<{ action: string; details: object }>(
-      "SELECT action, details FROM audit_log WHERE campaign_id = $1 AND action IN ('message-test', 'message-approve') ORDER BY action",
-      [id],
-    );
-    expect(log).toEqual([
-      { action: "message-approve", details: { title: "הרשמה לאומן", recipients: 2 } },
-      { action: "message-test", details: { title: "הרשמה לאומן", to: "0501112233" } },
-    ]);
-  });
-
-  it("never pairs a template with a message that changed while it went for review", async () => {
-    const { id } = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
-    await post(shira, `/messages/${id}`, { message: "שלום {שם פרטי}!", audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
-    connected = null;
-    expect((await post(shira, `/messages/${id}/submit`).expect(503)).body.code).toBe("WHATSAPP_NOT_CONNECTED");
-    connected = zernio;
-
-    const create = zernio.createTemplate;
-    zernio.createTemplate = async (draft) => {
-      // Another tab turns the advertisement switch off while WhatsApp is asked.
-      await db.query("UPDATE campaigns SET is_ad = false WHERE id = $1", [id]);
-      return create(draft);
+  describe("Continue to approval", () => {
+    /** Runs `change` right before the step puts the message on its template, as another tab saving in between would. */
+    const beforeClaim = (change: () => Promise<unknown>) => {
+      const original = db.query;
+      db.query = (async (text: string, values?: unknown[]) => {
+        if (text.includes("SET template_name = t.name")) {
+          db.query = original;
+          await change();
+        }
+        return original.call(db, text, values);
+      }) as typeof db.query;
+      return () => {
+        db.query = original;
+      };
     };
-    expect((await post(shira, `/messages/${id}/submit`).expect(409)).body.code).toBe("CHANGED_MEANWHILE");
-    expect((await get(shira, `/messages/${id}`).expect(200)).body.data).toMatchObject({ status: "draft", template: null });
-    expect(zernio.templates.size).toBe(0);
-  });
 
-  it("goes on to approval when WhatsApp's verdict comes before the review is recorded", async () => {
-    const { id } = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
-    await post(shira, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון", audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
-    // WhatsApp's webhook approves the template the moment it's stored, before the message is marked
-    // in review. Nothing would move the message on after that, so the submit itself must see it.
-    const original = db.query;
-    db.query = (async (text: string, values?: unknown[]) => {
-      const result = await original.call(db, text, values);
-      if (text.trimStart().startsWith("INSERT INTO whatsapp_templates")) await applyTemplateStatus(db, String(values?.[0]), "APPROVED", "NONE", clock);
-      return result;
-    }) as typeof db.query;
-    try {
+    it("goes on at once on the ready template for its wording, and waits only for Meta's first approval", async () => {
+      const { id } = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
+      await post(shira, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון", audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
+      // Meta hasn't approved the ready templates yet: it waits, and moves on by itself.
       expect((await post(shira, `/messages/${id}/submit`).expect(200)).body.data).toMatchObject({
+        status: "in-review",
+        stage: "review",
+        template: { status: "PENDING", reason: null },
+      });
+      await approveAll();
+      expect((await get(shira, `/messages/${id}`).expect(200)).body.data).toMatchObject({
         status: "awaiting-approval",
         stage: "approve",
         template: { status: "APPROVED" },
       });
-    } finally {
-      db.query = original;
-    }
+
+      // From then on, a message goes straight to approval.
+      const { id: next } = (await post(shira, "/messages", { title: "שינוי שעה" }).expect(201)).body.data;
+      await post(shira, `/messages/${next}`, { message: "הטיסה זזה ל-10:00", isAd: false, audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
+      expect((await post(shira, `/messages/${next}/submit`).expect(200)).body.data).toMatchObject({
+        status: "awaiting-approval",
+        template: { status: "APPROVED" },
+      });
+
+      const templateOf = async (messageId: string) =>
+        (await db.query<{ template_name: string }>("SELECT template_name FROM campaigns WHERE id = $1", [messageId])).rows[0]!.template_name;
+      expect(await templateOf(id)).toBe("ready_v1_ad_text");
+      expect(await templateOf(next)).toBe("ready_v1_plain_text");
+      // Nothing went to WhatsApp: no template was made or deleted, and nothing was sent.
+      expect([...zernio.templates.keys()].sort()).toEqual(READY_NAMES);
+      expect(zernio.sent).toEqual([]);
+    });
+
+    it("refuses while the ready template is missing or can't be used, and takes one in appeal", async () => {
+      const { id } = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
+      await post(shira, `/messages/${id}`, { message: "הטיסה זזה ל-10:00", isAd: false, audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
+      await upload(shira, id, PDF, "application/pdf", "תוכנית.pdf").expect(200);
+
+      // The plain wording with a PDF.
+      for (const status of ["REJECTED", "PAUSED", "DISABLED", "PENDING_DELETION"] as const) {
+        await applyTemplateStatus(db, "ready_v1_plain_document", status, undefined, clock);
+        expect((await post(shira, `/messages/${id}/submit`).expect(409)).body).toMatchObject({
+          code: "READY_TEMPLATE_UNUSABLE",
+          message: "WhatsApp's message template can't be used right now",
+        });
+      }
+      await applyTemplateStatus(db, "ready_v1_plain_document", "IN_APPEAL", undefined, clock);
+      expect((await post(shira, `/messages/${id}/submit`).expect(200)).body.data).toMatchObject({
+        status: "in-review",
+        template: { status: "IN_APPEAL" },
+      });
+
+      // Before the job has made a version (a new server, or MEDIA_PUBLIC_URL only just set).
+      await post(shira, `/messages/${id}`, { isAd: true }).expect(200);
+      await db.query("DELETE FROM whatsapp_templates WHERE name = 'ready_v1_ad_document'");
+      expect((await post(shira, `/messages/${id}/submit`).expect(503)).body).toMatchObject({
+        code: "READY_TEMPLATES_MISSING",
+        message: "WhatsApp isn't ready for messages yet; try again in a few minutes",
+      });
+      expect((await get(shira, `/messages/${id}`).expect(200)).body.data).toMatchObject({ status: "draft", template: null });
+    });
+
+    it("takes up to 800 characters as WhatsApp gets them, and only placeholders its people can fill", async () => {
+      const { id } = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
+      const at = (step = "") => `/messages/${id}${step}`;
+      expect((await post(shira, at("/submit")).expect(400)).body.code).toBe("EMPTY_MESSAGE");
+      await post(shira, at(), { message: "{שם פרטי}" }).expect(200);
+      expect((await post(shira, at("/submit")).expect(400)).body.code).toBe("EMPTY_AUDIENCE");
+      await post(shira, at(), { audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
+
+      // WhatsApp gets the text as one paragraph. The editor takes 800 characters; a text saved before that can be longer.
+      const write = (message: string) => db.query("UPDATE campaigns SET message = $2 WHERE id = $1", [id, message]);
+      await write(`${"א".repeat(396)}\n\n\n${"ב".repeat(395)}{שם פרטי}`); // 803 as written, 801 as WhatsApp gets it
+      expect((await post(shira, at("/submit")).expect(400)).body.code).toBe("TOO_LONG");
+      await write(`${"א".repeat(395)}\n\n\n${"ב".repeat(395)}{שם פרטי}`); // 802 as written, 800 as WhatsApp gets it
+      expect((await post(shira, at("/submit")).expect(200)).body.data).toMatchObject({ status: "in-review" });
+
+      // A placeholder may open or close the text. {שם הקבוצה} needs one trip or group, and {גיל} is a birthday's.
+      await post(shira, at(), { message: "{שם פרטי}, נתראה ב{שם הקבוצה}" }).expect(200);
+      expect((await post(shira, at("/submit")).expect(400)).body.code).toBe("PLACEHOLDER_NOT_ALLOWED");
+      await post(shira, at(), { message: "{שם פרטי}, מזל טוב ליום הולדת {גיל}" }).expect(200);
+      expect((await post(shira, at("/submit")).expect(400)).body.code).toBe("PLACEHOLDER_NOT_ALLOWED");
+      await post(shira, at(), { message: "{שם פרטי}, נתראה ב{שם הקבוצה}", audience: { ...NOBODY, groupIds: [uman] } }).expect(200);
+      expect((await post(shira, at("/submit")).expect(200)).body.data).toMatchObject({ status: "in-review" });
+    });
+
+    it("never puts a message on a template when it changed meanwhile", async () => {
+      const { id } = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
+      await post(shira, `/messages/${id}`, { message: "שלום {שם פרטי}!", audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
+      connected = null;
+      expect((await post(shira, `/messages/${id}/submit`).expect(503)).body.code).toBe("WHATSAPP_NOT_CONNECTED");
+      connected = zernio;
+
+      // Another tab turns the advertisement switch off, then changes the people, while it goes on.
+      const changes = [
+        () => db.query("UPDATE campaigns SET is_ad = false WHERE id = $1", [id]),
+        () => db.query("UPDATE campaigns SET audience_customer_ids = $2::uuid[] WHERE id = $1", [id, [sara, dana]]),
+      ];
+      for (const change of changes) {
+        const restore = beforeClaim(change);
+        try {
+          expect((await post(shira, `/messages/${id}/submit`).expect(409)).body.code).toBe("CHANGED_MEANWHILE");
+        } finally {
+          restore();
+        }
+        expect((await get(shira, `/messages/${id}`).expect(200)).body.data).toMatchObject({ status: "draft", template: null });
+      }
+    });
+
+    it("goes straight to approval when Meta's verdict lands just before the message goes on", async () => {
+      const { id } = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
+      await post(shira, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון", audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
+      // WhatsApp's webhook approves the template after it was read as PENDING. Nothing would move the message on
+      // after that, so the step itself must see it.
+      const restore = beforeClaim(() => applyTemplateStatus(db, "ready_v1_ad_text", "APPROVED", "NONE", clock));
+      try {
+        expect((await post(shira, `/messages/${id}/submit`).expect(200)).body.data).toMatchObject({
+          status: "awaiting-approval",
+          stage: "approve",
+          template: { status: "APPROVED" },
+        });
+      } finally {
+        restore();
+      }
+    });
+
+    it("moves a message on when Meta's verdict lands right after the message went on", async () => {
+      for (const [verdict, expected] of [
+        ["APPROVED", { status: "awaiting-approval", stage: "approve", template: { status: "APPROVED" } }],
+        ["REJECTED", { status: "draft", stage: "write" }],
+      ] as const) {
+        const { id } = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
+        await post(shira, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון", audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
+        // The verdict is recorded without moving any message: the step saw PENDING and put the message in review.
+        const restore = intercept(
+          "SET template_name = t.name",
+          () => db.query("UPDATE whatsapp_templates SET status = $1 WHERE name = 'ready_v1_ad_text'", [verdict]),
+          "after",
+        );
+        try {
+          expect((await post(shira, `/messages/${id}/submit`).expect(200)).body.data).toMatchObject(expected);
+        } finally {
+          restore();
+        }
+        await db.query("UPDATE whatsapp_templates SET status = 'PENDING' WHERE name = 'ready_v1_ad_text'");
+      }
+    });
+
+    it("never puts a message on a template whose verdict landed against it after the check", async () => {
+      const { id } = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
+      await post(shira, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון", audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
+      const restore = beforeClaim(() => applyTemplateStatus(db, "ready_v1_ad_text", "REJECTED", "x", clock));
+      try {
+        expect((await post(shira, `/messages/${id}/submit`).expect(409)).body.code).toBe("CHANGED_MEANWHILE");
+      } finally {
+        restore();
+      }
+      expect((await get(shira, `/messages/${id}`).expect(200)).body.data).toMatchObject({ status: "draft", template: null });
+      const { rows } = await db.query<{ template_name: string | null }>("SELECT template_name FROM campaigns WHERE id = $1", [id]);
+      expect(rows[0]!.template_name).toBeNull();
+      expect((await post(shira, `/messages/${id}/submit`).expect(409)).body.code).toBe("READY_TEMPLATE_UNUSABLE");
+    });
   });
 
-  it("approves only after a test that went, in time, and when someone would get it", async () => {
-    const { id } = (await post(ronit, "/messages", { title: "עדכון" }).expect(201)).body.data;
-    const at = (step = "") => `/messages/${id}${step}`;
-    await post(ronit, at(), { message: "שלום {שם פרטי}, יש עדכון", audience: { ...NOBODY, customerIds: [sara] }, sendAt: "2026-12-08T10:10:00.000Z" }).expect(
-      200,
-    );
-    await post(ronit, at("/submit")).expect(200);
-    await approveAll();
+  describe("the test and the approval", () => {
+    it("goes on with its file, is tested, approved, sent and tracked", async () => {
+      const { id } = (await post(shira, "/messages", { title: "הרשמה לאומן" }).expect(201)).body.data;
+      const at = (step = "") => `/messages/${id}${step}`;
+      await post(ronit, at(), { message: "{שם פרטי}, נפתחה הרשמה לאומן!", audience: { ...NOBODY, customerIds: [sara], leadStatuses: ["new"] } }).expect(200);
+      await upload(ronit, id, PNG, "image/png").expect(200);
+      const { rows: files } = await db.query<{ token: string }>("SELECT token FROM message_media");
+      const link = `${MEDIA_URL}/${files[0]!.token}`;
 
-    // A test WhatsApp didn't take is no test.
-    const send = zernio.sendTemplate;
-    zernio.sendTemplate = async () => {
-      throw new Error("connection reset");
-    };
-    expect((await post(ronit, at("/test")).expect(502)).body.code).toBe("WHATSAPP_ERROR");
-    zernio.sendTemplate = send;
-    expect((await post(ronit, at("/approve")).expect(409)).body.code).toBe("NEEDS_TEST");
-    clock = new Date(clock.getTime() + 31_000);
-    await post(ronit, at("/test")).expect(200);
+      const inReview = (await post(ronit, at("/submit")).expect(200)).body.data;
+      expect(inReview).toMatchObject({ status: "in-review", stage: "review", template: { status: "PENDING", reason: null } });
+      expect((await post(ronit, at("/approve")).expect(409)).body.code).toBe("NOT_REVIEWED");
 
-    // Sara asked to stop meanwhile: nobody would get it.
-    await optOut(db, "0501111111", "replied-stop", null, clock);
-    expect((await post(ronit, at("/approve")).expect(400)).body.code).toBe("EMPTY_AUDIENCE");
-    await optIn(db, "0501111111", clock);
+      await approveAll();
+      expect((await get(shira, at()).expect(200)).body.data).toMatchObject({ status: "awaiting-approval", stage: "approve", template: { status: "APPROVED" } });
+      // Approving needs your own test of this very text and file.
+      expect((await post(ronit, at("/approve")).expect(409)).body.code).toBe("NEEDS_TEST");
+      const tested = (await post(ronit, at("/test")).expect(200)).body.data;
+      expect(tested).toMatchObject({ lastTest: { at: clock.toISOString(), toUserId: ronit.id }, testedByYou: true });
+      // The advertisement's picture version, with the sample name and the message's own file: no customer's details.
+      expect(zernio.sent).toEqual([
+        { to: "972501112233", name: "ready_v1_ad_image", language: "he", params: ["שרה", "שרה, נפתחה הרשמה לאומן!"], headerLink: link },
+      ]);
+      expect((await post(ronit, at("/test")).expect(429)).body.code).toBe("TEST_TOO_SOON");
+      // Ronit's test is hers: Shira needs her own before she approves.
+      expect((await post(shira, at("/approve")).expect(409)).body.code).toBe("NEEDS_TEST");
 
-    // Its time came while it waited: it needs a new one.
-    clock = new Date("2026-12-08T10:11:00Z");
-    expect((await post(ronit, at("/approve")).expect(409)).body.code).toBe("SEND_TIME_PASSED");
-    await post(ronit, at(), { sendAt: "2026-12-08T10:30:00.000Z" }).expect(200);
-    expect((await post(ronit, at("/approve")).expect(200)).body.data).toMatchObject({ status: "scheduled", sendAt: "2026-12-08T10:30:00.000Z" });
+      const approved = (await post(ronit, at("/approve")).expect(200)).body.data;
+      expect(approved).toMatchObject({ status: "scheduled", stage: "track", approvedByUserId: ronit.id, sendAt: clock.toISOString() });
 
-    // Ten tests a day, holiday greetings' and messages' together: two of today's were this message's.
-    for (let i = 0; i < 8; i += 1) await db.query("INSERT INTO audit_log (at, by_user_id, action) VALUES ($1, $2, 'greeting-test')", [clock, ronit.id]);
-    clock = new Date(clock.getTime() + 31_000);
-    expect((await post(ronit, at("/test")).expect(429)).body.code).toBe("TEST_LIMIT");
+      // The next minute's run sends it on the ready template with the file, once per person, each with their own values.
+      await tick();
+      const sends = zernio.sent.slice(1).sort((a, b) => a.to.localeCompare(b.to));
+      expect(sends).toEqual([
+        { to: "972501111111", name: "ready_v1_ad_image", language: "he", params: ["שרה", "שרה, נפתחה הרשמה לאומן!"], headerLink: link },
+        { to: "972505555555", name: "ready_v1_ad_image", language: "he", params: ["אבי", "אבי, נפתחה הרשמה לאומן!"], headerLink: link },
+      ]);
+      // The history keeps what Sara got: the wording with her values.
+      const { rows: sent } = await db.query<{ provider_message_id: string; body: string }>(
+        "SELECT provider_message_id, body FROM messages WHERE campaign_id = $1 ORDER BY to_phone",
+        [id],
+      );
+      expect(sent[0]!.body).toBe(
+        "פרסומת\nשלום שרה, יש עדכון מרונית ברש (אור הצדיק) על הנסיעות לאומן:\nשרה, נפתחה הרשמה לאומן!\nלפרטים ולהרשמה אפשר להשיב להודעה הזאת.",
+      );
+      await deliver({ event: "message.read", message: { platformMessageId: sent[0]!.provider_message_id } }).expect(200);
+      await tick();
+      expect((await get(shira, at()).expect(200)).body.data).toMatchObject({
+        status: "completed",
+        count: null,
+        stats: { waiting: 0, sent: 2, delivered: 1, read: 1, failed: 0, skipped: 0 },
+      });
+      // The test and the approval are in the security log, by title.
+      const { rows: log } = await db.query<{ action: string; details: object }>(
+        "SELECT action, details FROM audit_log WHERE campaign_id = $1 AND action IN ('message-test', 'message-approve') ORDER BY action",
+        [id],
+      );
+      expect(log).toEqual([
+        { action: "message-approve", details: { title: "הרשמה לאומן", recipients: 2 } },
+        { action: "message-test", details: { title: "הרשמה לאומן", to: "0501112233" } },
+      ]);
+      // Nothing was made or deleted at WhatsApp along the way.
+      expect([...zernio.templates.keys()].sort()).toEqual(READY_NAMES);
+    });
+
+    it("tests with the sample name, the trip's name and the message's own file, never the template's sample", async () => {
+      // The job stored a sample picture for the picture versions, for Meta's reviewers. A test never sends it.
+      const { rows: samples } = await db.query<{ id: string }>(
+        "INSERT INTO message_media (token, kind, mime_type, file_name, size_bytes) VALUES ('sample-token', 'image', 'image/jpeg', 'ready-sample.jpg', 10) RETURNING id",
+      );
+      await db.query("UPDATE whatsapp_templates SET header_media_id = $1 WHERE header_kind = 'image'", [samples[0]!.id]);
+      await approveAll();
+      const trip = await group("ראש השנה באומן", [sara]);
+      const { id } = (await post(ronit, "/messages", { title: "לנוסעי ראש השנה" }).expect(201)).body.data;
+      await post(ronit, `/messages/${id}`, { message: "שלום לנוסעי {שם הקבוצה},\nהטיסה זזה ל-06:30.", isAd: false, audience: { ...NOBODY, groupIds: [trip] } }).expect(
+        200,
+      );
+      const { media } = (await upload(ronit, id, PNG, "image/png", "כרטיס טיסה.png").expect(200)).body.data;
+      const { rows: files } = await db.query<{ token: string }>("SELECT token FROM message_media WHERE id = $1", [media.id]);
+      expect((await post(ronit, `/messages/${id}/submit`).expect(200)).body.data).toMatchObject({ status: "awaiting-approval" });
+
+      await post(ronit, `/messages/${id}/test`).expect(200);
+      // One paragraph, as WhatsApp takes a value.
+      expect(zernio.sent).toEqual([
+        {
+          to: "972501112233",
+          name: "ready_v1_plain_image",
+          language: "he",
+          params: ["שרה", "שלום לנוסעי ראש השנה באומן, הטיסה זזה ל-06:30."],
+          headerLink: `${MEDIA_URL}/${files[0]!.token}`,
+        },
+      ]);
+    });
+
+    it("takes no test of a message that changed after the test was read, and sends nothing", async () => {
+      await approveAll();
+      const { id } = (await post(ronit, "/messages", { title: "עדכון" }).expect(201)).body.data;
+      await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון", audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
+      const changes: [string, () => Promise<unknown>][] = [
+        ["the text", () => db.query("UPDATE campaigns SET message = 'שלום {שם פרטי}, משהו אחר' WHERE id = $1", [id])],
+        ["the advertisement switch", () => db.query("UPDATE campaigns SET is_ad = false WHERE id = $1", [id])],
+        [
+          "the file",
+          async () => {
+            const { rows } = await db.query<{ id: string }>(
+              `INSERT INTO message_media (token, kind, mime_type, file_name, size_bytes, created_by)
+               VALUES ('stale-file-token', 'image', 'image/jpeg', 'a.jpg', 100, NULL) RETURNING id`,
+            );
+            await db.query("UPDATE campaigns SET media_id = $2 WHERE id = $1", [id, rows[0]!.id]);
+          },
+        ],
+        ["the stage", () => db.query("UPDATE campaigns SET status = 'draft', template_name = NULL WHERE id = $1", [id])],
+      ];
+      for (const [, change] of changes) {
+        await db.query("UPDATE campaigns SET is_ad = true, media_id = NULL, status = 'draft', template_name = NULL, message = 'שלום {שם פרטי}, יש עדכון' WHERE id = $1", [id]);
+        await post(ronit, `/messages/${id}/submit`).expect(200);
+        const restore = intercept("SET last_test_at = $2, last_test_by = $3", change);
+        try {
+          expect((await post(ronit, `/messages/${id}/test`).expect(409)).body.code).toBe("CHANGED_MEANWHILE");
+        } finally {
+          restore();
+        }
+        expect(zernio.sent).toEqual([]);
+        expect(await testAudits()).toBe(0);
+        const { rows } = await db.query<{ last_test_by: string | null }>("SELECT last_test_by FROM campaigns WHERE id = $1", [id]);
+        expect(rows[0]!.last_test_by).toBeNull();
+      }
+    });
+
+    it("answers a test too soon only when nothing changed", async () => {
+      const id = await waitingForApproval();
+      await post(ronit, `/messages/${id}/test`).expect(200);
+      expect((await post(ronit, `/messages/${id}/test`).expect(429)).body.code).toBe("TEST_TOO_SOON");
+      expect(zernio.sent).toHaveLength(1);
+      expect(await testAudits()).toBe(1);
+    });
+
+    it("never lets a test of the old text approve the new one", async () => {
+      const id = await waitingForApproval();
+      // The test read the old text; the edit lands and the message goes on again before the test is claimed.
+      const restore = intercept("SET last_test_at = $2, last_test_by = $3", async () => {
+        await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון אחר" }).expect(200);
+        await post(ronit, `/messages/${id}/submit`).expect(200);
+      });
+      try {
+        expect((await post(ronit, `/messages/${id}/test`).expect(409)).body.code).toBe("CHANGED_MEANWHILE");
+      } finally {
+        restore();
+      }
+      expect((await post(ronit, `/messages/${id}/approve`).expect(409)).body.code).toBe("NEEDS_TEST");
+      expect(zernio.sent).toEqual([]);
+    });
+
+    it("needs a new test after a change saved just after a test was claimed", async () => {
+      const id = await waitingForApproval();
+      await post(ronit, `/messages/${id}/test`).expect(200);
+      // The edit began before the test was claimed, so it is stamped earlier than the test.
+      const test = new Date(clock.getTime() + 60_000);
+      await db.query("UPDATE campaigns SET last_test_at = $2 WHERE id = $1", [id, test]);
+      await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון אחר" }).expect(200);
+      await post(ronit, `/messages/${id}/submit`).expect(200);
+      expect((await get(ronit, `/messages/${id}`).expect(200)).body.data.testedByYou).toBe(false);
+      expect((await post(ronit, `/messages/${id}/approve`).expect(409)).body.code).toBe("NEEDS_TEST");
+    });
+
+    it("approves with a test sent at exactly the moment the content last changed", async () => {
+      const id = await waitingForApproval();
+      await db.query("UPDATE campaigns SET last_test_at = content_at, last_test_by = $2 WHERE id = $1", [id, ronit.id]);
+      expect((await post(ronit, `/messages/${id}/approve`).expect(200)).body.data).toMatchObject({ status: "scheduled" });
+    });
+
+    it("approves only after a test sent since the text, the switch or the file last changed", async () => {
+      await approveAll();
+      const { id } = (await post(ronit, "/messages", { title: "עדכון" }).expect(201)).body.data;
+      const at = (step = "") => `/messages/${id}${step}`;
+      const later = () => {
+        clock = new Date(clock.getTime() + 60_000);
+      };
+      await post(ronit, at(), { message: "שלום {שם פרטי}, יש עדכון", audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
+      await post(ronit, at("/submit")).expect(200);
+      await post(ronit, at("/test")).expect(200);
+
+      // New people keep the test: WhatsApp gets the same text, switch and file.
+      later();
+      await post(ronit, at(), { audience: { ...NOBODY, customerIds: [sara, dana] } }).expect(200);
+      expect((await get(ronit, at()).expect(200)).body.data).toMatchObject({ status: "awaiting-approval", testedByYou: true });
+
+      // A new text needs a new test, though it goes on the same ready template.
+      await post(ronit, at(), { message: "שלום {שם פרטי}, יש עדכון חדש" }).expect(200);
+      await post(ronit, at("/submit")).expect(200);
+      expect((await post(ronit, at("/approve")).expect(409)).body.code).toBe("NEEDS_TEST");
+      later();
+      await post(ronit, at("/test")).expect(200);
+
+      // So does a file. The next test is of the picture version, with the message's own picture.
+      later();
+      await upload(ronit, id, PNG, "image/png").expect(200);
+      await post(ronit, at("/submit")).expect(200);
+      expect((await post(ronit, at("/approve")).expect(409)).body.code).toBe("NEEDS_TEST");
+      later();
+      await post(ronit, at("/test")).expect(200);
+      const { rows: files } = await db.query<{ token: string }>("SELECT token FROM message_media");
+      expect(zernio.sent.at(-1)).toMatchObject({ name: "ready_v1_ad_image", headerLink: `${MEDIA_URL}/${files[0]!.token}` });
+      expect((await post(ronit, at("/approve")).expect(200)).body.data).toMatchObject({ status: "scheduled", approvedByUserId: ronit.id });
+
+      // The ready templates stay, here and at WhatsApp: a change never deletes one.
+      expect([...zernio.templates.keys()].sort()).toEqual(READY_NAMES);
+      const { rows: kept } = await db.query<{ name: string }>("SELECT name FROM whatsapp_templates WHERE purpose = 'ready'");
+      expect(kept.map((row) => row.name).sort()).toEqual(READY_NAMES);
+    });
+
+    it("approves only on the approved ready template for its wording and file", async () => {
+      await approveAll();
+      const { id } = (await post(ronit, "/messages", { title: "עדכון" }).expect(201)).body.data;
+      const at = (step = "") => `/messages/${id}${step}`;
+      await post(ronit, at(), { message: "שלום {שם פרטי}, יש עדכון", audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
+      await post(ronit, at("/submit")).expect(200);
+      await post(ronit, at("/test")).expect(200);
+
+      // Behind the screens' back, it ends up on another approved template: the plain wording's, a video version's, a
+      // holiday greeting's. None of them is this message's.
+      await db.query(
+        "INSERT INTO whatsapp_templates (name, language, purpose, source_text, body, status) VALUES ('hanukkah_5787_aaaaaa', 'he', 'holiday', 'שלום {שם פרטי}, יש עדכון', 'שלום {{1}}, יש עדכון', 'APPROVED')",
+      );
+      for (const other of ["ready_v1_plain_text", "ready_v1_ad_video", "hanukkah_5787_aaaaaa"]) {
+        await db.query("UPDATE campaigns SET template_name = $2 WHERE id = $1", [id, other]);
+        expect((await post(ronit, at("/approve")).expect(409)).body.code).toBe("CHANGED_MEANWHILE");
+      }
+      await db.query("UPDATE campaigns SET template_name = 'ready_v1_ad_text' WHERE id = $1", [id]);
+      // Nor while Meta has paused its own.
+      await applyTemplateStatus(db, "ready_v1_ad_text", "PAUSED", undefined, clock);
+      expect((await post(ronit, at("/approve")).expect(409)).body.code).toBe("NOT_REVIEWED");
+      await applyTemplateStatus(db, "ready_v1_ad_text", "APPROVED", undefined, clock);
+      expect((await post(ronit, at("/approve")).expect(200)).body.data).toMatchObject({ status: "scheduled", approvedByUserId: ronit.id });
+    });
+
+    it("approves only after a test that went, in time, and when someone would get it", async () => {
+      const { id } = (await post(ronit, "/messages", { title: "עדכון" }).expect(201)).body.data;
+      const at = (step = "") => `/messages/${id}${step}`;
+      await post(ronit, at(), { message: "שלום {שם פרטי}, יש עדכון", audience: { ...NOBODY, customerIds: [sara] }, sendAt: "2026-12-08T10:10:00.000Z" }).expect(
+        200,
+      );
+      await post(ronit, at("/submit")).expect(200);
+      await approveAll();
+
+      // A test WhatsApp didn't take is no test.
+      const send = zernio.sendTemplate;
+      zernio.sendTemplate = async () => {
+        throw new Error("connection reset");
+      };
+      expect((await post(ronit, at("/test")).expect(502)).body.code).toBe("WHATSAPP_ERROR");
+      zernio.sendTemplate = send;
+      expect((await post(ronit, at("/approve")).expect(409)).body.code).toBe("NEEDS_TEST");
+      clock = new Date(clock.getTime() + 31_000);
+      await post(ronit, at("/test")).expect(200);
+
+      // Sara asked to stop meanwhile: nobody would get it.
+      await optOut(db, "0501111111", "replied-stop", null, clock);
+      expect((await post(ronit, at("/approve")).expect(400)).body.code).toBe("EMPTY_AUDIENCE");
+      await optIn(db, "0501111111", clock);
+
+      // Its time came while it waited: it needs a new one.
+      clock = new Date("2026-12-08T10:11:00Z");
+      expect((await post(ronit, at("/approve")).expect(409)).body.code).toBe("SEND_TIME_PASSED");
+      await post(ronit, at(), { sendAt: "2026-12-08T10:30:00.000Z" }).expect(200);
+      expect((await post(ronit, at("/approve")).expect(200)).body.data).toMatchObject({ status: "scheduled", sendAt: "2026-12-08T10:30:00.000Z" });
+
+      // Ten tests a day, holiday greetings' and messages' together: two of today's were this message's.
+      for (let i = 0; i < 8; i += 1) await db.query("INSERT INTO audit_log (at, by_user_id, action) VALUES ($1, $2, 'greeting-test')", [clock, ronit.id]);
+      clock = new Date(clock.getTime() + 31_000);
+      expect((await post(ronit, at("/test")).expect(429)).body.code).toBe("TEST_LIMIT");
+    });
+
+    it("refuses an approval of a message that is already past it", async () => {
+      const id = await approvedMessage({ ...NOBODY, customerIds: [sara] });
+      expect((await post(ronit, `/messages/${id}/approve`).expect(409)).body.code).toBe("WRONG_STAGE");
+    });
   });
 
   it("stops: whatever hasn't gone out is cancelled", async () => {
@@ -627,7 +1082,7 @@ describe("sending a custom message", () => {
     expect(again).toMatchObject({ status: "sending", stats: { waiting: 1, failed: 2 } });
     await tick();
     expect(zernio.sent).toHaveLength(5);
-    expect(zernio.sent.at(-1)).toMatchObject({ to: "972501111111", params: ["שרה"] });
+    expect(zernio.sent.at(-1)).toMatchObject({ to: "972501111111", params: ["שרה", "שלום שרה, יש עדכון"] });
     expect((await get(shira, `/messages/${id}`).expect(200)).body.data).toMatchObject({ status: "completed", stats: { sent: 1, failed: 2 } });
     expect((await post(shira, `/messages/${id}/resend-failed`).expect(409)).body.code).toBe("NOTHING_TO_RESEND");
     const { rows } = await db.query<{ details: object }>("SELECT details FROM audit_log WHERE action = 'message-resend'");
@@ -678,23 +1133,6 @@ describe("sending a custom message", () => {
     expect(zernio.sent).toHaveLength(1);
     const { rows } = await db.query<{ details: object }>("SELECT details FROM audit_log WHERE action = 'message-stop' AND campaign_id = $1", [id]);
     expect(rows).toEqual([{ details: { title: "עדכון", cancelled: 0 } }]);
-  });
-
-  it("refuses an approval of a message that is already past it", async () => {
-    const id = await approvedMessage({ ...NOBODY, customerIds: [sara] });
-    expect((await post(ronit, `/messages/${id}/approve`).expect(409)).body.code).toBe("WRONG_STAGE");
-  });
-
-  it("never pairs a template with people who changed while it went for review", async () => {
-    const { id } = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
-    await post(shira, `/messages/${id}`, { message: "שלום {שם פרטי}!", audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
-    const create = zernio.createTemplate;
-    zernio.createTemplate = async (draft) => {
-      await db.query("UPDATE campaigns SET audience_customer_ids = $2::uuid[] WHERE id = $1", [id, [sara, dana]]);
-      return create(draft);
-    };
-    expect((await post(shira, `/messages/${id}/submit`).expect(409)).body.code).toBe("CHANGED_MEANWHILE");
-    expect(zernio.templates.size).toBe(0);
   });
 });
 

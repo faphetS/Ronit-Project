@@ -3,6 +3,7 @@ import { ACCESS_LEVELS, PERMISSION_AREAS, ROLES } from "./dashboard.access.js";
 import { SECURITY_SWITCHES } from "./users.service.js";
 import { SETTABLE_STATUSES } from "./lead-status.service.js";
 import { LEAD_STATUSES as AUDIENCE_LEAD_STATUSES } from "../greetings/audience.js";
+import { READY_TEXT_LIMIT } from "../greetings/ready-templates.js";
 import { normalizePhone } from "../monday-copy/monday-copy.mapping.js";
 
 // Query strings are parsed in the handlers: Express 5 makes req.query read-only.
@@ -178,11 +179,14 @@ export const AudienceSchema = z
 /** A new custom message: its title, and people already picked (the leads board's "Send a message"). */
 export const NewMessageSchema = z.object({ title: MessageTitle, customerIds: Ids(2000).optional(), leadIds: Ids(2000).optional() }).strict();
 
-/** The editor's save. The text is at most 1,000 characters, so it stays within WhatsApp's 1,024 with the advertisement line. */
+/**
+ * The editor's save. The text is at most READY_TEXT_LIMIT (800) characters, so with a ready template's wording
+ * around it, it stays within WhatsApp's 1,024.
+ */
 export const MessagePatchSchema = z
   .object({
     title: MessageTitle.optional(),
-    message: z.string().max(1000).optional(),
+    message: z.string().max(READY_TEXT_LIMIT).optional(),
     isAd: z.boolean().optional(),
     audience: AudienceSchema.optional(),
     sendAt: z.string().datetime({ offset: true }).nullable().optional(),
@@ -190,7 +194,7 @@ export const MessagePatchSchema = z
   })
   .strict();
 
-export const AudienceCountSchema = z.object({ audience: AudienceSchema, message: z.string().max(1000).default("") }).strict();
+export const AudienceCountSchema = z.object({ audience: AudienceSchema, message: z.string().max(READY_TEXT_LIMIT).default("") }).strict();
 
 /** A card's "Don't send messages" switch. */
 export const OptOutSchema = z.object({ optedOut: z.boolean() }).strict();

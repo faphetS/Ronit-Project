@@ -14,7 +14,8 @@ import { isTemplateStatus, type TemplateStatus, type ZernioClient } from "./zern
 /** Meta's limit for a template's body. */
 export const TEMPLATE_BODY_LIMIT = 1024;
 
-export type TemplatePurpose = "holiday" | "birthday" | "custom";
+/** "ready": one of the 8 ready templates every custom message shares (ready-templates.ts). */
+export type TemplatePurpose = "holiday" | "birthday" | "custom" | "ready";
 
 const TOKEN_KEYS = Object.keys(MESSAGE_TOKENS) as MessageToken[];
 const TOKEN_PATTERN = new RegExp(TOKEN_KEYS.map((key) => MESSAGE_TOKENS[key].replace(/[{}]/g, "\\$&")).join("|"), "g");
@@ -144,6 +145,25 @@ function reasonOf(reason: string | null | undefined): string | null {
 }
 
 /**
+ * Moves on the messages a verdict has passed by: in review on an approved template → awaiting approval; in review or
+ * awaiting approval on a rejected one → back to writing. Everywhere, or only on one template or for one message.
+ * Returns how many moved.
+ */
+export async function moveOnDecidedCampaigns(db: Queryable, at: Date, scope: { templateName?: string; campaignId?: string } = {}): Promise<number> {
+  const { rows } = await db.query<{ id: string }>(
+    `UPDATE campaigns c
+     SET status = CASE WHEN t.status = 'APPROVED' THEN 'awaiting-approval' ELSE 'draft' END, updated_at = $1
+     FROM whatsapp_templates t
+     WHERE t.name = c.template_name
+       AND ((c.status = 'in-review' AND t.status = 'APPROVED') OR (c.status IN ('in-review', 'awaiting-approval') AND t.status = 'REJECTED'))
+       AND ($2::text IS NULL OR c.template_name = $2) AND ($3::uuid IS NULL OR c.id = $3)
+     RETURNING c.id`,
+    [at, scope.templateName ?? null, scope.campaignId ?? null],
+  );
+  return rows.length;
+}
+
+/**
  * Records Meta's verdict on a template, and moves what uses it along: a holiday greeting in
  * review goes on to Ronit's approval when approved, or back to writing when rejected; an
  * approved birthday text replaces the one in use. `reason` is undefined when it isn't known
@@ -160,17 +180,12 @@ export async function applyTemplateStatus(db: Queryable, name: string, status: T
   );
   if (rows.length === 0) return false;
 
+  await moveOnDecidedCampaigns(db, at, { templateName: name });
   if (status === "APPROVED") {
-    await db.query("UPDATE campaigns SET status = 'awaiting-approval', updated_at = $2 WHERE template_name = $1 AND status = 'in-review'", [name, at]);
     await db.query(
       "UPDATE birthday_settings SET template_name = pending_template_name, pending_template_name = NULL WHERE pending_template_name = $1",
       [name],
     );
-  } else if (status === "REJECTED") {
-    await db.query("UPDATE campaigns SET status = 'draft', updated_at = $2 WHERE template_name = $1 AND status IN ('in-review', 'awaiting-approval')", [
-      name,
-      at,
-    ]);
   }
   logger.info({ template: name, status }, "WhatsApp template status");
   return true;
@@ -197,12 +212,15 @@ export async function refreshWaitingTemplates(deps: Omit<TemplateDeps, "language
   return changed;
 }
 
-/** Deletes a template nothing uses any more, at Meta too. Best effort: a leftover template costs nothing. */
+/**
+ * Deletes a template nothing uses any more, at Meta too. Best effort: a leftover template costs nothing. A ready
+ * template is never deleted: every custom message shares it, and WhatsApp never takes a deleted name back.
+ */
 export async function discardTemplate(deps: Omit<TemplateDeps, "language">, name: string | null): Promise<void> {
   if (!name) return;
   const { rows } = await deps.db.query<{ language: string }>(
     `SELECT t.language FROM whatsapp_templates t
-     WHERE t.name = $1
+     WHERE t.name = $1 AND t.purpose <> 'ready'
        AND NOT EXISTS (SELECT 1 FROM campaigns c WHERE c.template_name = t.name)
        AND NOT EXISTS (SELECT 1 FROM birthday_settings b WHERE t.name IN (b.template_name, b.pending_template_name))
        AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.template_name = t.name)`,

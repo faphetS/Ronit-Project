@@ -15,7 +15,7 @@ export const messagesCopy = {
   /** A message's step, as a tag. */
   status: {
     draft: "טיוטה",
-    "in-review": "בבדיקת WhatsApp",
+    "in-review": "ממתינה ל-WhatsApp",
     "awaiting-approval": "ממתינה לאישור",
     scheduled: "מתוזמנת",
     sending: "בשליחה",
@@ -26,7 +26,6 @@ export const messagesCopy = {
   /** The steps above the editor (MESSAGE_STEPS). */
   steps: {
     write: "כתיבה",
-    review: "בדיקת WhatsApp",
     approve: "אישור",
     sending: "שליחה",
     sent: "נשלחה",
@@ -72,15 +71,17 @@ export const messagesCopy = {
     textPlaceholder: "כאן כותבים את ההודעה",
     tokens: { firstName: "שם פרטי", groupName: "שם הקבוצה" },
     length: (count: string, limit: string) => `${count} מתוך ${limit} תווים`,
+    /** Under the text: the ready template takes it as one paragraph (readyText). */
+    paragraphNote: "WhatsApp שולח את הטקסט כפסקה אחת: ירידות שורה הופכות לרווחים.",
     groupNameMisplaced: "את שם הקבוצה אפשר לשים רק בהודעה לטיסה או לקבוצה אחת, בלי נמענים נוספים.",
-    /** The advertisement switch. */
+    /** The advertisement switch: which of the ready templates' two wordings the message goes out in. */
     ad: {
       label: "פרסומת",
-      note: "בראש ההודעה תופיע השורה פרסומת, ובסופה השולח ואיך מסירים את עצמם מהרשימה. מכבים רק בעדכון ענייני, כמו שעת טיסה לנוסעים בה.",
+      note: "כשהמתג דולק, ההודעה נפתחת בשורה פרסומת ומזמינה להירשם, ובסופה השולח ואיך מסירים את עצמם מהרשימה. כשהוא כבוי, זה עדכון ענייני שמזמין לשאול שאלות. מכבים רק בעדכון כזה, כמו שעת טיסה לנוסעים בה.",
     },
     save: "שמירה",
     saved: "השינויים נשמרו",
-    savedBackToWriting: "השינויים נשמרו. ההודעה חזרה לכתיבה, ו-WhatsApp יבדוק אותה שוב.",
+    savedBackToWriting: "השינויים נשמרו. ההודעה חזרה לכתיבה, וצריך ללחוץ שוב על המשך לאישור.",
     savedBackToApproval: "השינויים נשמרו. ההודעה חזרה לאישור.",
     saveFailed: "השינויים לא נשמרו. אפשר לנסות שוב.",
     unsaved: "יש שינויים שלא נשמרו",
@@ -158,9 +159,9 @@ export const messagesCopy = {
     limits: "תמונה JPEG או PNG עד 5MB, סרטון MP4 עד 16MB, או PDF עד 16MB. קובץ אחד להודעה.",
     off: "צירוף קבצים עוד לא הופעל. אפשר לשלוח הודעה בלי קובץ.",
     attached: "הקובץ צורף",
-    attachedBackToWriting: "הקובץ צורף. ההודעה חזרה לכתיבה, ו-WhatsApp יבדוק אותה שוב.",
+    attachedBackToWriting: "הקובץ צורף. ההודעה חזרה לכתיבה, וצריך ללחוץ שוב על המשך לאישור.",
     removed: "הקובץ הוסר",
-    removedBackToWriting: "הקובץ הוסר. ההודעה חזרה לכתיבה, ו-WhatsApp יבדוק אותה שוב.",
+    removedBackToWriting: "הקובץ הוסר. ההודעה חזרה לכתיבה, וצריך ללחוץ שוב על המשך לאישור.",
     attachFailed: "הקובץ לא צורף. אפשר לנסות שוב.",
     removeFailed: "הקובץ לא הוסר. אפשר לנסות שוב.",
     problems: {
@@ -180,9 +181,11 @@ export const messagesCopy = {
     /** The first name the preview fills in: made up, the same in both languages because the messages are Hebrew. */
     sampleName: "שרה",
     empty: "הנוסח יופיע כאן",
+    /** Under the preview while the advertisement switch has an unsaved change: the server sends the saved wording's lines. */
+    frameOnSave: "שורות הפתיחה והסיום יתעדכנו אחרי השמירה.",
   },
 
-  /** The send card: review, test, approve, follow it going out, stop, send again. */
+  /** The send card: on to approval, test, approve, follow it going out, stop, send again. */
   send: {
     title: "שליחה",
     recipients: "נמענים",
@@ -194,20 +197,18 @@ export const messagesCopy = {
     days: "משך משוער",
     daysValue: (days: number) => (days <= 1 ? "יום אחד" : `כ-${days} ימים`),
 
-    submit: "שליחה לבדיקת WhatsApp",
-    submitTitle: "לשלוח את ההודעה לבדיקה של WhatsApp?",
-    submitBody: "WhatsApp בודק כל הודעה לפני שהיא יוצאת. בדרך כלל התשובה מגיעה תוך דקות, לכל היותר תוך יום.",
-    submitConfirm: "שליחה לבדיקה",
-    savesFirst: "השינויים שעוד לא נשמרו יישמרו קודם.",
-    submitted: "ההודעה נשלחה לבדיקה של WhatsApp",
-    reviewedAtOnce: "WhatsApp כבר אישר את ההודעה. אפשר לשלוח בדיקה אלייך.",
-    rejectedAtOnce: "WhatsApp לא אישר את ההודעה. הסיבה מופיעה בכרטיס השליחה.",
-    submitFailed: "ההודעה לא נשלחה לבדיקה. אפשר לנסות שוב.",
-    waiting: "WhatsApp בודק את ההודעה. כשיאשר, אפשר לשלוח בדיקה אלייך ולאשר.",
+    /** The draft's button: nothing goes to WhatsApp, so nothing asks first. */
+    submit: "המשך לאישור",
+    /** After it, by where it took the message (afterSubmit). */
+    submitted: "ההודעה מוכנה לאישור. אפשר לשלוח בדיקה אלייך.",
+    submittedWaiting: "ההודעה ממתינה ל-WhatsApp ותתקדם לבד.",
+    submitFailed: "ההודעה לא המשיכה לאישור. אפשר לנסות שוב.",
+    /** A message waiting for WhatsApp's first approval of the ready templates. */
+    waiting: "WhatsApp מאשר את תבניות ההודעות בפעם הראשונה. זה קורה פעם אחת ויכול לקחת עד יום. ההודעה תתקדם לבד.",
 
     test: "שליחת בדיקה אליי",
     testTitle: "לשלוח לך הודעת בדיקה?",
-    testBody: "ההודעה תגיע לוואטסאפ שלך עם הקובץ ושורות הפרסומת, בדיוק כמו שהנמענים יראו אותה.",
+    testBody: "ההודעה תגיע לוואטסאפ שלך עם הקובץ ושורות הפתיחה והסיום, בדיוק כמו שהנמענים יראו אותה.",
     testConfirm: "שליחת בדיקה",
     testSent: "הבדיקה נשלחה לוואטסאפ שלך",
     testFailed: "הבדיקה לא נשלחה. אפשר לנסות שוב.",
@@ -252,12 +253,15 @@ export const messagesCopy = {
     } satisfies Record<keyof MessageStats, string>,
 
     /** What stands in the way of sending (sendNotice). */
-    notConnected: "WhatsApp עוד לא מחובר למערכת. אפשר לכתוב ולשמור הודעות, ולשלוח אותן לבדיקה כשהחיבור יופעל.",
+    notConnected: "WhatsApp עוד לא מחובר למערכת. אפשר לכתוב ולשמור הודעות, ולהמשיך איתן לאישור כשהחיבור יופעל.",
     notSending: "WhatsApp מחובר, אבל השליחה עדיין כבויה. הודעה שאושרה תצא כשהשליחה תופעל.",
+    /** The ready template that messages like this one share isn't approved now: refused, paused or disabled. */
     rejected: (reason: string | null) =>
-      reason ? `WhatsApp לא אישר את ההודעה (${reason}). אפשר לתקן ולשלוח שוב.` : "WhatsApp לא אישר את ההודעה. אפשר לתקן ולשלוח שוב.",
-    paused: "WhatsApp השהה את ההודעה, ובינתיים היא לא יוצאת. אם WhatsApp יאשר אותה שוב, השליחה תמשיך.",
-    disabled: "WhatsApp השבית את ההודעה, והיא לא תצא. אפשר לעצור את השליחה ולכתוב הודעה חדשה.",
+      reason
+        ? `התבנית של WhatsApp להודעות כמו זו לא מאושרת כרגע (${reason}), ולכן אי אפשר להמשיך איתה לאישור.`
+        : "התבנית של WhatsApp להודעות כמו זו לא מאושרת כרגע, ולכן אי אפשר להמשיך איתה לאישור.",
+    paused: "WhatsApp השהה את התבנית של הודעות כמו זו, ולכן ההודעה לא יוצאת בינתיים. כשההשהיה תוסר, השליחה תמשיך.",
+    disabled: "WhatsApp השבית את התבנית של הודעות כמו זו, ולכן ההודעה לא תצא.",
     nobody: "אף אחד לא יקבל את ההודעה כרגע. כדאי לבדוק את הנמענים.",
     locked: "רק משתמשים עם הרשאה מלאה לברכות שולחים, מאשרים ועוצרים הודעות.",
   },
@@ -278,14 +282,14 @@ export const messagesCopy = {
     "placeholder-not-allowed": "את שם הקבוצה אפשר לשים רק בהודעה לטיסה או לקבוצה אחת, בלי נמענים נוספים.",
     "whatsapp-not-connected": "WhatsApp עוד לא מחובר למערכת.",
     "wrong-stage": "ההודעה כבר בשלב אחר. כדאי לרענן את העמוד.",
-    "empty-message": "אי אפשר לשלוח לבדיקה הודעה ריקה.",
+    "empty-message": "אי אפשר להמשיך לאישור עם הודעה ריקה.",
     "empty-audience": "אף אחד לא יקבל את ההודעה. כדאי לבחור נמענים.",
-    "too-long": "WhatsApp מקבל עד 1,024 תווים בהודעה כזאת, יחד עם שורת הפרסומת.",
-    "starts-with-placeholder": "WhatsApp לא מאשר הודעה שמתחילה בשדה כמו {שם פרטי}. כדאי לפתוח במילה, למשל \"שלום {שם פרטי}\".",
-    "ends-with-placeholder": "WhatsApp לא מאשר הודעה שמסתיימת בשדה. כדאי לסיים במילה או בסימן, למשל \"!\".",
+    "too-long": "הנוסח ארוך מדי. אפשר עד 800 תווים.",
     "changed-meanwhile": "ההודעה השתנתה בינתיים. כדאי להסתכל עליה שוב.",
     "whatsapp-error": "WhatsApp לא ענה. אפשר לנסות שוב בעוד כמה דקות.",
-    "not-reviewed": "WhatsApp עוד לא אישר את ההודעה.",
+    "ready-templates-missing": "WhatsApp עוד לא מוכן להודעות. אפשר לנסות שוב בעוד כמה דקות.",
+    "ready-template-unusable": "התבנית של WhatsApp להודעות כמו זו לא מאושרת כרגע, ולכן אי אפשר להמשיך איתה לאישור.",
+    "not-reviewed": "WhatsApp עוד לא אישר את תבניות ההודעות.",
     "needs-test": "לפני האישור צריך לשלוח בדיקה אלייך.",
     "missing-value": "חסר ערך לאחד השדות בהודעת הבדיקה.",
     "no-test-number": "כדי לקבל בדיקה, צריך להוסיף את מספר הוואטסאפ שלך בפרטים האישיים.",

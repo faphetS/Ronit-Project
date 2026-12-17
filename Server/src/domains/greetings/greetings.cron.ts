@@ -10,15 +10,16 @@ import { mediaLink } from "./message-media.js";
 import { dropLateBirthdayGreetings, dropLateHolidayGreetings, failInterruptedSends } from "./outbox.repository.js";
 import { needsTemplates, sendDueMessages, type SenderDeps } from "./outbox.sender.js";
 import { isQuietTime } from "./quiet-times.js";
-import { refreshWaitingTemplates } from "./whatsapp-templates.js";
+import { READY_SAMPLES_DIR, runTemplateChecks, type ReadyTemplateDeps } from "./ready-templates.js";
 import { zernioFromEnv } from "./zernio.client.js";
 
 /**
  * One minute's work: queue campaigns whose time has come, fail sends a dead run left behind, drop
  * holiday and birthday greetings whose day is over, send what's due, and close campaigns with nothing left.
+ * senderName is the ready templates' sender (MESSAGES_SENDER_NAME), for the history of what each custom message said.
  */
-export async function runGreetingsTick(deps: SenderDeps): Promise<void> {
-  const queued = await queueDueCampaigns(deps.db, deps.now());
+export async function runGreetingsTick(deps: SenderDeps, senderName = env.MESSAGES_SENDER_NAME): Promise<void> {
+  const queued = await queueDueCampaigns(deps.db, deps.now(), senderName);
   const interrupted = await failInterruptedSends(deps.db, deps.now());
   const late = (await dropLateHolidayGreetings(deps.db, deps.now())) + (await dropLateBirthdayGreetings(deps.db, deps.now()));
   const sends = await sendDueMessages(deps);
@@ -60,8 +61,9 @@ export function startGreetingsCrons(db: Db): void {
 }
 
 /**
- * Meta's verdicts on greetings in review, every 5 minutes, whenever Zernio is connected: Ronit
- * prepares and approves greetings before sending is switched on. The webhook usually says first.
+ * WhatsApp's templates, every 5 minutes, whenever Zernio is connected: the 8 ready templates are made and re-read
+ * hourly, and Meta's verdicts on templates in review are read. Ronit prepares and approves messages before sending is
+ * switched on. The webhook usually says first.
  */
 function startTemplateChecks(db: Db): void {
   const zernio = zernioFromEnv();
@@ -69,8 +71,15 @@ function startTemplateChecks(db: Db): void {
     logger.info("WhatsApp templates off (ZERNIO_API_KEY or ZERNIO_WHATSAPP_ACCOUNT_ID not set)");
     return;
   }
-  scheduleExclusive("*/5 * * * *", "WhatsApp templates", async () => {
-    const changed = await refreshWaitingTemplates({ db, zernio, now: () => new Date() });
-    if (changed > 0) logger.info({ changed }, "WhatsApp template verdicts");
-  });
+  const deps: ReadyTemplateDeps = {
+    db,
+    zernio,
+    language: env.ZERNIO_TEMPLATE_LANGUAGE,
+    senderName: env.MESSAGES_SENDER_NAME,
+    mediaDir: env.MESSAGE_MEDIA_DIR,
+    mediaPublicUrl: env.MEDIA_PUBLIC_URL,
+    samplesDir: READY_SAMPLES_DIR,
+    now: () => new Date(),
+  };
+  scheduleExclusive("*/5 * * * *", "WhatsApp templates", () => runTemplateChecks(deps));
 }

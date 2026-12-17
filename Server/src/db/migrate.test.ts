@@ -133,7 +133,7 @@ describe("migrate", () => {
                               monday_label_pending, monday_sync_next_at)
            VALUES ('m-1', 'b-1', 'g-1', 'דנה טסט', '972500000101', 'talking', 'instagram', now(), now(), 'בשיחה', now())`,
         );
-        expect(await migrate(old)).toEqual(["015_crm_owned_leads", "016_lead_earlier_rows"]);
+        expect(await migrate(old, MIGRATIONS.slice(0, 16))).toEqual(["015_crm_owned_leads", "016_lead_earlier_rows"]);
         const { rows } = await old.query(
           "SELECT monday_label_pending, monday_sync_next_at, monday_item_id, phone, earlier_monday_item_ids FROM leads",
         );
@@ -178,5 +178,101 @@ describe("migrate", () => {
     await db.query("UPDATE leads SET earlier_monday_item_ids = '{m-1,m-2}' WHERE id = $1", [rows[0].id]);
     expect((await db.query("SELECT earlier_monday_item_ids FROM leads")).rows).toEqual([{ earlier_monday_item_ids: ["m-1", "m-2"] }]);
     await expect(db.query("UPDATE leads SET earlier_monday_item_ids = NULL")).rejects.toThrow();
+  });
+  it(
+    "puts open custom messages back to writing when 017 runs on a database with 001–016, and asks for a new test of each one",
+    async () => {
+      const pg = await PGlite.create({ parsers: { [types.DATE]: (value: string) => value } });
+      const old = asDb(pg);
+      try {
+        await migrate(old, MIGRATIONS.slice(0, 16));
+        const [office] = (
+          await old.query<{ id: string }>("INSERT INTO staff_users (email, name, role) VALUES ('office@example.com', 'משרד', 'office') RETURNING id")
+        ).rows;
+        await old.query(
+          `INSERT INTO whatsapp_templates (name, language, purpose, source_text, body, status)
+           VALUES ('message_aaaaaa', 'he', 'custom', 'x', 'x', 'APPROVED'), ('hanukkah_5787_aaaaaa', 'he', 'holiday', 'x', 'x', 'APPROVED')`,
+        );
+        const past = new Date("2020-01-01T10:00:00Z");
+        const future = new Date("2099-01-01T10:00:00Z");
+        const edited = new Date("2025-11-20T08:00:00Z");
+        const approved = new Date("2025-11-21T08:00:00Z");
+        const custom = `INSERT INTO campaigns (kind, title, message, audience_kind, status, template_name, approved_at, approved_by, send_at, updated_at)
+                        VALUES ('custom', $1, 'הטיסה זזה ל-10:00', 'mixed', $2, $3, $4, $5, $6, $7)`;
+        await old.query(custom, ["draft, time passed", "draft", null, null, null, past, edited]);
+        await old.query(custom, ["in review", "in-review", "message_aaaaaa", null, null, null, edited]);
+        await old.query(custom, ["awaiting approval", "awaiting-approval", "message_aaaaaa", null, null, future, edited]);
+        await old.query(custom, ["scheduled, time passed", "scheduled", "message_aaaaaa", approved, office.id, past, edited]);
+        await old.query(custom, ["scheduled", "scheduled", "message_aaaaaa", approved, office.id, future, edited]);
+        await old.query(custom, ["sending", "sending", "message_aaaaaa", approved, office.id, past, edited]);
+        await old.query(custom, ["completed", "completed", "message_aaaaaa", approved, office.id, past, edited]);
+        await old.query(
+          `INSERT INTO campaigns (holiday, hebrew_year, eve, send_at, message, status, template_name, approved_at, approved_by, updated_at)
+           VALUES ('hanukkah', 5787, '2026-12-04', $1, 'חג שמח', 'scheduled', 'hanukkah_5787_aaaaaa', $2, $3, $4)`,
+          [future, approved, office.id, edited],
+        );
+
+        expect(await migrate(old, MIGRATIONS.slice(0, 17))).toEqual(["017_ready_templates"]);
+
+        const { rows } = await old.query<{ name: string }>(
+          `SELECT COALESCE(title, holiday) AS name, status, template_name, approved_at, approved_by, send_at,
+                  CASE WHEN content_at = $1 THEN 'last edit'
+                       WHEN content_at > $1 AND content_at = updated_at THEN 'migration'
+                       ELSE 'other' END AS content
+           FROM campaigns`,
+          [edited],
+        );
+        // Back to writing: no template, no approval, no time that has passed. Its content time is the migration's,
+        // so a test sent of its old template never counts for the new wording.
+        const back = (sendAt: Date | null) => ({
+          status: "draft",
+          template_name: null,
+          approved_at: null,
+          approved_by: null,
+          send_at: sendAt,
+          content: "migration",
+        });
+        // Every other message keeps its content time from its last edit.
+        const kept = (status: string, template: string, sendAt: Date) => ({
+          status,
+          template_name: template,
+          approved_at: approved,
+          approved_by: office.id,
+          send_at: sendAt,
+          content: "last edit",
+        });
+        expect(Object.fromEntries(rows.map(({ name, ...row }) => [name, row]))).toEqual({
+          "draft, time passed": back(null),
+          "in review": back(null),
+          "awaiting approval": back(future),
+          "scheduled, time passed": back(null),
+          scheduled: back(future),
+          sending: kept("sending", "message_aaaaaa", past),
+          completed: kept("completed", "message_aaaaaa", past),
+          hanukkah: kept("scheduled", "hanukkah_5787_aaaaaa", future),
+        });
+      } finally {
+        await pg.close();
+      }
+    },
+    TEST_DB_TIMEOUT_MS,
+  );
+
+  it("takes a ready template only with its wording's switch, and gives every message the time its content last changed", async () => {
+    await db.reset();
+    const template = "INSERT INTO whatsapp_templates (name, language, purpose, source_text, body, ready_ad) VALUES ($1, 'he', $2, 'x', 'x', $3)";
+    await db.query(template, ["ready_v1_ad_text", "ready", true]);
+    await db.query(template, ["ready_v1_plain_text", "ready", false]);
+    await db.query(template, ["message_aaaaaa", "custom", null]);
+    // A ready template has its switch and no other template has one; the purposes are these four.
+    await expect(db.query(template, ["ready_v1_ad_image", "ready", null])).rejects.toThrow();
+    await expect(db.query(template, ["message_bbbbbb", "custom", true])).rejects.toThrow();
+    await expect(db.query(template, ["other_aaaaaa", "reminder", null])).rejects.toThrow();
+
+    const { rows } = await db.query<{ id: string; content_at: Date | null }>(
+      "INSERT INTO campaigns (kind, title, message, audience_kind) VALUES ('custom', 'טיסה חדשה', '', 'mixed') RETURNING id, content_at",
+    );
+    expect(rows[0]!.content_at).toBeInstanceOf(Date);
+    await expect(db.query("UPDATE campaigns SET content_at = NULL WHERE id = $1", [rows[0]!.id])).rejects.toThrow();
   });
 });

@@ -316,6 +316,36 @@ describe("sends", () => {
     ]);
     expect(standIn.alarms()).toEqual([]);
   });
+
+  it("refuses a value WhatsApp refuses: empty, or with a line break, a tab or more than 4 spaces in a row", async () => {
+    // Two values, as in a ready template: the first name, then the office's text.
+    await db.query("INSERT INTO whatsapp_templates (name, language, purpose, source_text, body) VALUES ('message_kkkkkk', 'he', 'custom', 'x', 'x')");
+    await zernio.createTemplate({
+      name: "message_kkkkkk",
+      language: "he",
+      body: "שלום {{1}}, עדכון לגבי הנסיעה:\n{{2}}\nלשאלות השיבו להודעה.",
+      examples: ["שרה", "שעת ההמראה עודכנה."],
+    });
+    await vi.waitFor(async () => expect(await templateStatusInCrm("message_kkkkkk")).toBe("APPROVED"), WAIT);
+    const send = { to: "972500000401", name: "message_kkkkkk", language: "he" };
+    const refused = ["נשארו מקומות.\nלפרטים השיבו.", "נשארו מקומות.\tלפרטים השיבו.", `נשארו מקומות.${" ".repeat(5)}לפרטים השיבו.`, "   "];
+    for (const text of refused) {
+      await expect(zernio.sendTemplate({ ...send, params: ["אורי", text] })).rejects.toMatchObject({ status: 400, code: "INVALID_TEMPLATE_PARAMS" });
+    }
+    // Four spaces in a row are still a value WhatsApp takes.
+    const fourSpaces = `נשארו מקומות.${" ".repeat(4)}לפרטים השיבו.`;
+    const { messageId } = await zernio.sendTemplate({ ...send, params: ["אורי", fourSpaces] });
+
+    expect(standIn.sends().map((entry) => entry.refused)).toEqual([
+      null,
+      "Value 2 is empty, which WhatsApp refuses",
+      "Value 2 has more than 4 spaces in a row, which WhatsApp refuses",
+      "Value 2 has a tab, which WhatsApp refuses",
+      "Value 2 has a line break, which WhatsApp refuses",
+    ]);
+    expect(standIn.sends()[0]).toMatchObject({ id: messageId, text: `שלום אורי, עדכון לגבי הנסיעה:\n${fourSpaces}\nלשאלות השיבו להודעה.` });
+    expect(standIn.alarms()).toEqual([]);
+  });
 });
 
 describe("the alarm", () => {

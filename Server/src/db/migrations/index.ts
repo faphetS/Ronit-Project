@@ -14,6 +14,7 @@ import { WHATSAPP_PASSPORTS } from "./013_whatsapp_passports.js";
 import { CUSTOM_MESSAGES } from "./014_custom_messages.js";
 import { CRM_OWNED_LEADS } from "./015_crm_owned_leads.js";
 import { LEAD_EARLIER_ROWS } from "./016_lead_earlier_rows.js";
+import { READY_TEMPLATES } from "./017_ready_templates.js";
 
 export interface Migration {
   /** Never rename or reorder: applied ids are recorded in schema_migrations. */
@@ -39,4 +40,5 @@ export const MIGRATIONS: Migration[] = [
   { id: "014_custom_messages", sql: CUSTOM_MESSAGES },
   { id: "015_crm_owned_leads", sql: CRM_OWNED_LEADS },
   { id: "016_lead_earlier_rows", sql: LEAD_EARLIER_ROWS },
+  { id: "017_ready_templates", sql: READY_TEMPLATES },
 ];

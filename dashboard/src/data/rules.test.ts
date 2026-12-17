@@ -1,5 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { EMPTY_AUDIENCE, estimateSendDays, fileProblem, firstWordName, isEmptyAudience, isMediaType, normalizeAudience, sameAudience, singleGroupId } from "./rules";
+import {
+  EMPTY_AUDIENCE,
+  estimateSendDays,
+  fileProblem,
+  firstWordName,
+  isEmptyAudience,
+  isMediaType,
+  MESSAGE_TEXT_LIMIT,
+  normalizeAudience,
+  readyText,
+  sameAudience,
+  singleGroupId,
+} from "./rules";
 import type { MessageAudienceView } from "./types";
 
 const MB = 1024 * 1024;
@@ -44,5 +56,12 @@ describe("custom message rules", () => {
     expect(firstWordName("  נועה  מזרחי ")).toBe("נועה");
     expect(firstWordName("123 דנה")).toBe("דנה");
     expect(firstWordName("050-1234567")).toBeNull();
+  });
+
+  it("puts a text into the ready template as the server does: one paragraph, at most three spaces in a row", () => {
+    expect(readyText(" שורה ראשונה\r\nשורה שנייה\n\n\tשלישית ")).toBe("שורה ראשונה שורה שנייה שלישית");
+    expect(readyText("רווח      ארוך")).toBe("רווח   ארוך");
+    expect(readyText("\n \t ")).toBe("");
+    expect(MESSAGE_TEXT_LIMIT).toBe(800);
   });
 });

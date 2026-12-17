@@ -146,6 +146,7 @@ function MessageEditor({ message, phone }: MessageEditorProps) {
   const fieldRef = useRef<HTMLDivElement>(null);
   useTextDirection(fieldRef, locale);
   const lengthId = useId();
+  const noteId = useId();
   const [saved, setSaved] = useState(message);
   const [draft, setDraft] = useState(() => draftFrom(message, now()));
   const [deleting, setDeleting] = useState(false);
@@ -272,13 +273,16 @@ function MessageEditor({ message, phone }: MessageEditorProps) {
           rows={phone ? 6 : 8}
           onPaper
           tokens={tokens}
-          describedBy={lengthId}
+          describedBy={`${lengthId} ${noteId}`}
           maxLength={MESSAGE_TEXT_LIMIT}
           disabled={!editable}
         />
       </div>
       <p id={lengthId} className={cx("text-caption", length > MESSAGE_TEXT_LIMIT ? "text-status-warning" : "text-mute")}>
         {copy.editor.length(formatNumber(length), formatNumber(MESSAGE_TEXT_LIMIT))}
+      </p>
+      <p id={noteId} className="text-caption text-mute">
+        {copy.editor.paragraphNote}
       </p>
       {misplaced ? <p className="text-small text-status-warning">{copy.editor.groupNameMisplaced}</p> : null}
       <div className="flex items-start justify-between gap-4 rounded-inner bg-sand-light px-4 py-3">
@@ -358,19 +362,21 @@ function MessageEditor({ message, phone }: MessageEditorProps) {
     <LockNote className="px-1">{lockLine}</LockNote>
   ) : null;
 
+  // The server sends the lines of the saved switch's wording: while the switch has an unsaved change, the text shows alone.
+  const framed = draft.isAd === message.isAd;
   const preview = (
     <Surface variant="glass" compact={phone} aria-label={copy.preview.title} className="flex flex-col gap-3">
       <SectionHeader title={copy.preview.title} surface="glass" flush />
       <MessagePreview
         text={draft.message}
-        isAd={draft.isAd}
-        ad={message.ad}
+        frame={framed ? message.frame : null}
         media={message.media}
         mediaUrl={mediaUrl}
         groupName={groupName}
         time={draft.when === "at" ? draft.time : undefined}
         showSender={!phone}
       />
+      {framed ? null : <p className="text-caption text-mute">{copy.preview.frameOnSave}</p>}
     </Surface>
   );
 

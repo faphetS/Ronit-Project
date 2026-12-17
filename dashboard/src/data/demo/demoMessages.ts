@@ -9,7 +9,9 @@ import {
   isEmptyAudience,
   isMediaType,
   MEDIA_TYPES,
+  MESSAGE_TEXT_LIMIT,
   normalizeAudience,
+  readyText,
   sameAudience,
   singleGroupId,
   type FileProblem,
@@ -27,6 +29,7 @@ import type {
   Lead,
   LeftOut,
   MessageAudience,
+  MessageFrame,
   MessageMedia,
   MessageStats,
   MessageStatus,
@@ -95,8 +98,19 @@ const OPEN: ReadonlySet<MessageStatus> = new Set<MessageStatus>(["draft", "in-re
 const DELETABLE: ReadonlySet<MessageStatus> = new Set<MessageStatus>(["draft", "in-review", "awaiting-approval"]);
 const RATE = { messages: 50, everyMinutes: 10 };
 const DAILY_LIMIT = 250;
-/** The demo signs its advertisements with the brand; the server signs with its MESSAGES_SENDER_NAME. */
-const AD = { firstLine: "פרסומת", footer: "אור הצדיק. להסרה השיבו הסר" };
+/** The ready templates' lines around the text, as the server sends them (readyFrame) with MESSAGES_SENDER_NAME רונית ברש. */
+const FRAMES: Record<"ad" | "plain", MessageFrame> = {
+  ad: {
+    before: "פרסומת\nשלום {שם פרטי}, יש עדכון מרונית ברש (אור הצדיק) על הנסיעות לאומן:",
+    after: "לפרטים ולהרשמה אפשר להשיב להודעה הזאת.",
+    footer: "רונית ברש. להסרה השיבו הסר",
+  },
+  plain: {
+    before: "שלום {שם פרטי}, עדכון מרונית ברש (אור הצדיק) לגבי הנסיעה לאומן:",
+    after: "לשאלות אפשר להשיב להודעה הזאת.",
+    footer: null,
+  },
+};
 const APPROVED: TemplateReview = { status: "APPROVED", reason: null };
 const NO_STATS: MessageStats = { waiting: 0, sent: 0, delivered: 0, read: 0, failed: 0, skipped: 0 };
 const FILE_ERRORS: Record<FileProblem, readonly [number, string]> = {
@@ -121,8 +135,8 @@ interface Stored {
   sendAt: string | null;
   status: MessageStatus;
   template: TemplateReview | null;
-  /** When WhatsApp last approved the text: a test from before it doesn't count. */
-  reviewedAt: string | null;
+  /** When the text, the advertisement switch or the file last changed: a test from before it doesn't count. */
+  contentAt: string;
   media: MessageMedia | null;
   stats: MessageStats | null;
   createdAt: string;
@@ -150,7 +164,7 @@ export function createDemoMessages(people: DemoPeople): DemoMessages {
     isAd: true,
     sendAt: null,
     template: null,
-    reviewedAt: null,
+    contentAt: fields.createdAt,
     media: null,
     stats: null,
     savedAt: fields.createdAt,
@@ -164,34 +178,33 @@ export function createDemoMessages(people: DemoPeople): DemoMessages {
     audience: normalizeAudience(fields.audience),
   });
 
-  const { firstName, groupName } = MESSAGE_TOKENS;
+  // The ready template greets by name and closes the message, so the texts are only the news itself.
+  const { groupName } = MESSAGE_TOKENS;
   const trip = people.groups()[0];
   const talking = people.leads.find((lead) => !lead.archived && lead.status === "talking");
   const stored: Stored[] = [
     sample({
       title: "שיעור הפרשת חלה",
-      message: `שלום ${firstName}, ביום חמישי בערב נפריש חלה יחד. מוזמנות להשיב להודעה ולהירשם.`,
+      message: "ביום חמישי בערב, לפני הטיסה לאומן, נפריש חלה יחד. מוזמנות להצטרף.",
       audience: { ...EMPTY_AUDIENCE, leadIds: talking ? [talking.id] : [] },
       status: "draft",
       createdAt: daysAgo(1),
     }),
     sample({
       title: "פתיחת הרשמה לראש השנה",
-      message: `שלום ${firstName}, ההרשמה לטיסה לאומן לראש השנה נפתחה. לפרטים אפשר להשיב להודעה הזאת.`,
+      message: "ההרשמה לטיסה לאומן לראש השנה נפתחה. מספר המקומות מוגבל.",
       audience: { ...EMPTY_AUDIENCE, leadStatuses: ["new", "no-answer"] },
       status: "awaiting-approval",
       template: APPROVED,
-      reviewedAt: daysAgo(2),
       createdAt: daysAgo(2),
     }),
     sample({
       title: "עדכון שעת טיסה לנוסעים",
-      message: `שלום ${firstName}, שעת ההמראה של ${groupName} עודכנה. הפרטים המלאים נשלחו במייל.`,
+      message: `שעת ההמראה של ${groupName} עודכנה. הפרטים המלאים נשלחו במייל.`,
       isAd: false,
       audience: { ...EMPTY_AUDIENCE, groupIds: trip ? [trip.id] : [] },
       status: "sending",
       template: APPROVED,
-      reviewedAt: daysAgo(3),
       stats: { waiting: 3, sent: 4, delivered: 3, read: 2, failed: 1, skipped: 0 },
       sendAt: daysAgo(0),
       approvedAt: daysAgo(0),
@@ -201,11 +214,10 @@ export function createDemoMessages(people: DemoPeople): DemoMessages {
     }),
     sample({
       title: "מקומות אחרונים לאומן בחנוכה",
-      message: `שלום ${firstName}, נשארו מקומות אחרונים לטיסה לאומן בחנוכה. לפרטים ולהרשמה אפשר להשיב להודעה הזאת.`,
+      message: "נשארו מקומות אחרונים לטיסה לאומן בחנוכה.",
       audience: { ...EMPTY_AUDIENCE, allCustomers: true, leadStatuses: ["talking", "details-sent"] },
       status: "completed",
       template: APPROVED,
-      reviewedAt: daysAgo(9),
       media: { id: nextId("f"), kind: "document", type: "application/pdf", fileName: "תוכנית הטיסה.pdf", sizeBytes: 412_000 },
       stats: { waiting: 0, sent: 31, delivered: 29, read: 22, failed: 2, skipped: 1 },
       sendAt: daysAgo(8),
@@ -287,8 +299,8 @@ export function createDemoMessages(people: DemoPeople): DemoMessages {
     stats: m.stats ? { ...m.stats } : null,
   });
 
-  /** The signed-in person had a test of the text WhatsApp approved last, as approving asks. */
-  const tested = (m: Stored) => m.lastTest !== null && m.lastTest.toUserId === me.id && m.reviewedAt !== null && m.lastTest.at >= m.reviewedAt;
+  /** The signed-in person had a test since the text, switch or file last changed, as approving asks (the server's testedBy). */
+  const tested = (m: Stored) => m.lastTest !== null && m.lastTest.toUserId === me.id && m.lastTest.at >= m.contentAt;
 
   const pickedOf = (m: Stored) => {
     const customerIds = new Set(m.audience.customerIds);
@@ -309,7 +321,7 @@ export function createDemoMessages(people: DemoPeople): DemoMessages {
       ...summary(m),
       message: m.message,
       isAd: m.isAd,
-      ad: { ...AD },
+      frame: { ...FRAMES[m.isAd ? "ad" : "plain"] },
       media: m.media ? { ...m.media } : null,
       picked: pickedOf(m),
       groupNameAllowed: singleGroupId(m.audience) !== null,
@@ -337,11 +349,11 @@ export function createDemoMessages(people: DemoPeople): DemoMessages {
     if (!OPEN.has(m.status)) throw refuse(409, "MESSAGE_SENT");
   };
 
-  /** A new text, advertisement switch or file: WhatsApp reviews it again, and any approval and test are gone. */
+  /** A new text, advertisement switch or file: back to writing without its template or approval, and older tests no longer count. */
   const backToWriting = (m: Stored) => {
     m.status = "draft";
     m.template = null;
-    m.reviewedAt = null;
+    m.contentAt = iso(now());
     m.approvedAt = null;
     m.approvedByUserId = null;
   };
@@ -384,7 +396,7 @@ export function createDemoMessages(people: DemoPeople): DemoMessages {
       const audienceChanged = !sameAudience(audience, m.audience);
       const timeChanged = patch.sendAt !== undefined && !sameMoment(patch.sendAt, m.sendAt);
       if (patch.sendAt && new Date(patch.sendAt).getTime() <= now().getTime()) throw refuse(400, "SEND_TIME_PASSED");
-      // A reviewed text keeps {שם הקבוצה} only while the audience is one trip or group alone.
+      // A text past writing keeps {שם הקבוצה} only while the audience is one trip or group alone.
       if (!contentChanged && audienceChanged && m.status !== "draft" && singleGroupId(audience) === null && text.includes(MESSAGE_TOKENS.groupName)) {
         throw refuse(400, "PLACEHOLDER_NOT_ALLOWED");
       }
@@ -450,13 +462,15 @@ export function createDemoMessages(people: DemoPeople): DemoMessages {
     submit: async (id) => {
       const m = find(id);
       if (m.status !== "draft") throw refuse(409, "WRONG_STAGE");
-      if (!m.message.trim()) throw refuse(400, "EMPTY_MESSAGE");
+      // Counted as the ready template takes it: one paragraph, its fields not filled in yet.
+      const text = readyText(m.message);
+      if (!text) throw refuse(400, "EMPTY_MESSAGE");
+      if (text.length > MESSAGE_TEXT_LIMIT) throw refuse(400, "TOO_LONG");
       if (isEmptyAudience(m.audience)) throw refuse(400, "EMPTY_AUDIENCE");
       if (m.message.includes(MESSAGE_TOKENS.groupName) && singleGroupId(m.audience) === null) throw refuse(400, "PLACEHOLDER_NOT_ALLOWED");
-      // The demo's WhatsApp approves at once.
+      // The demo's ready templates are approved, so Continue goes straight on to the approval. Nothing goes to WhatsApp.
       m.status = "awaiting-approval";
       m.template = { ...APPROVED };
-      m.reviewedAt = iso(now());
       return full(m);
     },
     sendTest: async (id) => {

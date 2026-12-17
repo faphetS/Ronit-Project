@@ -1,9 +1,10 @@
 /**
  * The sandbox's sending, in place of the server's greetings crons (src/domains/greetings/greetings.cron.ts):
- * the same tick every 5 seconds instead of every minute, and WhatsApp's verdicts checked every 10 seconds
- * instead of every 5 minutes (the stand-in's webhook usually says first). Built from the server's own
- * pieces, so a message goes out here the way it goes out there, through the channel the settings give,
- * which run.ts checked is the stand-in Zernio.
+ * the same tick every 5 seconds instead of every minute, and the WhatsApp templates job every 10 seconds
+ * instead of every 5 minutes. That job makes the 8 ready templates at the stand-in Zernio (on the first start
+ * and after "Reset everything"), re-checks them, and asks after templates in review; the stand-in's webhook
+ * usually says first. Built from the server's own pieces, so a message goes out here the way it goes out
+ * there, through the channel the settings give, which run.ts checked is the stand-in Zernio.
  */
 import { env } from "../src/config/env.js";
 import { logger } from "../src/config/logger.js";
@@ -13,9 +14,10 @@ import { runGreetingsTick } from "../src/domains/greetings/greetings.cron.js";
 import { mediaLink } from "../src/domains/greetings/message-media.js";
 import type { SenderDeps } from "../src/domains/greetings/outbox.sender.js";
 import { isQuietTime } from "../src/domains/greetings/quiet-times.js";
-import { refreshWaitingTemplates } from "../src/domains/greetings/whatsapp-templates.js";
+import { runTemplateChecks, type ReadyTemplateDeps } from "../src/domains/greetings/ready-templates.js";
 import { zernioFromEnv } from "../src/domains/greetings/zernio.client.js";
 import { isAllowed } from "../src/domains/whatsapp/uman-welcome.service.js";
+import { SAMPLE_FILES_DIR } from "./config.js";
 
 export const TICK_MS = 5_000;
 export const TEMPLATE_CHECK_MS = 10_000;
@@ -28,6 +30,21 @@ export interface SandboxSending {
   toggles: { keepQuietTimes: boolean };
   /** Whether it's a quiet time in Israel now. */
   quietNow(): boolean;
+  /**
+   * Runs work between two runs of the WhatsApp templates job, never during one. "Reset everything" goes
+   * through it, so no run makes or adopts templates against a CRM and a stand-in that are half reset.
+   */
+  betweenTemplateChecks<T>(work: () => Promise<T>): Promise<T>;
+}
+
+/** Runs one piece of work at a time, in the order asked. A failure goes to its own caller and doesn't stop the next. */
+export function oneAtATime(): <T>(work: () => Promise<T>) => Promise<T> {
+  let last: Promise<unknown> = Promise.resolve();
+  return <T>(work: () => Promise<T>): Promise<T> => {
+    const run = last.then(work);
+    last = run.catch(() => undefined);
+    return run;
+  };
 }
 
 /** Runs a job, waits, and runs it again: never two at once. A failure is logged, and the next run goes ahead. */
@@ -61,7 +78,20 @@ export function startSandboxSending(db: Db): SandboxSending {
     dailyLimit: env.GREETINGS_DAILY_LIMIT,
     mediaLink: (token) => mediaLink(env.MEDIA_PUBLIC_URL, token),
   };
+  // The server's templates job, with the sandbox's files: the samples from the repo, stored in the sandbox's
+  // media folder and served at its own address, where the stand-in fetches them.
+  const ready: ReadyTemplateDeps = {
+    db,
+    zernio,
+    language: env.ZERNIO_TEMPLATE_LANGUAGE,
+    senderName: env.MESSAGES_SENDER_NAME,
+    mediaDir: env.MESSAGE_MEDIA_DIR,
+    mediaPublicUrl: env.MEDIA_PUBLIC_URL,
+    samplesDir: SAMPLE_FILES_DIR,
+    now: () => new Date(),
+  };
+  const templateChecks = oneAtATime();
   repeat("greetings tick", TICK_MS, () => runGreetingsTick(deps));
-  repeat("WhatsApp templates", TEMPLATE_CHECK_MS, () => refreshWaitingTemplates({ db, zernio, now: () => new Date() }));
-  return { toggles, quietNow: () => isQuietTime(new Date()) };
+  repeat("WhatsApp templates", TEMPLATE_CHECK_MS, () => templateChecks(() => runTemplateChecks(ready)));
+  return { toggles, quietNow: () => isQuietTime(new Date()), betweenTemplateChecks: templateChecks };
 }

@@ -1,10 +1,10 @@
 import { AppError, NotFoundError } from "../../lib/errors.js";
 import { isEmptyAudience, singleGroupId } from "../greetings/audience.js";
-import { adFooter, customTemplateText } from "../greetings/custom-text.js";
-import type { MessageToken } from "../greetings/greetings.tokens.js";
+import { fillMessage, type MessageToken } from "../greetings/greetings.tokens.js";
 import { mediaLink } from "../greetings/message-media.js";
 import { optedOutNumbers } from "../greetings/opt-outs.js";
-import { discardTemplate, submitTemplate, TEMPLATE_EXAMPLES, templateParams, templateProblem } from "../greetings/whatsapp-templates.js";
+import { READY_SAMPLE_NAME, READY_TEXT_LIMIT, READY_USABLE_STATUSES, readyParams, readyTemplateFor, readyText } from "../greetings/ready-templates.js";
+import { moveOnDecidedCampaigns, TEMPLATE_EXAMPLES, toTemplate } from "../greetings/whatsapp-templates.js";
 import { localPhone } from "./dashboard.format.js";
 import { problemError, testNumber, TEST_COOLDOWN_MS, TESTS_PER_DAY, whatsappFailed, whatsappOff } from "./greetings.service.js";
 import {
@@ -23,9 +23,10 @@ import {
 } from "./messages.service.js";
 
 /**
- * A custom message's steps after writing: WhatsApp's review of its text and file, a test to the
- * approver's own WhatsApp, the approval, and stopping or sending again once it goes out.
- * Spec: docs/superpowers/specs/2026-12-10-custom-messages-design.md, part 1.
+ * A custom message's steps after writing: going on to approval on one of the ready WhatsApp templates, a test to
+ * the approver's own WhatsApp, the approval, and stopping or sending again once it goes out.
+ * Specs: docs/superpowers/specs/2026-12-10-custom-messages-design.md, part 1, and
+ * docs/superpowers/specs/2026-12-17-ready-templates-design.md, "The message's steps".
  */
 
 /** The placeholders a message may hold: the group's name only when it goes to one trip or group. */
@@ -44,46 +45,39 @@ function nobody(): AppError {
   return new AppError(400, "Nobody would get this message", "EMPTY_AUDIENCE");
 }
 
-/** Sends the text, its file and the advertisement lines to WhatsApp for review. Meta usually answers within minutes, at most a day. */
+/**
+ * Continue to approval: the message goes on, at once, with the ready template for its wording and file. Nothing goes
+ * to Meta: the 8 ready templates were reviewed once. Until Meta has approved that template, the message waits in
+ * review and moves on by itself when it does (applyTemplateStatus).
+ */
 export async function submitMessage(deps: MessagesDeps, viewer: MessagesViewer, id: string): Promise<MessageDto> {
-  const zernio = deps.zernio;
-  if (!zernio) throw whatsappOff();
+  if (!deps.zernio) throw whatsappOff();
   const row = await messageRow(deps.db, id);
   if (row.status !== "draft") throw new AppError(409, "This message isn't being written", "WRONG_STAGE");
-  if (!row.message.trim()) throw new AppError(400, "A message needs some text", "EMPTY_MESSAGE");
+  // Counted as WhatsApp gets the text: one paragraph, with its placeholders not filled yet.
+  const text = readyText(row.message);
+  if (!text) throw new AppError(400, "A message needs some text", "EMPTY_MESSAGE");
+  if (text.length > READY_TEXT_LIMIT) throw problemError("too-long");
   if (isEmptyAudience(audienceOf(row))) throw nobody();
-  const sourceText = customTemplateText(row.message, row.is_ad);
-  const problem = templateProblem(sourceText, tokensFor(row));
-  if (problem) throw problemError(problem);
-  const header = row.media_id ? { kind: row.media_kind!, mediaId: row.media_id, sampleLink: fileLink(deps, row.media_token!) } : undefined;
+  // A placeholder may open or close the text: the text sits inside the template's wording.
+  const allowed = tokensFor(row);
+  if (toTemplate(row.message).tokens.some((token) => !allowed.includes(token))) throw problemError("placeholder-not-allowed");
 
-  const templates = { db: deps.db, zernio, now: deps.now };
-  let template;
-  try {
-    template = await submitTemplate(
-      { ...templates, language: deps.language },
-      {
-        purpose: "custom",
-        sourceText,
-        nameBase: "message",
-        createdBy: viewer.userId,
-        header,
-        footer: row.is_ad ? adFooter(deps.senderName) : undefined,
-      },
-    );
-  } catch (err) {
-    throw whatsappFailed(err);
-  }
-  // Only if the message is still the one that went for review: a change meanwhile makes this
-  // template no use, and it must never end up beside another text or file. The stage comes from the
-  // template as it stands now, not as Zernio first answered: WhatsApp's verdict can arrive on the
-  // webhook before this line, and nothing would move the message on after it.
+  const template = await readyTemplateFor(deps.db, row.is_ad, row.media_kind);
+  if (!template) throw new AppError(503, "WhatsApp isn't ready for messages yet; try again in a few minutes", "READY_TEMPLATES_MISSING");
+  if (!READY_USABLE_STATUSES.includes(template.status as (typeof READY_USABLE_STATUSES)[number])) throw new AppError(409, "WhatsApp's message template can't be used right now", "READY_TEMPLATE_UNUSABLE");
+
+  // Only if the message is still the one that was checked, and only on the ready template for its wording and file.
+  // The stage comes from the template as it stands now, not as it was read: Meta's verdict can land on the webhook
+  // in between, and nothing would move the message on after it.
   const { rows: claimed } = await deps.db.query(
     `UPDATE campaigns c
      SET template_name = t.name, updated_at = $3,
-       status = CASE t.status WHEN 'APPROVED' THEN 'awaiting-approval' WHEN 'REJECTED' THEN 'draft' ELSE 'in-review' END
+       status = CASE t.status WHEN 'APPROVED' THEN 'awaiting-approval' ELSE 'in-review' END
      FROM whatsapp_templates t
-     WHERE t.name = $2 AND c.id = $1 AND c.kind = 'custom' AND c.status = 'draft' AND c.message = $4 AND c.is_ad = $5
+     WHERE t.name = $2 AND t.purpose = 'ready' AND t.ready_ad = c.is_ad AND t.status = ANY($12::text[])
+       AND t.header_kind IS NOT DISTINCT FROM (SELECT x.kind FROM message_media x WHERE x.id = c.media_id)
+       AND c.id = $1 AND c.kind = 'custom' AND c.status = 'draft' AND c.message = $4 AND c.is_ad = $5
        AND c.media_id IS NOT DISTINCT FROM $6::uuid
        AND c.audience_all_customers IS NOT DISTINCT FROM $7::boolean
        AND c.audience_group_ids IS NOT DISTINCT FROM $8::uuid[]
@@ -103,20 +97,19 @@ export async function submitMessage(deps: MessagesDeps, viewer: MessagesViewer, 
       row.audience_lead_statuses,
       row.audience_customer_ids,
       row.audience_lead_ids,
+      READY_USABLE_STATUSES,
     ],
   );
-  if (claimed.length === 0) {
-    await discardTemplate(templates, template.name);
-    throw new AppError(409, "The message changed while it went for review; send it again", "CHANGED_MEANWHILE");
-  }
-  await discardTemplate(templates, row.template_name);
+  if (claimed.length === 0) throw new AppError(409, "The message changed meanwhile; look at it again", "CHANGED_MEANWHILE");
+  // Meta's verdict can land between the claim's read of the template and its write: nothing else would move it on.
+  await moveOnDecidedCampaigns(deps.db, deps.now(), { campaignId: id });
   return getMessage(deps, viewer, id);
 }
 
 /**
- * Sends the message, as WhatsApp approved it, to the signed-in person's own WhatsApp: the approved
- * text and file with a sample name and the group's name, never a customer's details. Only while it
- * waits to go out. Approving needs one. Each test is counted and logged, with the number, before it goes.
+ * Sends the message, on its ready template, to the signed-in person's own WhatsApp: the sample name, the text with
+ * the sample name and the group's name filled in, and the message's own file, never a customer's details. Only while
+ * it waits to go out. Approving needs one. Each test is counted and logged, with the number, before it goes.
  */
 export async function sendMessageTest(deps: MessagesDeps, viewer: MessagesViewer, id: string): Promise<MessageDto> {
   const zernio = deps.zernio;
@@ -129,19 +122,19 @@ export async function sendMessageTest(deps: MessagesDeps, viewer: MessagesViewer
   if (row.template_status !== "APPROVED" || !templateName) throw new AppError(409, "WhatsApp hasn't approved this message yet", "NOT_REVIEWED");
   const phone = await testNumber(deps, viewer.userId);
 
-  const { rows } = await deps.db.query<{ language: string; tokens: MessageToken[]; header_token: string | null; group_name: string | null }>(
-    `SELECT t.language, t.tokens, x.token AS header_token, (SELECT g.name FROM groups g WHERE g.id = $2::uuid) AS group_name
-     FROM whatsapp_templates t LEFT JOIN message_media x ON x.id = t.header_media_id
-     WHERE t.name = $1`,
+  const { rows } = await deps.db.query<{ language: string; group_name: string | null }>(
+    `SELECT t.language, (SELECT g.name FROM groups g WHERE g.id = $2::uuid) AS group_name
+     FROM whatsapp_templates t WHERE t.name = $1`,
     [templateName, singleGroupId(audienceOf(row))],
   );
   const template = rows[0];
-  const params = templateParams(template.tokens, {
-    firstName: TEMPLATE_EXAMPLES.firstName,
-    groupName: template.group_name ?? TEMPLATE_EXAMPLES.groupName,
-  });
+  const params = readyParams(
+    READY_SAMPLE_NAME,
+    fillMessage(row.message, { firstName: READY_SAMPLE_NAME, groupName: template.group_name ?? TEMPLATE_EXAMPLES.groupName }),
+  );
   if (!params) throw new AppError(400, "A value for the test is missing", "MISSING_VALUE");
-  const headerLink = template.header_token ? fileLink(deps, template.header_token) : undefined;
+  // The message's own file, never the sample Meta's reviewers saw.
+  const headerLink = row.media_token ? fileLink(deps, row.media_token) : undefined;
 
   const now = deps.now();
   const { rows: today } = await deps.db.query<{ n: number }>(
@@ -149,12 +142,28 @@ export async function sendMessageTest(deps: MessagesDeps, viewer: MessagesViewer
     [viewer.userId, new Date(now.getTime() - 86_400_000)],
   );
   if (today[0].n >= TESTS_PER_DAY) throw new AppError(429, "That's today's tests", "TEST_LIMIT");
-  // Claimed before it's sent, so two at once can't both go out.
+  // Claimed before it's sent, so two at once can't both go out. Only while the message is still what the test was built
+  // from (its stage, template, text, switch and file): a change landing since can't take this test's place.
   const { rows: claimed } = await deps.db.query(
-    "UPDATE campaigns SET last_test_at = $2, last_test_by = $3 WHERE id = $1 AND (last_test_at IS NULL OR last_test_at <= $4) RETURNING id",
-    [id, now, viewer.userId, new Date(now.getTime() - TEST_COOLDOWN_MS)],
+    `UPDATE campaigns SET last_test_at = $2, last_test_by = $3
+     WHERE id = $1 AND (last_test_at IS NULL OR last_test_at <= $4)
+       AND status IN ('awaiting-approval', 'scheduled') AND template_name = $5 AND message = $6 AND is_ad = $7
+       AND media_id IS NOT DISTINCT FROM $8::uuid
+     RETURNING id`,
+    [id, now, viewer.userId, new Date(now.getTime() - TEST_COOLDOWN_MS), templateName, row.message, row.is_ad, row.media_id],
   );
-  if (claimed.length === 0) throw new AppError(429, "A test just went out; wait a moment", "TEST_TOO_SOON");
+  if (claimed.length === 0) {
+    const current = await messageRow(deps.db, id).catch(() => null);
+    const changed =
+      !current ||
+      (current.status !== "awaiting-approval" && current.status !== "scheduled") ||
+      current.template_name !== templateName ||
+      current.message !== row.message ||
+      current.is_ad !== row.is_ad ||
+      current.media_id !== row.media_id;
+    if (changed) throw new AppError(409, "The message changed meanwhile; look at it again", "CHANGED_MEANWHILE");
+    throw new AppError(429, "A test just went out; wait a moment", "TEST_TOO_SOON");
+  }
   // In the log before it goes: a send that times out after reaching WhatsApp still counts and shows.
   await recordMessageAudit(deps.db, now, "message-test", viewer.userId, id, { title: row.title, to: localPhone(phone) });
   try {
@@ -168,8 +177,9 @@ export async function sendMessageTest(deps: MessagesDeps, viewer: MessagesViewer
 }
 
 /**
- * The approval: it goes out at its time, or now. Only the text and file WhatsApp approved, only
- * after the approver's own test of them, and only while someone would get it.
+ * The approval: it goes out at its time, or now. Only on the approved ready template for its wording and file, only
+ * after the approver's own test sent since the text, the switch or the file last changed, and only while someone
+ * would get it.
  */
 export async function approveMessage(deps: MessagesDeps, viewer: MessagesViewer, id: string): Promise<MessageDto> {
   const now = deps.now();
@@ -184,19 +194,19 @@ export async function approveMessage(deps: MessagesDeps, viewer: MessagesViewer,
   if (row.send_at && row.send_at <= now) throw new AppError(409, "Its time has passed; pick a new one", "SEND_TIME_PASSED");
   const { recipients } = await countAudience(deps.db, audienceOf(row), row.message);
   if (recipients === 0) throw nobody();
-  // Checked again in the statement that schedules it: a change landing in between can't leave an
-  // unreviewed or untested message scheduled.
+  // Checked again in the statement that schedules it: a change landing in between can't leave a message scheduled
+  // on a template that isn't its own, or without a test of what it says now.
   const { rows } = await deps.db.query(
     `UPDATE campaigns c SET status = 'scheduled', send_at = COALESCE(c.send_at, $2), approved_at = $2, approved_by = $3, updated_at = $2
      FROM whatsapp_templates t
      WHERE c.id = $1 AND c.kind = 'custom' AND c.status = 'awaiting-approval'
-       AND t.name = c.template_name AND t.status = 'APPROVED'
-       AND c.message = $4 AND c.is_ad = $5 AND t.source_text = $6
-       AND t.header_media_id IS NOT DISTINCT FROM c.media_id
-       AND c.last_test_by = $3 AND c.last_test_at >= t.created_at
+       AND t.name = c.template_name AND t.status = 'APPROVED' AND t.purpose = 'ready' AND t.ready_ad = c.is_ad
+       AND t.header_kind IS NOT DISTINCT FROM (SELECT x.kind FROM message_media x WHERE x.id = c.media_id)
+       AND c.message = $4 AND c.is_ad = $5
+       AND c.last_test_by = $3 AND c.last_test_at >= c.content_at
        AND (c.send_at IS NULL OR c.send_at > $2)
      RETURNING c.id`,
-    [id, now, viewer.userId, row.message, row.is_ad, customTemplateText(row.message, row.is_ad)],
+    [id, now, viewer.userId, row.message, row.is_ad],
   );
   if (rows.length === 0) throw new AppError(409, "The message changed meanwhile; look at it again", "CHANGED_MEANWHILE");
   await recordMessageAudit(deps.db, now, "message-approve", viewer.userId, id, { title: row.title, recipients });

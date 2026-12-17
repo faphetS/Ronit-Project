@@ -292,7 +292,7 @@ export interface MessagesService {
   remove(id: string): Promise<void>;
   /** Who would get a message with this audience and text now, and why the others won't. */
   count(audience: MessageAudience, message: string): Promise<AudienceCount>;
-  /** Sends the text to WhatsApp for review. */
+  /** Continue to approval: the message takes the ready template that matches it; nothing goes to WhatsApp. */
   submit(id: string): Promise<CustomMessage>;
   /** Sends the message to the signed-in person's WhatsApp. */
   sendTest(id: string): Promise<CustomMessage>;
