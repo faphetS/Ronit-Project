@@ -4,7 +4,8 @@
  * - a template: its sample file is fetched from its link, as Zernio does for WhatsApp's review, and
  *   the verdict comes a few seconds later, both when the server asks and on the server's webhook;
  * - a send: kept for the Zernio page, its file fetched from its link as WhatsApp does for each send,
- *   then "delivered" and "read" posted to the server's webhook, signed as Zernio signs;
+ *   then "delivered" and "read" posted to the server's webhook, signed as Zernio signs. A value WhatsApp
+ *   refuses (empty, or with a line break, a tab or more than 4 spaces in a row) is refused here too;
  * - an alarm: any other call, a wrong key or account, a request in another shape, or a file link off
  *   this computer is refused and recorded, and the Zernio page shows it in red.
  * It reaches nothing outside this computer: every file link must be the server's own /api/media, and
@@ -123,6 +124,18 @@ export function placeholderCount(text: string): number {
 /** The text as the person reads it, with each {{n}} filled in. */
 export function filledText(text: string, params: readonly string[]): string {
   return text.replace(/\{\{(\d+)\}\}/g, (_, n: string) => params[Number(n) - 1] ?? "");
+}
+
+/**
+ * Why WhatsApp would refuse a send's value, or null. A value can't be empty, and can't carry a line break,
+ * a tab or more than 4 spaces in a row (WhatsApp's 132018). The server flattens every value (templateValue).
+ */
+export function valueProblem(value: string): string | null {
+  if (!value.trim()) return "is empty";
+  if (/[\r\n]/.test(value)) return "has a line break";
+  if (value.includes("\t")) return "has a tab";
+  if (/ {5,}/.test(value)) return "has more than 4 spaces in a row";
+  return null;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -486,6 +499,13 @@ export function createStandInZernio(config: ZernioStandInConfig): ZernioStandIn 
     if (draft.params.length !== needed) {
       refuse(400, `Values: the template has ${needed}, the send ${draft.params.length}`, "INVALID_TEMPLATE_PARAMS");
       return;
+    }
+    for (const [index, value] of draft.params.entries()) {
+      const why = valueProblem(value);
+      if (why) {
+        refuse(400, `Value ${index + 1} ${why}, which WhatsApp refuses`, "INVALID_TEMPLATE_PARAMS");
+        return;
+      }
     }
     if (Boolean(template.header) !== Boolean(draft.headerLink)) {
       refuse(400, template.header ? "This template's file is missing (headerMedia)" : "This template has no file", "INVALID_TEMPLATE_PARAMS");
