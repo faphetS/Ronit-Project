@@ -209,7 +209,6 @@ describe("writing a custom message", () => {
       stage: "write",
       message: "",
       isAd: true,
-      ad: { firstLine: "פרסומת", footer: "רונית ברש. להסרה השיבו הסר" },
       media: null,
       audience: { ...NOBODY, groups: [] },
       picked: { customers: [], leads: [] },
@@ -308,6 +307,77 @@ describe("writing a custom message", () => {
     expect((await post(shira, `/messages/${id}`, { audience: { ...same, leadIds: [] } }).expect(403)).body.code).toBe("NO_ACCESS");
     // Someone who doesn't exist is not found.
     expect((await post(ronit, `/messages/${id}`, { audience: { ...same, customerIds: [sara, avi] } }).expect(404)).body.code).toBe("NOT_FOUND");
+  });
+
+  it("frames the text in the chosen wording: an advertisement, or a plain update", async () => {
+    const draft = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
+    expect(draft).not.toHaveProperty("ad");
+    expect(draft.frame).toEqual({
+      before: "פרסומת\nשלום {שם פרטי}, יש עדכון מרונית ברש (אור הצדיק) על הנסיעות לאומן:",
+      after: "לפרטים ולהרשמה אפשר להשיב להודעה הזאת.",
+      footer: "רונית ברש. להסרה השיבו הסר",
+    });
+    const plain = (await post(shira, `/messages/${draft.id}`, { isAd: false }).expect(200)).body.data;
+    expect(plain.frame).toEqual({
+      before: "שלום {שם פרטי}, עדכון מרונית ברש (אור הצדיק) לגבי הנסיעה לאומן:",
+      after: "לשאלות אפשר להשיב להודעה הזאת.",
+      footer: null,
+    });
+  });
+
+  it("takes up to 800 characters of text, in the editor and in its live count", async () => {
+    const { id } = (await post(shira, "/messages", { title: "הודעה ארוכה" }).expect(201)).body.data;
+    expect((await post(shira, `/messages/${id}`, { message: "א".repeat(800) }).expect(200)).body.data.message).toHaveLength(800);
+    expect((await post(shira, `/messages/${id}`, { message: "א".repeat(801) }).expect(400)).body.code).toBe("VALIDATION_ERROR");
+    const count = await post(shira, "/messages/audience-count", { audience: { ...NOBODY, allCustomers: true }, message: "א".repeat(801) }).expect(400);
+    expect(count.body.code).toBe("VALIDATION_ERROR");
+  });
+
+  it("records when the text, the advertisement switch or the file last changed", async () => {
+    const contentAt = async (id: string) =>
+      (await db.query<{ content_at: Date }>("SELECT content_at FROM campaigns WHERE id = $1", [id])).rows[0]!.content_at.toISOString();
+    const later = () => {
+      clock = new Date(clock.getTime() + 60_000);
+    };
+    const created = clock.toISOString();
+    const { id } = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
+    expect(await contentAt(id)).toBe(created);
+
+    // The title, the people and the time aren't what WhatsApp gets.
+    later();
+    await post(shira, `/messages/${id}`, { title: "עדכון 2", audience: { ...NOBODY, customerIds: [sara] }, sendAt: "2026-12-09T08:00:00.000Z" }).expect(200);
+    expect(await contentAt(id)).toBe(created);
+
+    // The text, the switch, a new file and taking the file off are.
+    for (const change of [{ message: "הטיסה זזה ל-10:00" }, { isAd: false }]) {
+      later();
+      await post(shira, `/messages/${id}`, change).expect(200);
+      expect(await contentAt(id)).toBe(clock.toISOString());
+    }
+    later();
+    await upload(shira, id, PNG, "image/png").expect(200);
+    expect(await contentAt(id)).toBe(clock.toISOString());
+    later();
+    await post(shira, `/messages/${id}`, { removeMedia: true }).expect(200);
+    expect(await contentAt(id)).toBe(clock.toISOString());
+  });
+
+  it("counts a test toward approval only when it went after the text, the switch or the file last changed", async () => {
+    const { id } = (await post(ronit, "/messages", { title: "עדכון" }).expect(201)).body.data;
+    await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון" }).expect(200);
+    const testedByYou = async (who: Person) => (await get(who, `/messages/${id}`).expect(200)).body.data.testedByYou;
+    // A test that reached Ronit a minute later ("sending a custom message" sends them for real).
+    clock = new Date(clock.getTime() + 60_000);
+    await db.query("UPDATE campaigns SET last_test_at = $2, last_test_by = $3 WHERE id = $1", [id, clock, ronit.id]);
+    expect(await testedByYou(ronit)).toBe(true);
+    expect(await testedByYou(shira)).toBe(false);
+
+    // New people or a new time keep it; a new text doesn't.
+    clock = new Date(clock.getTime() + 60_000);
+    await post(ronit, `/messages/${id}`, { audience: { ...NOBODY, customerIds: [sara] }, sendAt: "2026-12-09T08:00:00.000Z" }).expect(200);
+    expect(await testedByYou(ronit)).toBe(true);
+    await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון חדש" }).expect(200);
+    expect(await testedByYou(ronit)).toBe(false);
   });
 });
 

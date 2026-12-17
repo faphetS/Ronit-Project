@@ -1,10 +1,10 @@
 import type { Db, Queryable } from "../../config/pg.js";
 import { AppError, NotFoundError } from "../../lib/errors.js";
 import { EMPTY_AUDIENCE, resolveAudience, singleGroupId, type Audience, type AudienceLeadStatus, type LeftOut } from "../greetings/audience.js";
-import { AD_LINE, adFooter } from "../greetings/custom-text.js";
 import { MESSAGE_TOKENS } from "../greetings/greetings.tokens.js";
 import { MediaError, removeMediaIfUnused, storeMedia, type FileProblem, type MediaKind, type MediaRow, type MediaType } from "../greetings/message-media.js";
 import { isQuietTime, quietEndsAt } from "../greetings/quiet-times.js";
+import { readyFrame, type ReadyFrame } from "../greetings/ready-templates.js";
 import { discardTemplate } from "../greetings/whatsapp-templates.js";
 import type { TemplateStatus, ZernioClient } from "../greetings/zernio.client.js";
 import { noAccess } from "./dashboard.access.js";
@@ -14,8 +14,9 @@ import type { TemplateReviewDto } from "./greetings.service.js";
 /**
  * Custom messages on the dashboard: the office's own WhatsApp text, with an optional picture, video
  * or PDF, to people it picks. A custom message is a campaigns row with kind 'custom'. This file reads
- * and changes them; messages.steps.ts sends them for review, tests, approves, stops and sends again.
- * Spec: docs/superpowers/specs/2026-12-10-custom-messages-design.md
+ * and changes them; messages.steps.ts moves them on to approval on a ready template, tests, approves,
+ * stops and sends again.
+ * Specs: docs/superpowers/specs/2026-12-10-custom-messages-design.md, docs/superpowers/specs/2026-12-17-ready-templates-design.md
  */
 
 export type MessageStatus = "draft" | "in-review" | "awaiting-approval" | "scheduled" | "sending" | "completed" | "stopped";
@@ -88,8 +89,8 @@ export interface MessageSummaryDto {
 export interface MessageDto extends MessageSummaryDto {
   message: string;
   isAd: boolean;
-  /** The advertisement's two lines, shown in the editor and never edited there. */
-  ad: { firstLine: string; footer: string };
+  /** The ready template's wording around the text, for the editor's preview: the lines before and after it, and the footer. */
+  frame: ReadyFrame;
   media: MessageMediaDto | null;
   /** The people picked by hand, for roles that see them; null where the role doesn't. */
   picked: { customers: NamedDto[] | null; leads: NamedDto[] | null };
@@ -130,7 +131,7 @@ export interface MessagesDeps {
   mediaDir: string;
   /** Where WhatsApp fetches files from (MEDIA_PUBLIC_URL); without it, files can't be attached. */
   mediaPublicUrl: string | undefined;
-  /** The advertisement footer's sender (MESSAGES_SENDER_NAME). */
+  /** The sender the ready templates' wording and the advertisement footer name (MESSAGES_SENDER_NAME). */
   senderName: string;
 }
 
@@ -170,11 +171,12 @@ export interface MessageRow extends AudienceColumns {
   template_name: string | null;
   template_status: TemplateStatus | null;
   template_reason: string | null;
-  template_created_at: Date | null;
   approved_at: Date | null;
   approved_by: string | null;
   saved_by: string | null;
   updated_at: Date;
+  /** When the text, the advertisement switch or the file last changed: only a test sent since counts. */
+  content_at: Date;
   last_test_at: Date | null;
   last_test_by: string | null;
   stopped_at: Date | null;
@@ -191,8 +193,8 @@ const MESSAGE_SELECT = `
   SELECT c.id, c.title, c.message, c.is_ad, c.status, c.send_at, ${AUDIENCE_COLUMNS},
     c.rate_messages, c.rate_every_minutes, c.media_id,
     x.token AS media_token, x.kind AS media_kind, x.mime_type AS media_type, x.file_name AS media_file_name, x.size_bytes AS media_size_bytes,
-    c.template_name, t.status AS template_status, t.reason AS template_reason, t.created_at AS template_created_at,
-    c.approved_at, c.approved_by, c.saved_by, c.updated_at, c.last_test_at, c.last_test_by, c.stopped_at, c.stopped_by,
+    c.template_name, t.status AS template_status, t.reason AS template_reason,
+    c.approved_at, c.approved_by, c.saved_by, c.updated_at, c.content_at, c.last_test_at, c.last_test_by, c.stopped_at, c.stopped_by,
     (SELECT count(*)::int FROM messages m WHERE m.campaign_id = c.id AND m.status IN ('queued', 'sending')) AS waiting,
     (SELECT count(*)::int FROM messages m WHERE m.campaign_id = c.id AND m.status IN ('sent', 'delivered', 'read')) AS sent,
     (SELECT count(*)::int FROM messages m WHERE m.campaign_id = c.id AND m.status IN ('delivered', 'read')) AS delivered,
@@ -296,7 +298,7 @@ async function pickedLeads(db: Queryable, ids: string[]): Promise<NamedDto[]> {
 
 /** Someone may approve only once a test of this very text, file and advertisement switch went to them. */
 export function testedBy(row: MessageRow, userId: string): boolean {
-  return row.last_test_by === userId && row.last_test_at !== null && row.template_created_at !== null && row.last_test_at >= row.template_created_at;
+  return row.last_test_by === userId && row.last_test_at !== null && row.last_test_at >= row.content_at;
 }
 
 export async function getMessage(deps: MessagesDeps, viewer: MessagesViewer, id: string): Promise<MessageDto> {
@@ -310,7 +312,7 @@ export async function getMessage(deps: MessagesDeps, viewer: MessagesViewer, id:
     ...toSummary(row, names),
     message: row.message,
     isAd: row.is_ad,
-    ad: { firstLine: AD_LINE, footer: adFooter(deps.senderName) },
+    frame: readyFrame(row.is_ad, deps.senderName),
     media: row.media_id
       ? { id: row.media_id, kind: row.media_kind!, type: row.media_type!, fileName: row.media_file_name!, sizeBytes: row.media_size_bytes! }
       : null,
@@ -433,7 +435,10 @@ interface Leftovers {
   mediaId: string | null;
 }
 
-/** After a change: the old text's template (at WhatsApp too), and a file nothing uses any more. */
+/**
+ * After a change: the template it had, if nothing uses it any more (discardTemplate never deletes a ready one), and a
+ * file nothing uses any more.
+ */
 async function dropLeftovers(deps: MessagesDeps, leftovers: Leftovers): Promise<void> {
   if (deps.zernio) await discardTemplate({ db: deps.db, zernio: deps.zernio, now: deps.now }, leftovers.templateName);
   await removeMediaIfUnused(deps.db, deps.mediaDir, leftovers.mediaId);
@@ -452,8 +457,8 @@ export async function createMessage(deps: MessagesDeps, viewer: MessagesViewer, 
   await checkAudienceChange(deps.db, viewer, EMPTY_AUDIENCE, audience);
   const now = deps.now();
   const { rows } = await deps.db.query<{ id: string }>(
-    `INSERT INTO campaigns (kind, title, message, audience_kind, audience_customer_ids, audience_lead_ids, saved_by, created_at, updated_at)
-     VALUES ('custom', $1, '', 'mixed', $2::uuid[], $3::uuid[], $4, $5, $5) RETURNING id`,
+    `INSERT INTO campaigns (kind, title, message, audience_kind, audience_customer_ids, audience_lead_ids, saved_by, created_at, updated_at, content_at)
+     VALUES ('custom', $1, '', 'mixed', $2::uuid[], $3::uuid[], $4, $5, $5, $5) RETURNING id`,
     [input.title, audience.customerIds, audience.leadIds, viewer.userId, now],
   );
   return getMessage(deps, viewer, rows[0].id);
@@ -471,8 +476,9 @@ export interface MessagePatch {
 }
 
 /**
- * Saves the editor. What WhatsApp reviews (the text, the advertisement switch, the file) going new
- * sends it back to writing. New people or a new time after approval send it back to approval.
+ * Saves the editor. What WhatsApp gets (the text, the advertisement switch, the file) going new sends it back to
+ * writing and records when (content_at): a test from before no longer counts. New people or a new time after
+ * approval send it back to approval.
  */
 export async function updateMessage(deps: MessagesDeps, viewer: MessagesViewer, id: string, patch: MessagePatch): Promise<MessageDto> {
   const now = deps.now();
@@ -524,6 +530,7 @@ export async function updateMessage(deps: MessagesDeps, viewer: MessagesViewer, 
          template_name = CASE WHEN $13 THEN NULL ELSE template_name END,
          approved_at = CASE WHEN $12 IN ('draft', 'in-review', 'awaiting-approval') THEN NULL ELSE approved_at END,
          approved_by = CASE WHEN $12 IN ('draft', 'in-review', 'awaiting-approval') THEN NULL ELSE approved_by END,
+         content_at = CASE WHEN $13 THEN $15 ELSE content_at END,
          saved_by = $14, updated_at = $15
        WHERE id = $1`,
       [
@@ -557,7 +564,7 @@ export async function updateMessage(deps: MessagesDeps, viewer: MessagesViewer, 
   return getMessage(deps, viewer, id);
 }
 
-/** Attaches a file, in place of any file it had. The message goes back to writing: WhatsApp reviews the file too. */
+/** Attaches a file, in place of any file it had. The message goes back to writing: WhatsApp gets the file too, so it needs a new test. */
 export async function attachMedia(
   deps: MessagesDeps,
   viewer: MessagesViewer,
@@ -581,7 +588,7 @@ export async function attachMedia(
       const current = await openMessage(tx, id);
       await tx.query(
         `UPDATE campaigns SET media_id = $2, status = 'draft', template_name = NULL, approved_at = NULL, approved_by = NULL,
-           saved_by = $3, updated_at = $4
+           saved_by = $3, updated_at = $4, content_at = $4
          WHERE id = $1`,
         [id, media.id, viewer.userId, now],
       );
