@@ -1,7 +1,13 @@
+import { readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { logger } from "../../config/logger.js";
+import type { Db, Queryable } from "../../config/pg.js";
 import { adFooter } from "./custom-text.js";
 import { MESSAGE_TOKENS } from "./greetings.tokens.js";
-import type { MediaKind } from "./message-media.js";
+import { MEDIA_COLUMNS, mediaLink, storeMedia, type MediaKind, type MediaRow, type MediaType } from "./message-media.js";
 import { templateValue } from "./whatsapp-templates.js";
+import type { TemplateStatus, ZernioClient } from "./zernio.client.js";
 
 /**
  * Ready templates: 8 WhatsApp templates Meta approves once, each with a slot for the office's text, so a custom
@@ -104,4 +110,133 @@ export interface ReadyFrame {
 export function readyFrame(isAd: boolean, senderName: string): ReadyFrame {
   const [before, after] = readyBody(isAd, senderName).split("\n{{2}}\n");
   return { before: before.replace("{{1}}", MESSAGE_TOKENS.firstName), after, footer: readyFooter(isAd, senderName) };
+}
+
+/**
+ * The sample files Meta's reviewers see, committed in Server/public/ready-samples. Resolved from this file, as app.ts
+ * does for public/, never from the working directory (the sandbox's start.ts moves it): Server/public/ready-samples
+ * from src/, and /app/public/ready-samples from the Docker image's dist/, which has public/ beside it.
+ */
+export const READY_SAMPLES_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "public", "ready-samples");
+
+/** Each kind's sample: the committed file, and the name of its message_media row, which finds it again. */
+const READY_SAMPLES: Record<MediaKind, { file: string; type: MediaType; fileName: string }> = {
+  image: { file: "sample.jpg", type: "image/jpeg", fileName: "ready-sample.jpg" },
+  video: { file: "sample.mp4", type: "video/mp4", fileName: "ready-sample.mp4" },
+  document: { file: "sample.pdf", type: "application/pdf", fileName: "ready-sample.pdf" },
+};
+
+export interface ReadyTemplateDeps {
+  db: Db;
+  zernio: ZernioClient;
+  /** ZERNIO_TEMPLATE_LANGUAGE. */
+  language: string;
+  /** MESSAGES_SENDER_NAME. */
+  senderName: string;
+  /** MESSAGE_MEDIA_DIR: the samples are stored there like any message file. */
+  mediaDir: string;
+  /** MEDIA_PUBLIC_URL: where Zernio fetches a sample from. Unset: the picture, video and PDF versions wait. */
+  mediaPublicUrl: string | undefined;
+  /** READY_SAMPLES_DIR, or a test's own folder. */
+  samplesDir: string;
+  now: () => Date;
+}
+
+/** The kind's sample as a message file, served at MEDIA_PUBLIC_URL/<token>. Stored the first time it's needed, then found again. */
+async function readySample(deps: ReadyTemplateDeps, kind: MediaKind): Promise<MediaRow> {
+  const sample = READY_SAMPLES[kind];
+  const { rows } = await deps.db.query<MediaRow>(
+    `SELECT ${MEDIA_COLUMNS} FROM message_media WHERE file_name = $1 AND created_by IS NULL ORDER BY created_at LIMIT 1`,
+    [sample.fileName],
+  );
+  if (rows[0]) return rows[0];
+  const bytes = await readFile(join(deps.samplesDir, sample.file));
+  return storeMedia(deps.db, deps.mediaDir, { bytes, type: sample.type, fileName: sample.fileName, createdBy: null, now: deps.now() });
+}
+
+/**
+ * Asks Zernio for one ready template and records it. When Zernio refuses, the name may already be Meta's: a run that
+ * stopped before recording it. Zernio's real answer to that isn't known (the sandbox's stand-in says 409), so any
+ * refusal asks, and a template Zernio knows is adopted with its status. Throws when it's neither.
+ */
+async function addReadyTemplate(deps: ReadyTemplateDeps, variant: ReadyVariant, name: string): Promise<"created" | "adopted"> {
+  const sample = variant.kind ? await readySample(deps, variant.kind) : null;
+  const body = readyBody(variant.isAd, deps.senderName);
+  const footer = readyFooter(variant.isAd, deps.senderName);
+  let status: TemplateStatus;
+  let outcome: "created" | "adopted" = "created";
+  try {
+    ({ status } = await deps.zernio.createTemplate({
+      name,
+      language: deps.language,
+      body,
+      examples: readyExamples(variant.isAd),
+      // The caller skips a file's versions while MEDIA_PUBLIC_URL is unset, so there is a link.
+      ...(sample ? { header: { kind: sample.kind, sampleLink: mediaLink(deps.mediaPublicUrl, sample.token)! } } : {}),
+      ...(footer ? { footer } : {}),
+    }));
+  } catch (err) {
+    const known = await deps.zernio.templateStatus(name, deps.language).catch(() => null);
+    if (!known) throw err;
+    status = known;
+    outcome = "adopted";
+  }
+  const now = deps.now();
+  // DO NOTHING: another server process (during a deploy) may have recorded it a moment ago.
+  await deps.db.query(
+    `INSERT INTO whatsapp_templates (name, language, purpose, ready_ad, source_text, body, tokens, status, header_kind, header_media_id, footer,
+       created_by, created_at, status_at, checked_at)
+     VALUES ($1, $2, 'ready', $3, $4, $4, '{}', $5, $6, $7, $8, NULL, $9, $9, $9)
+     ON CONFLICT (name) DO NOTHING`,
+    [name, deps.language, variant.isAd, body, status, variant.kind, sample?.id ?? null, footer, now],
+  );
+  return outcome;
+}
+
+/**
+ * Creates the ready templates that have no row yet, at Zernio and here: the first step of the 5-minute "WhatsApp
+ * templates" job. The picture, video and PDF versions wait while MEDIA_PUBLIC_URL is unset, since Zernio fetches their
+ * sample from it. Each version is tried on its own; a failure is logged and left for the next run.
+ */
+export async function ensureReadyTemplates(
+  deps: ReadyTemplateDeps,
+): Promise<{ created: string[]; adopted: string[]; skipped: string[]; failed: string[] }> {
+  const result: { created: string[]; adopted: string[]; skipped: string[]; failed: string[] } = { created: [], adopted: [], skipped: [], failed: [] };
+  const { rows } = await deps.db.query<{ name: string }>("SELECT name FROM whatsapp_templates WHERE name = ANY($1::text[])", [
+    READY_VARIANTS.map(readyTemplateName),
+  ]);
+  const recorded = new Set(rows.map((row) => row.name));
+  for (const variant of READY_VARIANTS) {
+    const name = readyTemplateName(variant);
+    if (recorded.has(name)) continue;
+    if (variant.kind && !deps.mediaPublicUrl) {
+      result.skipped.push(name);
+      continue;
+    }
+    try {
+      const outcome = await addReadyTemplate(deps, variant, name);
+      result[outcome].push(name);
+    } catch (err) {
+      logger.error({ err, template: name }, "Couldn't add a ready WhatsApp template; the next run tries again");
+      result.failed.push(name);
+    }
+  }
+  if (result.skipped.length > 0) logger.info({ skipped: result.skipped }, "Ready WhatsApp templates with a file wait for MEDIA_PUBLIC_URL");
+  if (result.created.length > 0 || result.adopted.length > 0) {
+    logger.info({ created: result.created, adopted: result.adopted }, "Ready WhatsApp templates added");
+  }
+  return result;
+}
+
+/** The ready template for a message's wording and file (kind null: text only), as it stands; null before it's made. */
+export async function readyTemplateFor(
+  db: Queryable,
+  isAd: boolean,
+  kind: MediaKind | null,
+): Promise<{ name: string; status: TemplateStatus } | null> {
+  const { rows } = await db.query<{ name: string; status: TemplateStatus }>(
+    "SELECT name, status FROM whatsapp_templates WHERE name = $1 AND purpose = 'ready'",
+    [readyTemplateName({ isAd, kind })],
+  );
+  return rows[0] ?? null;
 }

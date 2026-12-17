@@ -14,7 +14,8 @@ import { isTemplateStatus, type TemplateStatus, type ZernioClient } from "./zern
 /** Meta's limit for a template's body. */
 export const TEMPLATE_BODY_LIMIT = 1024;
 
-export type TemplatePurpose = "holiday" | "birthday" | "custom";
+/** "ready": one of the 8 ready templates every custom message shares (ready-templates.ts). */
+export type TemplatePurpose = "holiday" | "birthday" | "custom" | "ready";
 
 const TOKEN_KEYS = Object.keys(MESSAGE_TOKENS) as MessageToken[];
 const TOKEN_PATTERN = new RegExp(TOKEN_KEYS.map((key) => MESSAGE_TOKENS[key].replace(/[{}]/g, "\\$&")).join("|"), "g");
@@ -197,12 +198,15 @@ export async function refreshWaitingTemplates(deps: Omit<TemplateDeps, "language
   return changed;
 }
 
-/** Deletes a template nothing uses any more, at Meta too. Best effort: a leftover template costs nothing. */
+/**
+ * Deletes a template nothing uses any more, at Meta too. Best effort: a leftover template costs nothing. A ready
+ * template is never deleted: every custom message shares it, and WhatsApp never takes a deleted name back.
+ */
 export async function discardTemplate(deps: Omit<TemplateDeps, "language">, name: string | null): Promise<void> {
   if (!name) return;
   const { rows } = await deps.db.query<{ language: string }>(
     `SELECT t.language FROM whatsapp_templates t
-     WHERE t.name = $1
+     WHERE t.name = $1 AND t.purpose <> 'ready'
        AND NOT EXISTS (SELECT 1 FROM campaigns c WHERE c.template_name = t.name)
        AND NOT EXISTS (SELECT 1 FROM birthday_settings b WHERE t.name IN (b.template_name, b.pending_template_name))
        AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.template_name = t.name)`,
