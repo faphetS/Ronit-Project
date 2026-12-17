@@ -6,7 +6,7 @@ import type { Db, Queryable } from "../../config/pg.js";
 import { adFooter } from "./custom-text.js";
 import { MESSAGE_TOKENS } from "./greetings.tokens.js";
 import { MEDIA_COLUMNS, mediaLink, storeMedia, type MediaKind, type MediaRow, type MediaType } from "./message-media.js";
-import { templateValue } from "./whatsapp-templates.js";
+import { applyTemplateStatus, refreshWaitingTemplates, templateValue } from "./whatsapp-templates.js";
 import type { TemplateStatus, ZernioClient } from "./zernio.client.js";
 
 /**
@@ -239,4 +239,65 @@ export async function readyTemplateFor(
     [readyTemplateName({ isAd, kind })],
   );
   return rows[0] ?? null;
+}
+
+/** How long a ready template's status is trusted before Zernio is asked again. */
+const READY_RECHECK_MS = 3_600_000;
+
+/**
+ * Re-reads the ready templates Zernio hasn't been asked about for an hour, so a PAUSED or DISABLED verdict lands even
+ * when the webhook missed it: approved templates are otherwise never asked about again. Returns how many changed.
+ */
+export async function recheckReadyTemplates(
+  deps: { db: Db; zernio: ZernioClient; now: () => Date },
+  olderThanMs = READY_RECHECK_MS,
+): Promise<number> {
+  const { rows } = await deps.db.query<{ name: string; language: string }>(
+    `SELECT name, language FROM whatsapp_templates
+     WHERE purpose = 'ready' AND (checked_at IS NULL OR checked_at < $1)
+     ORDER BY checked_at NULLS FIRST, name`,
+    [new Date(deps.now().getTime() - olderThanMs)],
+  );
+  let changed = 0;
+  for (const template of rows) {
+    const now = deps.now();
+    try {
+      const status = await deps.zernio.templateStatus(template.name, template.language);
+      if (status && (await applyTemplateStatus(deps.db, template.name, status, undefined, now))) {
+        changed += 1;
+        continue;
+      }
+      // Zernio not having it means it was deleted at Meta, and sends on it would fail: a developer needs to know.
+      if (!status) logger.warn({ template: template.name }, "Zernio doesn't have a ready WhatsApp template any more");
+      await deps.db.query("UPDATE whatsapp_templates SET checked_at = $2 WHERE name = $1", [template.name, now]);
+    } catch (err) {
+      logger.warn({ err, template: template.name }, "Couldn't re-check a ready WhatsApp template");
+    }
+  }
+  return changed;
+}
+
+/**
+ * One run of the "WhatsApp templates" job (every 5 minutes on the server, every 10 seconds in the sandbox): add the
+ * ready templates still missing, re-read the ready ones checked over an hour ago, then read Meta's verdicts on every
+ * template in review. Each step's failure is logged on its own, so one failing step never stops the next.
+ */
+export async function runTemplateChecks(deps: ReadyTemplateDeps): Promise<void> {
+  try {
+    await ensureReadyTemplates(deps);
+  } catch (err) {
+    logger.error({ err }, "Couldn't add the ready WhatsApp templates");
+  }
+  try {
+    const changed = await recheckReadyTemplates(deps);
+    if (changed > 0) logger.info({ changed }, "Ready WhatsApp templates re-checked");
+  } catch (err) {
+    logger.error({ err }, "Couldn't re-check the ready WhatsApp templates");
+  }
+  try {
+    const changed = await refreshWaitingTemplates(deps);
+    if (changed > 0) logger.info({ changed }, "WhatsApp template verdicts");
+  } catch (err) {
+    logger.error({ err }, "Couldn't read the verdicts on WhatsApp templates in review");
+  }
 }

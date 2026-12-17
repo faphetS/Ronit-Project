@@ -8,6 +8,7 @@ vi.mock("../../config/logger.js", () => ({
 }));
 
 import { logger } from "../../config/logger.js";
+import type { Db } from "../../config/pg.js";
 import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.js";
 import {
   ensureReadyTemplates,
@@ -15,8 +16,10 @@ import {
   READY_VARIANTS,
   readyBody,
   readyExamples,
+  recheckReadyTemplates,
   readyTemplateFor,
   readyTemplateName,
+  runTemplateChecks,
   type ReadyTemplateDeps,
 } from "./ready-templates.js";
 import { discardTemplate } from "./whatsapp-templates.js";
@@ -283,5 +286,101 @@ describe("discardTemplate", () => {
     await discardTemplate({ db, zernio, now: () => clock }, "message_aaaaaa");
     expect(zernio.templates.has("message_aaaaaa")).toBe(false);
     expect((await db.query("SELECT name FROM whatsapp_templates WHERE name = 'message_aaaaaa'")).rows).toEqual([]);
+  });
+});
+
+describe("recheckReadyTemplates", () => {
+  it("re-reads a ready template an hour after its last check, so a pause lands even when the webhook missed it", async () => {
+    await ensureReadyTemplates(deps());
+    // Meta approved them all, and the webhook said so.
+    for (const name of ALL) zernio.templates.set(name, "APPROVED");
+    await db.query("UPDATE whatsapp_templates SET status = 'APPROVED'");
+    // A custom message's template, checked long ago: not this step's.
+    await db.query(
+      "INSERT INTO whatsapp_templates (name, language, purpose, source_text, body, status, checked_at) VALUES ('message_aaaaaa', 'he', 'custom', 'x', 'x', 'APPROVED', $1)",
+      [new Date("2026-12-01T10:00:00Z")],
+    );
+    zernio.checked.length = 0;
+
+    clock = new Date(START.getTime() + 59 * 60_000);
+    expect(await recheckReadyTemplates({ db, zernio, now: () => clock })).toBe(0);
+    expect(zernio.checked).toEqual([]);
+
+    // Meta paused one, and the webhook missed it.
+    zernio.templates.set("ready_v1_ad_image", "PAUSED");
+    clock = new Date(START.getTime() + 61 * 60_000);
+    expect(await recheckReadyTemplates({ db, zernio, now: () => clock })).toBe(1);
+    expect([...zernio.checked].sort()).toEqual([...ALL].sort());
+    const { rows } = await db.query<{ name: string; status: string; checked_at: Date }>(
+      "SELECT name, status, checked_at FROM whatsapp_templates WHERE purpose = 'ready' ORDER BY name",
+    );
+    expect(rows.filter((row) => row.status !== "APPROVED")).toEqual([{ name: "ready_v1_ad_image", status: "PAUSED", checked_at: clock }]);
+    expect(rows.every((row) => row.checked_at.getTime() === clock.getTime())).toBe(true);
+
+    // Just checked: nothing to ask until the next hour.
+    zernio.checked.length = 0;
+    clock = new Date(clock.getTime() + 5 * 60_000);
+    expect(await recheckReadyTemplates({ db, zernio, now: () => clock })).toBe(0);
+    expect(zernio.checked).toEqual([]);
+  });
+
+  it("keeps the status when Zernio no longer has a ready template, and says so", async () => {
+    await ensureReadyTemplates(deps({ mediaPublicUrl: undefined }));
+    zernio.templates.delete("ready_v1_plain_text");
+    clock = new Date(START.getTime() + 2 * 3_600_000);
+    expect(await recheckReadyTemplates({ db, zernio, now: () => clock })).toBe(0);
+    expect(logger.warn).toHaveBeenCalledWith({ template: "ready_v1_plain_text" }, "Zernio doesn't have a ready WhatsApp template any more");
+    const { rows } = await db.query("SELECT status, checked_at FROM whatsapp_templates WHERE name = 'ready_v1_plain_text'");
+    expect(rows).toEqual([{ status: "PENDING", checked_at: clock }]);
+  });
+});
+
+describe("runTemplateChecks", () => {
+  it("adds the ready templates, then reads Meta's verdicts in the same run", async () => {
+    // Meta decides right after a template arrives, before any webhook: the run's last step reads it.
+    const create = zernio.createTemplate;
+    zernio.createTemplate = async (draft) => {
+      const answer = await create(draft);
+      zernio.templates.set(draft.name, "APPROVED");
+      return answer;
+    };
+    await runTemplateChecks(deps());
+    const { rows } = await db.query("SELECT status, count(*)::int AS n FROM whatsapp_templates GROUP BY status");
+    expect(rows).toEqual([{ status: "APPROVED", n: 8 }]);
+  });
+
+  it("goes on with the next steps when one fails", async () => {
+    // A ready template checked two hours ago that Meta has paused since, and a custom message's template in review
+    // that Meta has approved since.
+    await db.query(
+      `INSERT INTO whatsapp_templates (name, language, purpose, ready_ad, source_text, body, status, checked_at)
+       VALUES ('ready_v1_ad_text', 'he', 'ready', true, 'x', 'x', 'APPROVED', $1),
+              ('message_aaaaaa', 'he', 'custom', NULL, 'x', 'x', 'PENDING', NULL)`,
+      [new Date(START.getTime() - 2 * 3_600_000)],
+    );
+    zernio.templates.set("ready_v1_ad_text", "PAUSED");
+    zernio.templates.set("message_aaaaaa", "APPROVED");
+    // The database fails the run's first query, which is the step that adds the ready templates.
+    const lost = new Error("connection lost");
+    let first = true;
+    const flaky: Db = {
+      ...db,
+      async query<R>(text: string, values?: unknown[]) {
+        if (first) {
+          first = false;
+          throw lost;
+        }
+        return db.query<R>(text, values);
+      },
+    };
+
+    await runTemplateChecks(deps({ db: flaky }));
+
+    expect(logger.error).toHaveBeenCalledWith({ err: lost }, "Couldn't add the ready WhatsApp templates");
+    const { rows } = await db.query("SELECT name, status FROM whatsapp_templates ORDER BY name");
+    expect(rows).toEqual([
+      { name: "message_aaaaaa", status: "APPROVED" },
+      { name: "ready_v1_ad_text", status: "PAUSED" },
+    ]);
   });
 });
