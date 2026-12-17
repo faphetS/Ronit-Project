@@ -27,6 +27,7 @@ import {
 import { createZernioClient, type ZernioClient } from "../src/domains/greetings/zernio.client.js";
 import { createZernioWebhookRouter } from "../src/domains/greetings/zernio.webhook.js";
 import { SAMPLE_FILES_DIR } from "./config.js";
+import { resetCrmAndZernio } from "./crm.js";
 import { createStandInZernio, type ZernioStandIn } from "./zernio.js";
 
 const KEY = "ready-test-key";
@@ -202,5 +203,26 @@ describe("the ready templates at the stand-in Zernio", () => {
     expect({ ...outcome, adopted: [...outcome.adopted].sort() }).toEqual({ created: [], adopted: READY_NAMES, skipped: [], failed: [] });
     expect(standIn.templates()).toHaveLength(8);
     await allApproved();
+  });
+
+  it("come back by themselves after 'Reset everything', samples and all", async () => {
+    await runTemplateChecks(readyDeps());
+    await allApproved();
+
+    // What run.ts's reset does, here with the message files' folder only.
+    await resetCrmAndZernio(db, { fileDirs: [media], zernio: standIn });
+    expect(standIn.templates()).toEqual([]);
+    const { rows: left } = await db.query<{ n: number }>("SELECT count(*)::int AS n FROM whatsapp_templates");
+    expect(left[0]!.n).toBe(0);
+    expect(existsSync(media)).toBe(false);
+
+    // The next run makes them all again, with no 409: the stand-in forgot them too.
+    await runTemplateChecks(readyDeps());
+    expect(standIn.templates().map((template) => template.name).sort()).toEqual(READY_NAMES);
+    await allApproved();
+    const { rows: samples } = await db.query<{ id: string }>("SELECT id FROM message_media WHERE created_by IS NULL");
+    expect(samples).toHaveLength(3);
+    for (const { id } of samples) expect(existsSync(path.join(media, id))).toBe(true);
+    expect(standIn.alarms()).toEqual([]);
   });
 });

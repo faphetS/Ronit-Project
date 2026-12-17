@@ -30,6 +30,21 @@ export interface SandboxSending {
   toggles: { keepQuietTimes: boolean };
   /** Whether it's a quiet time in Israel now. */
   quietNow(): boolean;
+  /**
+   * Runs work between two runs of the WhatsApp templates job, never during one. "Reset everything" goes
+   * through it, so no run makes or adopts templates against a CRM and a stand-in that are half reset.
+   */
+  betweenTemplateChecks<T>(work: () => Promise<T>): Promise<T>;
+}
+
+/** Runs one piece of work at a time, in the order asked. A failure goes to its own caller and doesn't stop the next. */
+export function oneAtATime(): <T>(work: () => Promise<T>) => Promise<T> {
+  let last: Promise<unknown> = Promise.resolve();
+  return <T>(work: () => Promise<T>): Promise<T> => {
+    const run = last.then(work);
+    last = run.catch(() => undefined);
+    return run;
+  };
 }
 
 /** Runs a job, waits, and runs it again: never two at once. A failure is logged, and the next run goes ahead. */
@@ -75,7 +90,8 @@ export function startSandboxSending(db: Db): SandboxSending {
     samplesDir: SAMPLE_FILES_DIR,
     now: () => new Date(),
   };
+  const templateChecks = oneAtATime();
   repeat("greetings tick", TICK_MS, () => runGreetingsTick(deps));
-  repeat("WhatsApp templates", TEMPLATE_CHECK_MS, () => runTemplateChecks(ready));
-  return { toggles, quietNow: () => isQuietTime(new Date()) };
+  repeat("WhatsApp templates", TEMPLATE_CHECK_MS, () => templateChecks(() => runTemplateChecks(ready)));
+  return { toggles, quietNow: () => isQuietTime(new Date()), betweenTemplateChecks: templateChecks };
 }

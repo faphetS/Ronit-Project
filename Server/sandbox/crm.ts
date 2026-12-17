@@ -1,3 +1,4 @@
+import { rmSync } from "node:fs";
 import { PGlite, types } from "@electric-sql/pglite";
 import type { Request, Response } from "express";
 import type { Db, Queryable } from "../src/config/pg.js";
@@ -5,6 +6,7 @@ import { migrate } from "../src/db/migrate.js";
 import { setSessionCookie } from "../src/domains/auth/auth.cookies.js";
 import { hashToken, newToken } from "../src/lib/tokens.js";
 import { SAMPLE_CUSTOMERS, SAMPLE_LEADS, SAMPLE_TRIP, SANDBOX_STAFF_PHONE } from "./people.js";
+import type { ZernioStandIn } from "./zernio.js";
 
 /** The sandbox's throwaway CRM: PGlite, saved in a folder, with the server's migrations. */
 export interface SandboxCrm extends Db {
@@ -87,6 +89,18 @@ export async function resetSandboxCrm(db: Db): Promise<void> {
   `);
   await seedCustomers(db);
   await seedLeadsAndTrip(db);
+}
+
+/**
+ * "Reset everything" for the CRM, its files and the stand-in Zernio: empties the CRM (the sample people come
+ * back), removes the given folders (the passport files, the message files), and empties the stand-in's
+ * templates, sends and switches. The ready templates and their samples aren't made here: the next run of the
+ * WhatsApp templates job makes them again, as on a first start.
+ */
+export async function resetCrmAndZernio(db: Db, parts: { fileDirs: readonly string[]; zernio: Pick<ZernioStandIn, "reset"> }): Promise<void> {
+  await resetSandboxCrm(db);
+  for (const dir of parts.fileDirs) rmSync(dir, { recursive: true, force: true });
+  parts.zernio.reset();
 }
 
 const SANDBOX_EMAIL = "sandbox@localhost";
