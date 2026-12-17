@@ -9,8 +9,11 @@ import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.
 import { optOut } from "./opt-outs.js";
 import { failInterruptedSends } from "./outbox.repository.js";
 import { RETRY_AFTER_MS, sendDueMessages, type SenderDeps, type WhatsAppChannel } from "./outbox.sender.js";
+import { seedReadyTemplates } from "./ready-templates.fixture.js";
 
 const NOW = new Date("2026-12-04T14:00:00Z");
+/** A custom message's two values, as the queue stores them: the first name, and the office's text filled for her. */
+const PARAMS = ["שרה", "שלום שרה, נפתחה הרשמה לאומן"];
 
 let db: TestDb;
 const sendText = vi.fn<NonNullable<WhatsAppChannel["sendText"]>>();
@@ -52,18 +55,15 @@ async function addMessage(
       options.claimedAt ?? null,
       options.template ?? null,
       options.template ? "he" : null,
-      options.template ? '["שרה"]' : null,
+      options.template ? JSON.stringify(PARAMS) : null,
       options.mediaId ?? null,
     ],
   );
   return rows[0]!.id;
 }
 
-/** A custom message, as the queue writes it: its approved template, and its file when it has one. */
+/** A custom message, as the queue writes it: on its ready template with both values, and its file when it has one. */
 async function addCustomMessage(options: { media?: boolean } = {}): Promise<{ id: string; token: string | null }> {
-  await db.query(
-    "INSERT INTO whatsapp_templates (name, language, purpose, source_text, body, status) VALUES ('message_1', 'he', 'custom', 'x', 'x', 'APPROVED') ON CONFLICT DO NOTHING",
-  );
   let mediaId: string | undefined;
   let token: string | null = null;
   if (options.media) {
@@ -74,7 +74,7 @@ async function addCustomMessage(options: { media?: boolean } = {}): Promise<{ id
     );
     mediaId = rows[0]!.id;
   }
-  const id = await addMessage({ kind: "custom", template: "message_1", ...(mediaId ? { mediaId } : {}) });
+  const id = await addMessage({ kind: "custom", template: options.media ? "ready_v1_ad_image" : "ready_v1_ad_text", ...(mediaId ? { mediaId } : {}) });
   return { id, token };
 }
 
@@ -94,6 +94,8 @@ afterAll(async () => {
 });
 beforeEach(async () => {
   await db.reset();
+  // The ready templates the custom messages go on, approved.
+  await seedReadyTemplates(db);
   sendText.mockReset();
   sendText.mockResolvedValue({ ok: true, providerMessageId: null });
   sendTemplate.mockReset();
@@ -197,9 +199,9 @@ describe("sending custom messages", () => {
     const { id, token } = await addCustomMessage({ media: true });
     expect(await sendDueMessages(deps({ channel: zernioLike }))).toEqual({ sent: 1, failed: 0, skipped: 0, retried: 0 });
     expect(sendTemplate).toHaveBeenCalledWith("972501111111", {
-      name: "message_1",
+      name: "ready_v1_ad_image",
       language: "he",
-      params: ["שרה"],
+      params: PARAMS,
       headerLink: `https://srv.test/api/media/${token}`,
     });
     expect(await statusOf(id)).toMatchObject({ status: "sent", provider_message_id: "wamid.t" });
@@ -227,7 +229,7 @@ describe("sending custom messages", () => {
 describe("re-checking right before a send", () => {
   it("skips the rest of a batch when the office presses Stop mid-run", async () => {
     const { id: first } = await addCustomMessage();
-    const second = await addMessage({ kind: "custom", template: "message_1", to: "972502222222", sendAt: new Date(NOW.getTime() - 30_000) });
+    const second = await addMessage({ kind: "custom", template: "ready_v1_ad_text", to: "972502222222", sendAt: new Date(NOW.getTime() - 30_000) });
     const { rows } = await db.query<{ id: string }>(
       "INSERT INTO campaigns (kind, title, message, audience_kind, status, send_at) VALUES ('custom', 'x', 'x', 'mixed', 'sending', $1) RETURNING id",
       [NOW],

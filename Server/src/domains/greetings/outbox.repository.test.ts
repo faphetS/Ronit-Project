@@ -7,12 +7,15 @@ vi.mock("../../config/logger.js", () => ({
 
 import { createTestDb, TEST_DB_TIMEOUT_MS, type TestDb } from "../../db/test-db.js";
 import { claimDueMessages, dropLateBirthdayGreetings, dropLateHolidayGreetings, requeue } from "./outbox.repository.js";
+import { seedReadyTemplates } from "./ready-templates.fixture.js";
 
 // Tuesday 8 December 2026, 12:00 in Israel: not a quiet time.
 const NOW = new Date("2026-12-08T10:00:00Z");
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const open = { quiet: () => false, dailyLimit: 250 };
+/** A custom message's two values, as the queue stores them: the first name, and the office's text filled for her. */
+const PARAMS = ["שרה", "שלום שרה, נפתחה הרשמה לאומן"];
 
 let db: TestDb;
 
@@ -39,7 +42,7 @@ async function addMessage(
       options.sendAt ?? new Date(NOW.getTime() - MINUTE),
       options.template ?? null,
       options.template ? "he" : null,
-      options.template ? '["שרה"]' : null,
+      options.template ? JSON.stringify(PARAMS) : null,
       options.status ?? "queued",
       options.sentAt ?? null,
       options.providerId ?? null,
@@ -56,13 +59,6 @@ async function addCampaign(status: string, sendAt: string): Promise<string> {
     [sendAt, status],
   );
   return rows[0]!.id;
-}
-
-async function addTemplate(name: string, status: string): Promise<void> {
-  await db.query("INSERT INTO whatsapp_templates (name, language, purpose, source_text, body, status) VALUES ($1, 'he', 'custom', 'x', 'x', $2)", [
-    name,
-    status,
-  ]);
 }
 
 async function statusOf(id: string) {
@@ -99,10 +95,11 @@ describe("claimDueMessages", () => {
   });
 
   it("holds messages whose template WhatsApp doesn't approve now", async () => {
-    await addTemplate("message_ok", "APPROVED");
-    await addTemplate("message_paused", "PAUSED");
-    const ok = await addMessage({ template: "message_ok", to: "972501111111" });
-    const paused = await addMessage({ template: "message_paused", to: "972502222222" });
+    await seedReadyTemplates(db);
+    await db.query("UPDATE whatsapp_templates SET status = 'PAUSED' WHERE name = 'ready_v1_plain_text'");
+    const ok = await addMessage({ template: "ready_v1_ad_text", to: "972501111111" });
+    const paused = await addMessage({ template: "ready_v1_plain_text", to: "972502222222" });
+    // An old message's own template, deleted since.
     const gone = await addMessage({ template: "message_deleted", to: "972503333333" });
 
     expect(await claimDueMessages(db, NOW, 10, open)).toEqual([
@@ -111,14 +108,13 @@ describe("claimDueMessages", () => {
         kind: "custom",
         to_phone: "972501111111",
         body: "שלום",
-        template: { name: "message_ok", language: "he", params: ["שרה"] },
+        template: { name: "ready_v1_ad_text", language: "he", params: PARAMS },
         mediaToken: null,
       },
     ]);
     expect((await statusOf(paused)).status).toBe("queued");
     expect((await statusOf(gone)).status).toBe("queued");
   });
-
   it("keeps to the daily limit, where a number already messaged in the last 24 hours takes no room", async () => {
     // A was messaged an hour ago; B more than a day ago.
     await addMessage({ to: "972501111111", status: "sent", sentAt: new Date(NOW.getTime() - HOUR), providerId: "wamid.a" });
