@@ -61,8 +61,16 @@ export const LEAD_STATUSES: readonly LeadStatus[] = ["new", "no-answer", "talkin
 /** A message's title, as the server takes it. */
 export const MESSAGE_TITLE_LIMIT = 80;
 
-/** A message's text: WhatsApp takes 1,024 characters with the advertisement's first line. */
-export const MESSAGE_TEXT_LIMIT = 1000;
+/** A message's text, as the server's READY_TEXT_LIMIT: it goes into a ready template, whose whole body WhatsApp caps at 1,024 characters. */
+export const MESSAGE_TEXT_LIMIT = 800;
+
+/**
+ * The text as it goes into the ready template's slot, the way the server's readyText makes it: WhatsApp takes no line
+ * breaks there, so line breaks and tabs become one space, runs of four or more spaces become three, and the ends go.
+ */
+export function readyText(text: string): string {
+  return text.replace(/[\r\n\t]+/g, " ").replace(/ {4,}/g, "   ").trim();
+}
 
 export const EMPTY_AUDIENCE: MessageAudience = { allCustomers: false, groupIds: [], leadStatuses: [], customerIds: [], leadIds: [] };
 

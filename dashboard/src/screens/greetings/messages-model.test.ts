@@ -5,6 +5,7 @@ import { EMPTY_AUDIENCE } from "../../data/rules";
 import type { CustomMessage, MessageAudience, MessageStatus, WhatsAppStatus } from "../../data/types";
 import {
   afterSave,
+  afterSubmit,
   audienceLine,
   canDelete,
   canResend,
@@ -16,8 +17,11 @@ import {
   isOpen,
   israelMoment,
   israelParts,
+  MESSAGE_STEPS,
+  messageStepIndex,
   messageSteps,
   patchFrom,
+  previewText,
   rebaseDraft,
   sendNotice,
   usesFirstName,
@@ -28,7 +32,7 @@ const NOW = new Date("2026-10-28T13:30:00Z");
 const CONNECTED: WhatsAppStatus = { connected: true, sending: true, dailyLimit: 250, filesReady: true };
 const STATUSES: MessageStatus[] = ["draft", "in-review", "awaiting-approval", "scheduled", "sending", "completed", "stopped"];
 const STATUS_NAMES = COPY.he.leadsCopy.status;
-const LABELS = { write: "כתיבה", review: "בדיקת WhatsApp", approve: "אישור", sending: "שליחה", sent: "נשלחה" };
+const LABELS = { write: "כתיבה", approve: "אישור", sending: "שליחה", sent: "נשלחה" };
 // Inline, so this test doesn't wait for Task 8's copy.
 const WORDS: AudienceWords = {
   allCustomers: "כל הלקוחות",
@@ -79,10 +83,14 @@ describe("the messages editor's model", () => {
     expect(israelParts("2026-12-24T22:15:00.000Z")).toEqual({ day: "2026-12-25", time: "00:15" });
   });
 
-  it("shows the steps done up to the message's own, and a stopped one at sending", () => {
-    expect(messageSteps("awaiting-approval", LABELS, "נעצרה").map((step) => step.state)).toEqual(["done", "done", "current", "upcoming", "upcoming"]);
+  it("shows Write, Approve, Sending and Sent, with a message waiting for WhatsApp already on Approve", () => {
+    expect(MESSAGE_STEPS).toEqual(["write", "approve", "sending", "sent"]);
+    // draft, in-review, awaiting-approval, scheduled, sending, completed, stopped
+    expect(STATUSES.map((status) => messageStepIndex(status))).toEqual([0, 1, 1, 2, 2, 3, 2]);
+    expect(messageSteps("in-review", LABELS, "נעצרה").map((step) => step.state)).toEqual(["done", "current", "upcoming", "upcoming"]);
+    expect(messageSteps("awaiting-approval", LABELS, "נעצרה").map((step) => step.state)).toEqual(["done", "current", "upcoming", "upcoming"]);
     expect(messageSteps("completed", LABELS, "נעצרה").every((step) => step.state === "done")).toBe(true);
-    expect(messageSteps("stopped", LABELS, "נעצרה")[3]).toEqual({ key: "sending", label: "נעצרה", state: "current" });
+    expect(messageSteps("stopped", LABELS, "נעצרה")[2]).toEqual({ key: "sending", label: "נעצרה", state: "current" });
   });
 
   it("knows which messages can change, be deleted, be stopped or go again to the ones that failed", () => {
@@ -144,6 +152,20 @@ describe("the messages editor's model", () => {
     expect(afterSave({ status: "awaiting-approval" }, { status: "draft" })).toBe("back-to-writing");
     expect(afterSave({ status: "scheduled" }, { status: "awaiting-approval" })).toBe("back-to-approval");
     expect(afterSave({ status: "draft" }, { status: "draft" })).toBe("saved");
+  });
+
+  it("tells a message that went on to approval from one that waits for WhatsApp", () => {
+    expect(afterSubmit({ status: "awaiting-approval" })).toBe("ready");
+    expect(afterSubmit({ status: "in-review" })).toBe("waiting");
+  });
+
+  it("shows the text as one paragraph between the ready template's lines", () => {
+    const frame = { before: "שלום {שם פרטי}, עדכון לגבי הנסיעה:", after: "לשאלות אפשר להשיב להודעה הזאת." };
+    expect(previewText(frame, " ההמראה בשמונה.\nנא להגיע מוקדם. ", "הנוסח יופיע כאן")).toBe(
+      "שלום {שם פרטי}, עדכון לגבי הנסיעה:\nההמראה בשמונה. נא להגיע מוקדם.\nלשאלות אפשר להשיב להודעה הזאת.",
+    );
+    expect(previewText(frame, " \n ", "הנוסח יופיע כאן")).toBe("שלום {שם פרטי}, עדכון לגבי הנסיעה:\nהנוסח יופיע כאן\nלשאלות אפשר להשיב להודעה הזאת.");
+    expect(previewText(null, "שורה\nושורה", "הנוסח יופיע כאן")).toBe("שורה ושורה");
   });
 
   it("knows a text that greets by first name, and a group's name out of place", () => {

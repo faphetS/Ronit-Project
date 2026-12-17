@@ -481,6 +481,17 @@ export interface MessageMedia {
   sizeBytes: number;
 }
 
+/**
+ * A ready template's lines around the office's text, in one wording, as the server sends them: `before` greets with
+ * {שם פרטי} where WhatsApp puts the first name, `after` closes, and `footer` is the advertisement's sender and how to
+ * opt out (null for a plain update).
+ */
+export interface MessageFrame {
+  before: string;
+  after: string;
+  footer: string | null;
+}
+
 /** Why some of the chosen people won't get the message. */
 export interface LeftOut {
   /** No number WhatsApp can take. */
