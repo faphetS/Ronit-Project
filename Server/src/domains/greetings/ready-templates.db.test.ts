@@ -329,9 +329,22 @@ describe("recheckReadyTemplates", () => {
     zernio.templates.delete("ready_v1_plain_text");
     clock = new Date(START.getTime() + 2 * 3_600_000);
     expect(await recheckReadyTemplates({ db, zernio, now: () => clock })).toBe(0);
-    expect(logger.warn).toHaveBeenCalledWith({ template: "ready_v1_plain_text" }, "Zernio doesn't have a ready WhatsApp template any more");
+    expect(logger.warn).toHaveBeenCalledWith({ template: "ready_v1_plain_text" }, "Zernio has no usable status for a ready WhatsApp template (deleted, or a status we don't know)");
     const { rows } = await db.query("SELECT status, checked_at FROM whatsapp_templates WHERE name = 'ready_v1_plain_text'");
     expect(rows).toEqual([{ status: "PENDING", checked_at: clock }]);
+  });
+
+  it("says loudly when a ready template stops being usable, and not for one that stays usable", async () => {
+    await ensureReadyTemplates(deps({ mediaPublicUrl: undefined }));
+    zernio.templates.set("ready_v1_ad_text", "REJECTED");
+    zernio.templates.set("ready_v1_plain_text", "APPROVED");
+    clock = new Date(START.getTime() + 2 * 3_600_000);
+    expect(await recheckReadyTemplates({ db, zernio, now: () => clock })).toBe(2);
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    expect(logger.error).toHaveBeenCalledWith(
+      { template: "ready_v1_ad_text", status: "REJECTED" },
+      "A ready WhatsApp template can't be used any more; messages on it wait until a developer acts",
+    );
   });
 });
 
@@ -347,6 +360,22 @@ describe("runTemplateChecks", () => {
     await runTemplateChecks(deps());
     const { rows } = await db.query("SELECT status, count(*)::int AS n FROM whatsapp_templates GROUP BY status");
     expect(rows).toEqual([{ status: "APPROVED", n: 8 }]);
+  });
+
+  it("moves on a message left in review on a template Meta has approved", async () => {
+    await db.query(
+      `INSERT INTO whatsapp_templates (name, language, purpose, ready_ad, source_text, body, status, checked_at)
+       VALUES ('ready_v1_ad_text', 'he', 'ready', true, 'x', 'x', 'APPROVED', $1)`,
+      [START],
+    );
+    const { rows } = await db.query<{ id: string }>(
+      `INSERT INTO campaigns (kind, title, message, audience_kind, status, template_name, created_at, updated_at, content_at)
+       VALUES ('custom', 'x', 'x', 'mixed', 'in-review', 'ready_v1_ad_text', $1, $1, $1) RETURNING id`,
+      [START],
+    );
+    await runTemplateChecks(deps());
+    expect((await db.query("SELECT status FROM campaigns WHERE id = $1", [rows[0]!.id])).rows).toEqual([{ status: "awaiting-approval" }]);
+    expect(logger.info).toHaveBeenCalledWith({ moved: 1 }, "Moved on the messages WhatsApp has decided on");
   });
 
   it("goes on with the next steps when one fails", async () => {

@@ -4,6 +4,7 @@ import { EMPTY_AUDIENCE, resolveAudience, singleGroupId, type Audience, type Aud
 import { MESSAGE_TOKENS } from "../greetings/greetings.tokens.js";
 import { MediaError, removeMediaIfUnused, storeMedia, type FileProblem, type MediaKind, type MediaRow, type MediaType } from "../greetings/message-media.js";
 import { isQuietTime, quietEndsAt } from "../greetings/quiet-times.js";
+import { adFooter } from "../greetings/custom-text.js";
 import { readyFrame, type ReadyFrame } from "../greetings/ready-templates.js";
 import { discardTemplate } from "../greetings/whatsapp-templates.js";
 import type { TemplateStatus, ZernioClient } from "../greetings/zernio.client.js";
@@ -91,6 +92,8 @@ export interface MessageDto extends MessageSummaryDto {
   isAd: boolean;
   /** The ready template's wording around the text, for the editor's preview: the lines before and after it, and the footer. */
   frame: ReadyFrame;
+  /** @deprecated The dashboard before the ready templates reads this; remove it in the next release. */
+  ad: { firstLine: string; footer: string };
   media: MessageMediaDto | null;
   /** The people picked by hand, for roles that see them; null where the role doesn't. */
   picked: { customers: NamedDto[] | null; leads: NamedDto[] | null };
@@ -313,6 +316,7 @@ export async function getMessage(deps: MessagesDeps, viewer: MessagesViewer, id:
     message: row.message,
     isAd: row.is_ad,
     frame: readyFrame(row.is_ad, deps.senderName),
+    ad: { firstLine: "פרסומת", footer: adFooter(deps.senderName) },
     media: row.media_id
       ? { id: row.media_id, kind: row.media_kind!, type: row.media_type!, fileName: row.media_file_name!, sizeBytes: row.media_size_bytes! }
       : null,
@@ -477,7 +481,8 @@ export interface MessagePatch {
 
 /**
  * Saves the editor. What WhatsApp gets (the text, the advertisement switch, the file) going new sends it back to
- * writing and records when (content_at): a test from before no longer counts. New people or a new time after
+ * writing and records when (content_at): a test from before no longer counts, even one that was claimed while this
+ * save was still going (the test keeps its time, which the cooldown reads, but loses its tester). New people or a new time after
  * approval send it back to approval.
  */
 export async function updateMessage(deps: MessagesDeps, viewer: MessagesViewer, id: string, patch: MessagePatch): Promise<MessageDto> {
@@ -531,6 +536,7 @@ export async function updateMessage(deps: MessagesDeps, viewer: MessagesViewer, 
          approved_at = CASE WHEN $12 IN ('draft', 'in-review', 'awaiting-approval') THEN NULL ELSE approved_at END,
          approved_by = CASE WHEN $12 IN ('draft', 'in-review', 'awaiting-approval') THEN NULL ELSE approved_by END,
          content_at = CASE WHEN $13 THEN $15 ELSE content_at END,
+         last_test_by = CASE WHEN $13 THEN NULL ELSE last_test_by END,
          saved_by = $14, updated_at = $15
        WHERE id = $1`,
       [
@@ -564,7 +570,7 @@ export async function updateMessage(deps: MessagesDeps, viewer: MessagesViewer, 
   return getMessage(deps, viewer, id);
 }
 
-/** Attaches a file, in place of any file it had. The message goes back to writing: WhatsApp gets the file too, so it needs a new test. */
+/** Attaches a file, in place of any file it had. The message goes back to writing: WhatsApp gets the file too, so it needs a new test, and a test claimed while the file was being stored no longer counts. */
 export async function attachMedia(
   deps: MessagesDeps,
   viewer: MessagesViewer,
@@ -588,7 +594,7 @@ export async function attachMedia(
       const current = await openMessage(tx, id);
       await tx.query(
         `UPDATE campaigns SET media_id = $2, status = 'draft', template_name = NULL, approved_at = NULL, approved_by = NULL,
-           saved_by = $3, updated_at = $4, content_at = $4
+           saved_by = $3, updated_at = $4, content_at = $4, last_test_by = NULL
          WHERE id = $1`,
         [id, media.id, viewer.userId, now],
       );

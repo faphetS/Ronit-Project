@@ -6,7 +6,7 @@ import type { Db, Queryable } from "../../config/pg.js";
 import { adFooter } from "./custom-text.js";
 import { MESSAGE_TOKENS } from "./greetings.tokens.js";
 import { MEDIA_COLUMNS, mediaLink, storeMedia, type MediaKind, type MediaRow, type MediaType } from "./message-media.js";
-import { applyTemplateStatus, refreshWaitingTemplates, templateValue } from "./whatsapp-templates.js";
+import { applyTemplateStatus, moveOnDecidedCampaigns, refreshWaitingTemplates, templateValue } from "./whatsapp-templates.js";
 import type { TemplateStatus, ZernioClient } from "./zernio.client.js";
 
 /**
@@ -228,6 +228,9 @@ export async function ensureReadyTemplates(
   return result;
 }
 
+/** The verdicts a message may still go on with: approved, or waiting for Meta (a verdict that lands later moves it on). */
+export const READY_USABLE_STATUSES = ["APPROVED", "PENDING", "IN_APPEAL"] as const satisfies readonly TemplateStatus[];
+
 /** The ready template for a message's wording and file (kind null: text only), as it stands; null before it's made. */
 export async function readyTemplateFor(
   db: Queryable,
@@ -265,10 +268,18 @@ export async function recheckReadyTemplates(
       const status = await deps.zernio.templateStatus(template.name, template.language);
       if (status && (await applyTemplateStatus(deps.db, template.name, status, undefined, now))) {
         changed += 1;
+        if (!(READY_USABLE_STATUSES as readonly TemplateStatus[]).includes(status)) {
+          logger.error(
+            { template: template.name, status },
+            "A ready WhatsApp template can't be used any more; messages on it wait until a developer acts",
+          );
+        }
         continue;
       }
-      // Zernio not having it means it was deleted at Meta, and sends on it would fail: a developer needs to know.
-      if (!status) logger.warn({ template: template.name }, "Zernio doesn't have a ready WhatsApp template any more");
+      // No status means it was deleted at Meta, or Zernio answered one we don't know: sends on it may fail, and a developer needs to know.
+      if (!status) {
+        logger.warn({ template: template.name }, "Zernio has no usable status for a ready WhatsApp template (deleted, or a status we don't know)");
+      }
       await deps.db.query("UPDATE whatsapp_templates SET checked_at = $2 WHERE name = $1", [template.name, now]);
     } catch (err) {
       logger.warn({ err, template: template.name }, "Couldn't re-check a ready WhatsApp template");
@@ -279,8 +290,9 @@ export async function recheckReadyTemplates(
 
 /**
  * One run of the "WhatsApp templates" job (every 5 minutes on the server, every 10 seconds in the sandbox): add the
- * ready templates still missing, re-read the ready ones checked over an hour ago, then read Meta's verdicts on every
- * template in review. Each step's failure is logged on its own, so one failing step never stops the next.
+ * ready templates still missing, re-read the ready ones checked over an hour ago, read Meta's verdicts on every
+ * template in review, then move on any message a verdict has passed by (a safety net: the verdict and a message
+ * going on can land in the same instant). Each step's failure is logged on its own, so one failing step never stops the next.
  */
 export async function runTemplateChecks(deps: ReadyTemplateDeps): Promise<void> {
   try {
@@ -299,5 +311,11 @@ export async function runTemplateChecks(deps: ReadyTemplateDeps): Promise<void> 
     if (changed > 0) logger.info({ changed }, "WhatsApp template verdicts");
   } catch (err) {
     logger.error({ err }, "Couldn't read the verdicts on WhatsApp templates in review");
+  }
+  try {
+    const moved = await moveOnDecidedCampaigns(deps.db, deps.now());
+    if (moved > 0) logger.info({ moved }, "Moved on the messages WhatsApp has decided on");
+  } catch (err) {
+    logger.error({ err }, "Couldn't move on the messages WhatsApp has decided on");
   }
 }

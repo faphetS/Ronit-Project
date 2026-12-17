@@ -3,9 +3,8 @@ import { isEmptyAudience, singleGroupId } from "../greetings/audience.js";
 import { fillMessage, type MessageToken } from "../greetings/greetings.tokens.js";
 import { mediaLink } from "../greetings/message-media.js";
 import { optedOutNumbers } from "../greetings/opt-outs.js";
-import { READY_SAMPLE_NAME, READY_TEXT_LIMIT, readyParams, readyTemplateFor, readyText } from "../greetings/ready-templates.js";
-import { TEMPLATE_EXAMPLES, toTemplate } from "../greetings/whatsapp-templates.js";
-import type { TemplateStatus } from "../greetings/zernio.client.js";
+import { READY_SAMPLE_NAME, READY_TEXT_LIMIT, READY_USABLE_STATUSES, readyParams, readyTemplateFor, readyText } from "../greetings/ready-templates.js";
+import { moveOnDecidedCampaigns, TEMPLATE_EXAMPLES, toTemplate } from "../greetings/whatsapp-templates.js";
 import { localPhone } from "./dashboard.format.js";
 import { problemError, testNumber, TEST_COOLDOWN_MS, TESTS_PER_DAY, whatsappFailed, whatsappOff } from "./greetings.service.js";
 import {
@@ -46,9 +45,6 @@ function nobody(): AppError {
   return new AppError(400, "Nobody would get this message", "EMPTY_AUDIENCE");
 }
 
-/** Meta's verdicts that leave a ready template unusable: no message goes on with it. */
-const UNUSABLE: readonly TemplateStatus[] = ["REJECTED", "PAUSED", "DISABLED", "PENDING_DELETION"];
-
 /**
  * Continue to approval: the message goes on, at once, with the ready template for its wording and file. Nothing goes
  * to Meta: the 8 ready templates were reviewed once. Until Meta has approved that template, the message waits in
@@ -69,7 +65,7 @@ export async function submitMessage(deps: MessagesDeps, viewer: MessagesViewer, 
 
   const template = await readyTemplateFor(deps.db, row.is_ad, row.media_kind);
   if (!template) throw new AppError(503, "WhatsApp isn't ready for messages yet; try again in a few minutes", "READY_TEMPLATES_MISSING");
-  if (UNUSABLE.includes(template.status)) throw new AppError(409, "WhatsApp's message template can't be used right now", "READY_TEMPLATE_UNUSABLE");
+  if (!READY_USABLE_STATUSES.includes(template.status as (typeof READY_USABLE_STATUSES)[number])) throw new AppError(409, "WhatsApp's message template can't be used right now", "READY_TEMPLATE_UNUSABLE");
 
   // Only if the message is still the one that was checked, and only on the ready template for its wording and file.
   // The stage comes from the template as it stands now, not as it was read: Meta's verdict can land on the webhook
@@ -79,7 +75,7 @@ export async function submitMessage(deps: MessagesDeps, viewer: MessagesViewer, 
      SET template_name = t.name, updated_at = $3,
        status = CASE t.status WHEN 'APPROVED' THEN 'awaiting-approval' ELSE 'in-review' END
      FROM whatsapp_templates t
-     WHERE t.name = $2 AND t.purpose = 'ready' AND t.ready_ad = c.is_ad AND t.status IN ('APPROVED', 'PENDING', 'IN_APPEAL')
+     WHERE t.name = $2 AND t.purpose = 'ready' AND t.ready_ad = c.is_ad AND t.status = ANY($12::text[])
        AND t.header_kind IS NOT DISTINCT FROM (SELECT x.kind FROM message_media x WHERE x.id = c.media_id)
        AND c.id = $1 AND c.kind = 'custom' AND c.status = 'draft' AND c.message = $4 AND c.is_ad = $5
        AND c.media_id IS NOT DISTINCT FROM $6::uuid
@@ -101,9 +97,12 @@ export async function submitMessage(deps: MessagesDeps, viewer: MessagesViewer, 
       row.audience_lead_statuses,
       row.audience_customer_ids,
       row.audience_lead_ids,
+      READY_USABLE_STATUSES,
     ],
   );
   if (claimed.length === 0) throw new AppError(409, "The message changed meanwhile; look at it again", "CHANGED_MEANWHILE");
+  // Meta's verdict can land between the claim's read of the template and its write: nothing else would move it on.
+  await moveOnDecidedCampaigns(deps.db, deps.now(), { campaignId: id });
   return getMessage(deps, viewer, id);
 }
 
@@ -143,12 +142,28 @@ export async function sendMessageTest(deps: MessagesDeps, viewer: MessagesViewer
     [viewer.userId, new Date(now.getTime() - 86_400_000)],
   );
   if (today[0].n >= TESTS_PER_DAY) throw new AppError(429, "That's today's tests", "TEST_LIMIT");
-  // Claimed before it's sent, so two at once can't both go out.
+  // Claimed before it's sent, so two at once can't both go out. Only while the message is still what the test was built
+  // from (its stage, template, text, switch and file): a change landing since can't take this test's place.
   const { rows: claimed } = await deps.db.query(
-    "UPDATE campaigns SET last_test_at = $2, last_test_by = $3 WHERE id = $1 AND (last_test_at IS NULL OR last_test_at <= $4) RETURNING id",
-    [id, now, viewer.userId, new Date(now.getTime() - TEST_COOLDOWN_MS)],
+    `UPDATE campaigns SET last_test_at = $2, last_test_by = $3
+     WHERE id = $1 AND (last_test_at IS NULL OR last_test_at <= $4)
+       AND status IN ('awaiting-approval', 'scheduled') AND template_name = $5 AND message = $6 AND is_ad = $7
+       AND media_id IS NOT DISTINCT FROM $8::uuid
+     RETURNING id`,
+    [id, now, viewer.userId, new Date(now.getTime() - TEST_COOLDOWN_MS), templateName, row.message, row.is_ad, row.media_id],
   );
-  if (claimed.length === 0) throw new AppError(429, "A test just went out; wait a moment", "TEST_TOO_SOON");
+  if (claimed.length === 0) {
+    const current = await messageRow(deps.db, id).catch(() => null);
+    const changed =
+      !current ||
+      (current.status !== "awaiting-approval" && current.status !== "scheduled") ||
+      current.template_name !== templateName ||
+      current.message !== row.message ||
+      current.is_ad !== row.is_ad ||
+      current.media_id !== row.media_id;
+    if (changed) throw new AppError(409, "The message changed meanwhile; look at it again", "CHANGED_MEANWHILE");
+    throw new AppError(429, "A test just went out; wait a moment", "TEST_TOO_SOON");
+  }
   // In the log before it goes: a send that times out after reaching WhatsApp still counts and shows.
   await recordMessageAudit(deps.db, now, "message-test", viewer.userId, id, { title: row.title, to: localPhone(phone) });
   try {

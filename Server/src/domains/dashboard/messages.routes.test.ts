@@ -17,6 +17,7 @@ import { hashToken, newToken } from "../../lib/tokens.js";
 import { SESSION_COOKIE } from "../auth/auth.cookies.js";
 import type { AuthDeps, Role } from "../auth/auth.service.js";
 import { ZernioError, type TemplateDraft, type TemplateSend, type TemplateStatus, type ZernioClient } from "../greetings/zernio.client.js";
+import { adFooter } from "../greetings/custom-text.js";
 import { zernioChannel } from "../greetings/greetings.channels.js";
 import { runGreetingsTick } from "../greetings/greetings.cron.js";
 import { optIn, optOut } from "../greetings/opt-outs.js";
@@ -313,7 +314,9 @@ describe("writing a custom message", () => {
 
   it("frames the text in the chosen wording: an advertisement, or a plain update", async () => {
     const draft = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
-    expect(draft).not.toHaveProperty("ad");
+    // Deprecated: the dashboard before the ready templates reads it. The new one reads the frame only.
+    expect(draft.ad).toEqual({ firstLine: "פרסומת", footer: adFooter("רונית ברש") });
+    expect(draft.ad).toEqual({ firstLine: "פרסומת", footer: "רונית ברש. להסרה השיבו הסר" });
     expect(draft.frame).toEqual({
       before: "פרסומת\nשלום {שם פרטי}, יש עדכון מרונית ברש (אור הצדיק) על הנסיעות לאומן:",
       after: "לפרטים ולהרשמה אפשר להשיב להודעה הזאת.",
@@ -380,6 +383,35 @@ describe("writing a custom message", () => {
     expect(await testedByYou(ronit)).toBe(true);
     await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון חדש" }).expect(200);
     expect(await testedByYou(ronit)).toBe(false);
+  });
+
+  it("takes a test back when a change saved with an earlier clock lands after it", async () => {
+    const { id } = (await post(ronit, "/messages", { title: "עדכון" }).expect(201)).body.data;
+    await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון" }).expect(200);
+    const testedByYou = async () => (await get(ronit, `/messages/${id}`).expect(200)).body.data.testedByYou;
+    // A test claimed a minute after the edit's own clock, while the edit was still being saved.
+    const claimedLater = () =>
+      db.query("UPDATE campaigns SET last_test_at = $2, last_test_by = $3 WHERE id = $1", [id, new Date(clock.getTime() + 60_000), ronit.id]);
+
+    await claimedLater();
+    expect(await testedByYou()).toBe(true);
+    await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון חדש" }).expect(200);
+    expect(await testedByYou()).toBe(false);
+    // The cooldown still sees when the last test went.
+    const { rows } = await db.query<{ last_test_at: Date | null; last_test_by: string | null }>("SELECT last_test_at, last_test_by FROM campaigns WHERE id = $1", [id]);
+    expect(rows[0]).toEqual({ last_test_at: new Date(clock.getTime() + 60_000), last_test_by: null });
+
+    await claimedLater();
+    expect(await testedByYou()).toBe(true);
+    await upload(ronit, id, PNG, "image/png").expect(200);
+    expect(await testedByYou()).toBe(false);
+  });
+
+  it("counts a test sent at exactly the moment the content last changed", async () => {
+    const { id } = (await post(ronit, "/messages", { title: "עדכון" }).expect(201)).body.data;
+    await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון" }).expect(200);
+    await db.query("UPDATE campaigns SET last_test_at = content_at, last_test_by = $2 WHERE id = $1", [id, ronit.id]);
+    expect((await get(ronit, `/messages/${id}`).expect(200)).body.data.testedByYou).toBe(true);
   });
 });
 
@@ -507,6 +539,37 @@ describe("sending a custom message", () => {
       .set("X-Zernio-Signature", createHmac("sha256", WEBHOOK_SECRET).update(body).digest("hex"))
       .send(body);
   };
+  /**
+   * Runs `change` right before (or, with `after`, right after) the first query that contains `marker`, as another tab
+   * or Meta's webhook landing in between would. Undone by the returned function.
+   */
+  const intercept = (marker: string, change: () => Promise<unknown>, when: "before" | "after" = "before") => {
+    const original = db.query;
+    db.query = (async (text: string, values?: unknown[]) => {
+      if (!text.includes(marker)) return original.call(db, text, values);
+      db.query = original;
+      if (when === "before") {
+        await change();
+        return original.call(db, text, values);
+      }
+      const result = await original.call(db, text, values);
+      await change();
+      return result;
+    }) as typeof db.query;
+    return () => {
+      db.query = original;
+    };
+  };
+  /** A message waiting for approval on an approved template, with the audience of one. */
+  async function waitingForApproval(extra: { isAd?: boolean } = {}): Promise<string> {
+    await approveAll();
+    const { id } = (await post(ronit, "/messages", { title: "עדכון" }).expect(201)).body.data;
+    await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון", audience: { ...NOBODY, customerIds: [sara] }, ...extra }).expect(200);
+    await post(ronit, `/messages/${id}/submit`).expect(200);
+    return id;
+  }
+  const testAudits = async () => (await db.query("SELECT 1 FROM audit_log WHERE action = 'message-test'")).rows.length;
+
   /** Written, gone on to approval, tested and approved by Ronit: it goes at the next run. */
   async function approvedMessage(audience: object): Promise<string> {
     const { id } = (await post(ronit, "/messages", { title: "עדכון" }).expect(201)).body.data;
@@ -668,6 +731,43 @@ describe("sending a custom message", () => {
         restore();
       }
     });
+
+    it("moves a message on when Meta's verdict lands right after the message went on", async () => {
+      for (const [verdict, expected] of [
+        ["APPROVED", { status: "awaiting-approval", stage: "approve", template: { status: "APPROVED" } }],
+        ["REJECTED", { status: "draft", stage: "write" }],
+      ] as const) {
+        const { id } = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
+        await post(shira, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון", audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
+        // The verdict is recorded without moving any message: the step saw PENDING and put the message in review.
+        const restore = intercept(
+          "SET template_name = t.name",
+          () => db.query("UPDATE whatsapp_templates SET status = $1 WHERE name = 'ready_v1_ad_text'", [verdict]),
+          "after",
+        );
+        try {
+          expect((await post(shira, `/messages/${id}/submit`).expect(200)).body.data).toMatchObject(expected);
+        } finally {
+          restore();
+        }
+        await db.query("UPDATE whatsapp_templates SET status = 'PENDING' WHERE name = 'ready_v1_ad_text'");
+      }
+    });
+
+    it("never puts a message on a template whose verdict landed against it after the check", async () => {
+      const { id } = (await post(shira, "/messages", { title: "עדכון" }).expect(201)).body.data;
+      await post(shira, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון", audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
+      const restore = beforeClaim(() => applyTemplateStatus(db, "ready_v1_ad_text", "REJECTED", "x", clock));
+      try {
+        expect((await post(shira, `/messages/${id}/submit`).expect(409)).body.code).toBe("CHANGED_MEANWHILE");
+      } finally {
+        restore();
+      }
+      expect((await get(shira, `/messages/${id}`).expect(200)).body.data).toMatchObject({ status: "draft", template: null });
+      const { rows } = await db.query<{ template_name: string | null }>("SELECT template_name FROM campaigns WHERE id = $1", [id]);
+      expect(rows[0]!.template_name).toBeNull();
+      expect((await post(shira, `/messages/${id}/submit`).expect(409)).body.code).toBe("READY_TEMPLATE_UNUSABLE");
+    });
   });
 
   describe("the test and the approval", () => {
@@ -762,6 +862,83 @@ describe("sending a custom message", () => {
           headerLink: `${MEDIA_URL}/${files[0]!.token}`,
         },
       ]);
+    });
+
+    it("takes no test of a message that changed after the test was read, and sends nothing", async () => {
+      await approveAll();
+      const { id } = (await post(ronit, "/messages", { title: "עדכון" }).expect(201)).body.data;
+      await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון", audience: { ...NOBODY, customerIds: [sara] } }).expect(200);
+      const changes: [string, () => Promise<unknown>][] = [
+        ["the text", () => db.query("UPDATE campaigns SET message = 'שלום {שם פרטי}, משהו אחר' WHERE id = $1", [id])],
+        ["the advertisement switch", () => db.query("UPDATE campaigns SET is_ad = false WHERE id = $1", [id])],
+        [
+          "the file",
+          async () => {
+            const { rows } = await db.query<{ id: string }>(
+              `INSERT INTO message_media (token, kind, mime_type, file_name, size_bytes, created_by)
+               VALUES ('stale-file-token', 'image', 'image/jpeg', 'a.jpg', 100, NULL) RETURNING id`,
+            );
+            await db.query("UPDATE campaigns SET media_id = $2 WHERE id = $1", [id, rows[0]!.id]);
+          },
+        ],
+        ["the stage", () => db.query("UPDATE campaigns SET status = 'draft', template_name = NULL WHERE id = $1", [id])],
+      ];
+      for (const [, change] of changes) {
+        await db.query("UPDATE campaigns SET is_ad = true, media_id = NULL, status = 'draft', template_name = NULL, message = 'שלום {שם פרטי}, יש עדכון' WHERE id = $1", [id]);
+        await post(ronit, `/messages/${id}/submit`).expect(200);
+        const restore = intercept("SET last_test_at = $2, last_test_by = $3", change);
+        try {
+          expect((await post(ronit, `/messages/${id}/test`).expect(409)).body.code).toBe("CHANGED_MEANWHILE");
+        } finally {
+          restore();
+        }
+        expect(zernio.sent).toEqual([]);
+        expect(await testAudits()).toBe(0);
+        const { rows } = await db.query<{ last_test_by: string | null }>("SELECT last_test_by FROM campaigns WHERE id = $1", [id]);
+        expect(rows[0]!.last_test_by).toBeNull();
+      }
+    });
+
+    it("answers a test too soon only when nothing changed", async () => {
+      const id = await waitingForApproval();
+      await post(ronit, `/messages/${id}/test`).expect(200);
+      expect((await post(ronit, `/messages/${id}/test`).expect(429)).body.code).toBe("TEST_TOO_SOON");
+      expect(zernio.sent).toHaveLength(1);
+      expect(await testAudits()).toBe(1);
+    });
+
+    it("never lets a test of the old text approve the new one", async () => {
+      const id = await waitingForApproval();
+      // The test read the old text; the edit lands and the message goes on again before the test is claimed.
+      const restore = intercept("SET last_test_at = $2, last_test_by = $3", async () => {
+        await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון אחר" }).expect(200);
+        await post(ronit, `/messages/${id}/submit`).expect(200);
+      });
+      try {
+        expect((await post(ronit, `/messages/${id}/test`).expect(409)).body.code).toBe("CHANGED_MEANWHILE");
+      } finally {
+        restore();
+      }
+      expect((await post(ronit, `/messages/${id}/approve`).expect(409)).body.code).toBe("NEEDS_TEST");
+      expect(zernio.sent).toEqual([]);
+    });
+
+    it("needs a new test after a change saved just after a test was claimed", async () => {
+      const id = await waitingForApproval();
+      await post(ronit, `/messages/${id}/test`).expect(200);
+      // The edit began before the test was claimed, so it is stamped earlier than the test.
+      const test = new Date(clock.getTime() + 60_000);
+      await db.query("UPDATE campaigns SET last_test_at = $2 WHERE id = $1", [id, test]);
+      await post(ronit, `/messages/${id}`, { message: "שלום {שם פרטי}, יש עדכון אחר" }).expect(200);
+      await post(ronit, `/messages/${id}/submit`).expect(200);
+      expect((await get(ronit, `/messages/${id}`).expect(200)).body.data.testedByYou).toBe(false);
+      expect((await post(ronit, `/messages/${id}/approve`).expect(409)).body.code).toBe("NEEDS_TEST");
+    });
+
+    it("approves with a test sent at exactly the moment the content last changed", async () => {
+      const id = await waitingForApproval();
+      await db.query("UPDATE campaigns SET last_test_at = content_at, last_test_by = $2 WHERE id = $1", [id, ronit.id]);
+      expect((await post(ronit, `/messages/${id}/approve`).expect(200)).body.data).toMatchObject({ status: "scheduled" });
     });
 
     it("approves only after a test sent since the text, the switch or the file last changed", async () => {
