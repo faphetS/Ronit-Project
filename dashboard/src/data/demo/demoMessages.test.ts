@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../http/client";
 import { MESSAGE_TOKENS } from "../messages";
 import { EMPTY_AUDIENCE } from "../rules";
@@ -55,7 +55,12 @@ async function code(call: Promise<unknown>): Promise<string | null> {
   }
 }
 
-/** A message to the trip, through review, a test and approval. */
+// The clock stands at 2026-10-28 13:30 UTC (src/test/setup.ts); a test that moves it puts it back.
+afterEach(() => {
+  vi.setSystemTime(new Date("2026-10-28T13:30:00Z"));
+});
+
+/** A message to the trip, through Continue to approval, a test and the approval: scheduled, tested at 13:30. */
 async function approvedMessage(service: MessagesService): Promise<string> {
   const { id } = await service.create({ title: "עדכון לנוסעים" });
   await service.update(id, { message: `שלום ${firstName}, יש עדכון`, audience: { ...EMPTY_AUDIENCE, groupIds: ["g-trip"] } });
@@ -90,6 +95,11 @@ describe("the demo's custom messages", () => {
     expect((await service.update(id, { isAd: true })).frame).toEqual(AD_FRAME);
   });
 
+  it("writes its samples to sit inside the ready template, which greets by name", async () => {
+    const { service } = setup();
+    for (const { id } of await service.list()) expect((await service.get(id)).message).not.toMatch(/^שלום/);
+  });
+
   it("counts each number once, and says why the others are left out", async () => {
     const { service, people } = setup();
     const everyone: MessageAudience = { ...EMPTY_AUDIENCE, allCustomers: true, leadStatuses: ["new", "talking"] };
@@ -103,7 +113,7 @@ describe("the demo's custom messages", () => {
     expect(phoneKey("+972-50-111-2255")).toBe("0501112255");
   });
 
-  it("goes from writing through review and a test to approval", async () => {
+  it("goes from writing straight to approval, and approves only after a test", async () => {
     const { service, log } = setup();
     const created = await service.create({ title: "  עדכון לנוסעים  " });
     expect(created).toMatchObject({ title: "עדכון לנוסעים", status: "draft", count: { recipients: 0 } });
@@ -122,12 +132,40 @@ describe("the demo's custom messages", () => {
     expect(log[1]).toMatchObject({ action: "message-test", to: "0501112299" });
   });
 
-  it("sends an approved message back to approval for a new time, and back to writing for a new text", async () => {
+  it("sends an approved message back to approval for a new time, and keeps its test", async () => {
     const { service } = setup();
     const id = await approvedMessage(service);
     expect(await service.update(id, { sendAt: "2026-11-02T08:00:00.000Z" })).toMatchObject({ status: "awaiting-approval", testedByYou: true, approvedAt: null });
-    expect(await service.update(id, { isAd: false })).toMatchObject({ status: "draft", template: null, testedByYou: false });
     expect(await code(service.update(id, { sendAt: "2026-10-28T13:00:00.000Z" }))).toBe("SEND_TIME_PASSED");
+  });
+
+  it("sends a message back to writing for a new text, switch or file, and asks for a new test", async () => {
+    const { service } = setup();
+    const id = await approvedMessage(service);
+    // The clock stands still in tests: move it, so the changes come after the test.
+    vi.setSystemTime(new Date("2026-10-28T13:40:00Z"));
+    expect(await service.update(id, { isAd: false })).toMatchObject({ status: "draft", template: null, testedByYou: false, frame: { footer: null } });
+    expect(await service.submit(id)).toMatchObject({ status: "awaiting-approval", template: { status: "APPROVED" }, testedByYou: false });
+    expect(await code(service.approve(id))).toBe("NEEDS_TEST");
+    expect((await service.sendTest(id)).testedByYou).toBe(true);
+    vi.setSystemTime(new Date("2026-10-28T13:50:00Z"));
+    expect(await service.attach(id, new File(["%PDF-1.7"], "תוכנית.pdf", { type: "application/pdf" }))).toMatchObject({ status: "draft", testedByYou: false });
+    expect((await service.submit(id)).testedByYou).toBe(false);
+    expect((await service.sendTest(id)).testedByYou).toBe(true);
+    expect(await service.approve(id)).toMatchObject({ status: "scheduled", sendAt: "2026-10-28T13:50:00.000Z" });
+  });
+
+  it("takes up to 800 characters, counted as one paragraph, and a text that opens or closes with a field", async () => {
+    const { service } = setup();
+    const trip: MessageAudience = { ...EMPTY_AUDIENCE, groupIds: ["g-trip"] };
+    const { id } = await service.create({ title: "עדכון לנוסעים" });
+    await service.update(id, { message: "א".repeat(801), audience: trip });
+    expect(await code(service.submit(id))).toBe("TOO_LONG");
+    await service.update(id, { message: "א".repeat(800) });
+    expect(await service.submit(id)).toMatchObject({ status: "awaiting-approval" });
+    const other = await service.create({ title: "לנוסעים" });
+    await service.update(other.id, { message: `${firstName}, נתראה ב${groupName}`, audience: trip });
+    expect(await service.submit(other.id)).toMatchObject({ status: "awaiting-approval", template: { status: "APPROVED" } });
   });
 
   it("keeps the group's name to a message for one trip or group alone", async () => {
