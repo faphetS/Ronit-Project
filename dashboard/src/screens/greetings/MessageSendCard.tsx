@@ -16,9 +16,9 @@ import { StatusTag } from "../../ui/StatusTag";
 import { Surface } from "../../ui/Surface";
 import { useToast } from "../../ui/toast-context";
 import { useStaffLookup } from "../customers/useStaffLookup";
-import { canResend, canStop, errorText, isOpen, MESSAGE_TONE, sendNotice, type SendNotice } from "./messages-model";
+import { afterSubmit, canResend, canStop, errorText, isOpen, MESSAGE_TONE, sendNotice, type SendNotice } from "./messages-model";
 
-type Confirming = "submit" | "test" | "approve" | "stop" | "resend" | null;
+type Confirming = "test" | "approve" | "stop" | "resend" | null;
 type MessageMutation = ReturnType<typeof useMessageAction>;
 
 interface MessageSendCardProps {
@@ -32,8 +32,8 @@ interface MessageSendCardProps {
 }
 
 /**
- * Sending, step by step: WhatsApp's review, a test to yourself, the approval, then the message going out, with a way
- * to stop it or to send it again to the ones it didn't reach. Says what stands in the way, and who stopped it.
+ * Sending, step by step: on to approval, a test to yourself, the approval, then the message going out, with a way to
+ * stop it or to send it again to the ones it didn't reach. Says what stands in the way, and who stopped it.
  */
 export function MessageSendCard({ message, dirty, saveChanges, phone, className }: MessageSendCardProps) {
   const { messagesCopy } = useCopy();
@@ -76,7 +76,7 @@ export function MessageSendCard({ message, dirty, saveChanges, phone, className 
     });
 
   const ask = (next: Exclude<Confirming, null>) => {
-    if (changing && (next === "submit" || next === "test" || next === "approve")) {
+    if (changing && (next === "test" || next === "approve")) {
       toast.show({ message: copy.stillSaving, tone: "warning" });
       return;
     }
@@ -89,20 +89,18 @@ export function MessageSendCard({ message, dirty, saveChanges, phone, className 
     setConfirming(next);
   };
 
-  // Unsaved changes are saved first, so WhatsApp reviews what's on screen.
-  const confirmSubmit = async () => {
+  // Nothing goes to WhatsApp here, so nothing asks first: unsaved changes are saved, then the message moves on, at once
+  // when WhatsApp has approved the ready templates.
+  const continueToApproval = async () => {
+    if (changing) {
+      toast.show({ message: copy.stillSaving, tone: "warning" });
+      return;
+    }
     setSaving(true);
     const ready = !dirty || (await saveChanges());
     setSaving(false);
-    if (!ready) {
-      setConfirming(null);
-      return;
-    }
-    run(
-      submit,
-      (after) => (after.status === "awaiting-approval" ? copy.reviewedAtOnce : after.status === "draft" ? copy.rejectedAtOnce : copy.submitted),
-      copy.submitFailed,
-    );
+    if (!ready) return;
+    run(submit, (after) => (afterSubmit(after) === "waiting" ? copy.submittedWaiting : copy.submitted), copy.submitFailed);
   };
 
   const notice = sendNotice(message, whatsapp.data);
@@ -174,7 +172,7 @@ export function MessageSendCard({ message, dirty, saveChanges, phone, className 
         {hasActions ? (
           <div className="flex flex-wrap items-center gap-2.5">
             {message.status === "draft" ? (
-              <GooButton size={size} onClick={() => ask("submit")} disabled={!(whatsapp.data?.connected ?? false) || pending || changing}>
+              <GooButton size={size} onClick={() => void continueToApproval()} disabled={!(whatsapp.data?.connected ?? false) || pending || changing}>
                 {copy.submit}
               </GooButton>
             ) : null}
@@ -203,20 +201,6 @@ export function MessageSendCard({ message, dirty, saveChanges, phone, className 
         {locked ? <LockNote>{copy.locked}</LockNote> : null}
       </Surface>
 
-      <ConfirmDialog
-        open={confirming === "submit"}
-        title={copy.submitTitle}
-        description={
-          <>
-            <p>{copy.submitBody}</p>
-            {dirty ? <p className="mt-2">{copy.savesFirst}</p> : null}
-          </>
-        }
-        confirmLabel={copy.submitConfirm}
-        pending={saving || submit.isPending}
-        onCancel={() => setConfirming(null)}
-        onConfirm={() => void confirmSubmit()}
-      />
       <ConfirmDialog
         open={confirming === "test"}
         title={copy.testTitle}

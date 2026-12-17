@@ -20,7 +20,7 @@ interface MediaFieldProps {
 
 /**
  * The message's one file: a picture, a video or a PDF. It attaches, or comes off, at once rather than with Save, and a
- * message past writing goes back to it, because WhatsApp reviews the file with the text.
+ * message past writing goes back to it: the file picks the ready template, and the approval's test was of the old one.
  */
 export function MediaField({ message, editable }: MediaFieldProps) {
   const { messagesCopy } = useCopy();
