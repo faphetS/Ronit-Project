@@ -31,7 +31,7 @@ For this plan:
 
 ## Two things the real code decides
 
-**The samples folder.** The contract says `sending.ts` passes `samplesDir: READY_SAMPLES_DIR`, which the contract resolves from the working directory. `start.ts` moves the working directory to `Server/sandbox` before the server's code loads, so that the server reads `Server/sandbox/.env`. In the sandbox, a `READY_SAMPLES_DIR` resolved from `process.cwd()` is `Server/sandbox/public/ready-samples`, which doesn't exist. So the sandbox passes its own `SAMPLE_FILES_DIR`, found from its own folder: `Server/public/ready-samples`. (The server's `app.ts` finds `public/` from its module's location for the same kind of reason.) Task 2's first test checks that the three files are there.
+**The samples folder.** The server's `READY_SAMPLES_DIR` is found from its module's file (the contract as changed on 2026-12-17), so it names `Server/public/ready-samples` in the sandbox too, although `start.ts` moves the working directory to `Server/sandbox` before the server's code loads. The sandbox names the same folder in its own `config.ts` as `SAMPLE_FILES_DIR`, found from its own folder like its other paths, and passes that. Task 2's first test checks that the three files are there.
 
 **"Reset everything".** The stand-in needs no change for it:
 - `ZernioStandIn.reset()` already sets `state = freshState()`, so it forgets every template, deleted or not.
